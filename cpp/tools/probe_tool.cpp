@@ -1,11 +1,13 @@
 // xblick-cpp-probe: a C++ subscriber that prints one JSON line per frame (encoding, size, sequence number,
 // checksum of the pixels), for checking C++ against Python and as an example of the C++ API.
 //
-//   xblick-cpp-probe --connect host:7447 --base test/camera/color --transport auto|raw|compressed|shm|cuda|ros
+//   xblick-cpp-probe --connect host:7447 --base test/camera/color --transport auto|raw|compressed|compressed_depth|shm|cuda
 //                        [--view] [--frames 10] [--timeout 10] [--camera-info] [--camera-info-topic TOPIC]
 //                        [--points [--local cuda]] [--max-hz 5] [--cuda-device N] [--check-pattern]
 //   xblick-cpp-probe --connect host:7447 --params <namespace>/<name> [--set NAME:=VALUE]
-//   xblick-cpp-probe --connect host:7447 --tf-static <camera> [--via-ros] [--timeout 10]
+//   xblick-cpp-probe --connect host:7447 --tf-static <camera> [--timeout 10]
+//   xblick-cpp-probe --capture FILE --connect host:7447 [--seconds 5]   (the interop tests: what ** sees)
+//   xblick-cpp-probe --read-capture FILE                                  (a capture as this side reads it)
 //
 // --params: a node's parameters (parameters.hpp, ParameterClient): with --set that change first (a line with its
 // result and "checked": its node checked node and deadline), then a line per parameter (name, type, value, read_only,

@@ -1,4 +1,4 @@
-// Publishing and receiving one camera stream in C++, with the topics, messages, versions and rings of Python's
+// Publishing and receiving one camera stream in C++, with the topics, messages, type hashes and rings of Python's
 // camera.py (protocol.hpp has the wire protocol). A C++ publisher and a Python subscriber (or the other way round)
 // work together; tests/test_cpp_interop.py checks every transport.
 //
@@ -12,7 +12,8 @@
 //   if (auto frame = images.latest(true, std::chrono::milliseconds(100))) { use(frame->data(), frame->height, ...); }
 //
 // Like the Python classes: a representation is produced only while somebody subscribes to it; a subscriber keeps
-// the newest sample and decodes it when it is read; a sample of another protocol version raises ProtocolError.
+// the newest sample and decodes it when it is read; a publisher of another type hash is said in one line (strict:
+// ProtocolError).
 #pragma once
 
 #include <chrono>
