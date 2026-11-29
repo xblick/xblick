@@ -29,6 +29,7 @@ msgdefs.py, ``service_hash``), checked by tests/test_ros.py.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import hashlib
 import itertools
@@ -410,6 +411,51 @@ TF_QOS = Qos(depth=100)                                      # /tf, as tf2's bro
 TF_STATIC_QOS = Qos(durability=TRANSIENT_LOCAL, depth=1)     # /tf_static, as tf2's static broadcaster
 TF_STATIC_READ_QOS = Qos(durability=TRANSIENT_LOCAL, depth=100)  # tf2's static listener
 PARAMETERS_QOS = Qos(depth=1000)                             # rmw_qos_profile_parameters: services, events
+
+
+def check_queue_depth(depth, what: str = "reader") -> int:
+    """A reader's queue depth (spec 13.3.1): an integer of at least 1, at most C++'s int (its token's depth);
+    RosError otherwise. A bool is no depth."""
+    if isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= 2**31 - 1:
+        raise RosError(f"{what}: queue_depth {depth!r}: a reader keeps at least 1 sample (an integer of 1 or more)")
+    return depth
+
+
+def stream_qos(queue_depth: int = 1) -> Qos:
+    """The QoS of a stream reader of ``queue_depth`` (spec 13.2, 13.3.1): STREAM_QOS with that depth, which its token
+    states. 1 is STREAM_QOS itself. As C++'s ``kStreamQos.with_depth``."""
+    return dataclasses.replace(STREAM_QOS, depth=check_queue_depth(queue_depth))
+
+
+class SampleQueue:
+    """The samples of a stream reader not taken yet, for a queue depth above 1 (spec 13.3.1, C++'s
+    ``detail::Latest::queue``): the newest ``depth`` of them, oldest first. ``put`` adds one and gives how many older
+    ones it pushed out (the reader counts them as overwritten), ``take`` hands out the oldest one once, ``newest`` is
+    the newest one put (taken or not; None before the first). Not locked: its reader holds its own lock around it."""
+
+    def __init__(self, depth: int):
+        self.depth = check_queue_depth(depth)
+        self._queue: collections.deque = collections.deque()
+        self.newest = None
+
+    def put(self, item) -> int:
+        self._queue.append(item)
+        self.newest = item
+        dropped = 0
+        while len(self._queue) > self.depth:
+            self._queue.popleft()
+            dropped += 1
+        return dropped
+
+    def take(self):
+        """The oldest sample not taken yet, or None."""
+        return self._queue.popleft() if self._queue else None
+
+    def __len__(self) -> int:
+        return len(self._queue)
+
+    def __bool__(self) -> bool:
+        return bool(self._queue)
 
 
 # ---------------------------------------------------------------------------------------------------------- tokens

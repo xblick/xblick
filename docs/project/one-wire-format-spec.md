@@ -691,7 +691,13 @@ These are `STREAM_QOS`, `TF_QOS`, `TF_STATIC_QOS`, `TF_STATIC_READ_QOS` and `PAR
 ### 13.3 The two settings
 
 1. Queue depth of a reader: the depth of its keep-last history. The reader keeps that many newest samples. Its token
-   states the depth. The default is that of 13.2.
+   states the depth. The default is that of 13.2. A stream reader (images, clouds) takes it as `queue_depth`, an
+   integer of 1 or more: `SubscriberOptions::queue_depth` and `CloudSubscriberOptions::queue_depth` in C++,
+   `ros.stream_qos(queue_depth)` for the token and `ros.SampleQueue` for the queue in Python
+   (`xblick-cpp-probe --queue-depth N`). With a depth above 1, `latest(consume=True)` hands out the queued frames
+   oldest first, each once. A frame pushed out of the queue before it was taken counts as overwritten.
+   `latest(consume=False)` is the newest frame. The default 1 is the behaviour of 0.5: the newest frame only.
+   **Decided 2026-11-29.**
 2. Blocking: a publisher or a reader with this setting is reliable with keep-all history. Its token states history
    2 and the depth as given. It keeps the `/sent` count of `blocking=True` of 0.5.
 3. **Decided 2026-11-29:** the setting keeps its name of 0.5, `blocking`. The design note's "reliable" is this

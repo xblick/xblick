@@ -651,3 +651,33 @@ def test_a_session_dropped_without_close_is_released():
         wait_until(lambda: not [t for t in threading.enumerate() if t not in before and t.is_alive()], timeout=8.0)
     finally:
         observer.close()
+
+
+def test_a_sample_queue_hands_out_the_queued_samples_oldest_first():
+    """Spec 13.3.1, the queue of a stream reader with a depth above 1 (ros.SampleQueue, C++'s Latest::queue): the
+    newest ``depth`` samples not taken yet, oldest first, each once; one pushed out counts as overwritten."""
+    queue = ros.SampleQueue(3)
+    assert queue.take() is None and queue.newest is None and not queue
+    assert [queue.put(n) for n in range(5)] == [0, 0, 0, 1, 1]  # 0 and 1 pushed out by 3 and 4
+    assert len(queue) == 3 and queue.newest == 4
+    assert [queue.take() for _ in range(4)] == [2, 3, 4, None]
+    assert queue.newest == 4  # taken, still the newest one
+    assert queue.put(5) == 0 and queue.take() == 5
+    for bad in (0, -1, 1.5, True, "2", 2**31):
+        with pytest.raises(ros.RosError, match="queue_depth"):
+            ros.SampleQueue(bad)
+
+
+def test_a_readers_token_states_its_queue_depth():
+    """Spec 13.3.1: a stream reader's QoS of ros.stream_qos(depth), which its token states; 1 is STREAM_QOS."""
+    assert ros.stream_qos() == ros.STREAM_QOS and ros.stream_qos(1).key() == "::,1:,:,:,,"
+    assert ros.stream_qos(5).key() == "::,5:,:,:,," and ros.stream_qos(42).key() == "::,:,:,:,,"  # 42: rmw's default
+    with pytest.raises(ros.RosError, match="queue_depth 0"):
+        ros.stream_qos(0)
+    with session.open_session(local_router=False, ros_options=session.RosOptions(DOMAIN, "xblick_queue")) as a:
+        reader = a.ros.node.subscriber("/rostest/queue/image_raw", "sensor_msgs/msg/Image", lambda *_: None,
+                                       ros.stream_qos(4))
+        try:
+            assert reader.token.qos.depth == 4 and ros.parse_token(reader.token.key()).qos.key() == "::,4:,:,:,,"
+        finally:
+            reader.close()
