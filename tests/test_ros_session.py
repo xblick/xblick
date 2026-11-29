@@ -690,3 +690,22 @@ def test_a_readers_token_states_its_queue_depth():
             assert reader.token.qos.depth == 4 and ros.parse_token(reader.token.key()).qos.key() == "::,4:,:,:,,"
         finally:
             reader.close()
+
+
+def test_a_ros_service_request_is_sent_only_to_a_complete_service():
+    """M4 of the command review: a ROS service's request goes with target ALL_COMPLETE, and ask_once waits for a
+    match with that target: a queryable that is not complete on the service's key is no ROS service, and the command
+    is not sent (NotReached). It waited with Zenoh's default target before, sent into nothing and gave a NoAnswer
+    ("it may have been executed")."""
+    port = free_port()
+    s = session.open_session(listen=[f"127.0.0.1:{port}"])
+    try:
+        client = ros.of(s).node.client("/m4/probe/torque_step", "xblick_msgs/srv/TorqueStep")
+        asked = []
+        queryable = ros._raw(s).declare_queryable(client.key, lambda q: asked.append(q.key_expr))  # not complete
+        with pytest.raises(session.NotReached, match="no node serves /m4/probe/torque_step"):
+            session.command(s, client.key, 1.0, ros_client=client, payload=b"\x00\x01\x00\x00")
+        assert asked == []  # nothing went out
+        queryable.undeclare()
+    finally:
+        s.close()

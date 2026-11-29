@@ -226,10 +226,12 @@ A robot's controller listens on the topic `/<robot>/controller/<instance>/comman
 `/<robot>/controller/<instance>`. A simulation can take the controller's place with the same topics, so a client
 needs no special case. The [topic reference](topics.md#controller) lists the topics and the messages.
 
-A reader of a command topic stops at a sample of another type hash. It refuses a sample without Durchblick's JSON
-object after ROS's 33 bytes of the attachment, as a stock ROS node or `ros2 topic pub` sends it. `CommandPublisher`
-always writes that object. An option to accept such commands is
-[issue #52](https://github.com/xblick/xblick/issues/52).
+A reader of a command topic refuses the samples of a publisher of another type hash and takes the others'. It
+refuses a sample without Durchblick's JSON object after ROS's 33 bytes of the attachment, as a stock ROS node or
+`ros2 topic pub` sends it. `CommandPublisher` always writes that object, and a command object in it: the
+controller's session the command is meant for, a deadline on the controller's clock and a count. An option to accept
+commands without it is [issue #52](https://github.com/xblick/xblick/issues/52). The object proves nothing about the
+sender ([Commands](../integrations/ros2.md#commands)).
 
 **Send commands.** One `moveit_msgs/RobotState` per command, with pose targets of the controlled frames (for example
 a TCP) and joint targets (an arm's posture, a hand's closure):
@@ -244,6 +246,24 @@ commands.send({"left_tcp": (position, quaternion_wxyz)}, {"left_shoulder_1": 0.1
 Send commands continuously at a fixed rate. The controller refuses a command whose stamp is not newer than the last
 one it took, so an older command never follows a newer one. `send` stamps with the wall clock unless you pass
 `stamp_ns`.
+
+The deadline lies `lead` s ahead (default 0.25 s) on the controller's clock, which the publisher reads from the
+controller's status. `send` sends nothing while no controller is matched, or while no status with its clock came
+within 2 s; it returns, counts the command in `unsent` and says it in one warning line at most every 5 s.
+`ready(timeout)` waits until commands can go out. `status()` gives `matched`, the readers' nodes, `sent`, `unsent` and
+the last reason. When two controllers' statuses come on one topic, name the one meant with `node` (its session's
+Zenoh id); without it nothing is sent.
+
+What the command object adds to each class:
+
+- `CommandPublisher(..., lead=0.25, node=None)`: each command meant for one controller, with a deadline and a count.
+- `CommandSubscriber(..., max_ahead=None)`: refuses a command without the object, meant for another reader, from a
+  publisher not in ROS's graph, past its deadline or more than `max_ahead` (1 s) ahead, or with a count that does
+  not advance; it checks the deadline again before each callback.
+- `ControllerPublisher.status(values)`: puts `zid` and `clock_ns` into the status, the clock that senders follow.
+
+A controller that reads commands with `CommandSubscriber` publishes its status with `ControllerPublisher.status` on
+the same session, else no client sends to it.
 
 **Read the state.** `ControllerSubscriber` calls your functions in Zenoh's thread:
 

@@ -878,3 +878,198 @@ def test_cpp_auto_closes_during_a_move(monkeypatch):
     assert stopped - last < 1.0, f"the probe stopped {stopped - last:.2f} s after its last frame"
     stamps = [json.loads(line)["stamp_ns"] for line in out.splitlines()]
     assert len(stamps) == frames and stamps == sorted(set(stamps)), stamps  # by the network, the ring sent nothing
+
+
+# ------------------------------------------------------------------------- commands on a topic (spec 9.10)
+
+COMMAND_TOPIC = "/robot/controller/arms/command"
+
+
+def command_reader(port: int, seconds: float = 20, extra=()) -> tuple[subprocess.Popen, str]:
+    """The C++ command reader (probe --command-read), listening on ``port``, and its session's zid."""
+    proc = subprocess.Popen([tool("xblick-cpp-probe"), "--listen", f"127.0.0.1:{port}", "--command-read",
+                             COMMAND_TOPIC, "--seconds", str(seconds), *extra], stdout=subprocess.PIPE, text=True)
+    first = proc.stdout.readline().split()
+    assert first[:1] == ["ready"], f"the C++ command reader did not start: {first}"
+    return proc, first[1]
+
+
+class StatusBeat:
+    """A controller's status on ``session`` every 20 ms: it carries the command reader's clock (spec 9.10.7)."""
+
+    def __init__(self, session):
+        import threading
+        from xblick.controller import ControllerPublisher
+        self.status = ControllerPublisher(session, "robot", "arms", ["time"], [], "base_link")
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.wait(0.02):
+            self.status.status({"active": "true"})
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
+        self.status.close()
+
+
+def lines_until(proc: subprocess.Popen, done, timeout: float = 15.0) -> list[dict]:
+    """The probe's JSON lines until ``done(lines)`` or its end."""
+    lines, end = [], time.monotonic() + timeout
+    while time.monotonic() < end and not done(lines):
+        line = proc.stdout.readline()
+        if not line:
+            break
+        lines.append(json.loads(line))
+    return lines
+
+
+def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
+    """Python's CommandPublisher to the C++ reader (ros::Subscriber with the checks of spec 9.10.4): three commands
+    taken with counts 1 to 3, the deadline still ahead right before the effect. Then samples that break a rule, put
+    by hand from Python: each refused by C++ with its case, as Python's reader refuses them (test_controller)."""
+    from xblick.controller import Command, CommandPublisher, command_message
+    from xblick.msg import RobotState
+    from xblick.session import command_clock_ns
+    port = free_port()
+    proc, cpp_zid = command_reader(port)
+    session = open_session(connect=[f"127.0.0.1:{port}"])
+    try:
+        commands = CommandPublisher(session, "robot", "arms", "base_link")
+        assert commands.ready(10.0), commands.status()
+        for k in range(3):
+            commands.send(joints={"j": 0.1 * k})
+        taken = lines_until(proc, lambda got: len(got) == 3)
+        assert [line.get("taken") for line in taken] == [1, 2, 3] and all(t["late"] is None for t in taken), taken
+        # by hand: an announced publisher (this session's) so that the object decides, and one gid nobody announced
+        announced = ros.of(session).node.publisher(COMMAND_TOPIC, RobotState.TYPE)
+        time.sleep(0.5)
+        me = ros.of(session).zid
+        payload = bytes(command_message(Command(time.time_ns(), "base_link", {}, {"j": 0.0})).serialize())
+
+        def tail(n, /, **changes):
+            t = {"v": 1, "seq": n, "publish_ns": time.time_ns(), "source": "", "xblick_command": 1,
+                 "node": cpp_zid, "deadline_ns": command_clock_ns() + 200_000_000, "count": n, "zid": me}
+            t.update(changes)
+            return {k: v for k, v in t.items() if v is not None}
+
+        cases = [(b"", announced.gid, "without xblick's part"), ({"v": 1}, announced.gid, "(no_command,"),
+                 (tail(1, count=None), announced.gid, "(malformed,"), (tail(1, node="0123abcd"), announced.gid,
+                                                                       "(not_target,"),
+                 (tail(1), bytes(range(16)), "(unknown_publisher,"),
+                 (tail(1, deadline_ns=command_clock_ns() - 1), announced.gid, "(expired,"),
+                 (tail(1, deadline_ns=command_clock_ns() + 5 * 10**9), announced.gid, "(ahead,"),
+                 (tail(5), announced.gid, None), (tail(5), announced.gid, "(count,")]
+        key = ros.data_key(ros.of(session).domain, COMMAND_TOPIC, RobotState.TYPE, ros.hash_of(RobotState.TYPE))
+        for t, gid, _ in cases:
+            ros._raw(session).put(key, payload, attachment=ros.encode_attachment(1, time.time_ns(), gid, t))
+            time.sleep(0.02)
+        got = lines_until(proc, lambda lines: len(lines) == len(cases))
+        for (_, _, expected), line in zip(cases, got, strict=True):
+            if expected is None:
+                assert line.get("taken") == 5, line
+            else:
+                assert expected in line.get("refused", ""), (expected, line)
+        announced.close()
+        commands.close()
+    finally:
+        session.close()
+        proc.terminate()
+        proc.wait(10)
+
+
+def test_cpp_commands_reach_a_python_reader():
+    """ros::CommandSender (probe --command-send) to Python's CommandSubscriber: it follows the clock in Python's
+    controller status and sends three commands with counts 1 to 3, all taken."""
+    from xblick.controller import CommandSubscriber
+    port = free_port()
+    session = open_session(listen=[f"127.0.0.1:{port}"])
+    got, refusals = [], []
+    reader = CommandSubscriber(session, "robot", "arms", got.append, on_refused=refusals.append)
+    status = StatusBeat(session)
+    try:
+        out = subprocess.run([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--command-send",
+                              COMMAND_TOPIC, "--count", "3", "--timeout", "10"], capture_output=True, text=True,
+                             timeout=60)
+        assert out.returncode == 0, out.stderr
+        result = json.loads(out.stdout.strip().splitlines()[-1])
+        assert result["sent"] == 3 and result["unsent"] == 0 and result["count"] == 3, result
+        end = time.monotonic() + 5
+        while len(got) < 3 and time.monotonic() < end:
+            time.sleep(0.01)
+        assert len(got) == 3 and refusals == [], (got, refusals)
+    finally:
+        reader.close()
+        status.close()
+        session.close()
+
+
+def test_a_cpp_sender_without_a_clock_sends_nothing_and_counts():
+    """ros::CommandSender with a matched reader but no controller status (no clock): nothing sent, every command
+    counted unsent with the reason; the Python reader takes nothing."""
+    from xblick.controller import CommandSubscriber
+    port = free_port()
+    session = open_session(listen=[f"127.0.0.1:{port}"])
+    got = []
+    reader = CommandSubscriber(session, "robot", "arms", got.append)
+    try:
+        out = subprocess.run([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--command-send",
+                              COMMAND_TOPIC, "--count", "3", "--timeout", "2"], capture_output=True, text=True,
+                             timeout=60)
+        assert out.returncode == 0, out.stderr
+        result = json.loads(out.stdout.strip().splitlines()[-1])
+        assert result["sent"] == 0 and result["unsent"] == 3 and "no clock of a reader" in result["last_unsent"]
+        assert sum("command(s) not sent" in line for line in out.stderr.splitlines()) == 1, out.stderr
+        assert got == []
+    finally:
+        reader.close()
+        session.close()
+
+
+def test_captured_command_samples_read_alike_in_both_languages():
+    """The bytes of a command sample of each side, captured by a plain Zenoh subscriber, read by the other side's
+    rules: Python's check_topic_command and C++'s (via _core.topic_command) agree on the C++ sender's sample and on
+    the Python sender's, and both take each for the reader it names."""
+    from xblick import session as sessions
+    from xblick.controller import CommandPublisher, CommandSubscriber
+    port = free_port()
+    a = open_session(listen=[f"127.0.0.1:{port}"])
+    captured = []
+    tap = ros._raw(a).declare_subscriber(f"{ros.of(a).domain}{COMMAND_TOPIC}/**",
+                                         lambda s: captured.append((bytes(s.attachment.to_bytes()),
+                                                                    sessions.command_clock_ns())))
+    reader = CommandSubscriber(a, "robot", "arms", lambda c: None)
+    status = StatusBeat(a)
+    try:
+        out = subprocess.run([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--command-send",
+                              COMMAND_TOPIC, "--count", "1", "--timeout", "10"], capture_output=True, text=True,
+                             timeout=60)
+        assert json.loads(out.stdout.strip().splitlines()[-1])["sent"] == 1, out
+        b = open_session(connect=[f"127.0.0.1:{port}"])
+        commands = CommandPublisher(b, "robot", "arms", "base_link")
+        assert commands.ready(10.0)
+        commands.send(joints={"j": 0.0})
+        end = time.monotonic() + 5
+        while len(captured) < 2 and time.monotonic() < end:
+            time.sleep(0.01)
+        assert len(captured) == 2, captured
+        me = ros.of(a).zid
+        for attachment, now in captured:  # read with the clock of its arrival
+            tail = ros.decode_attachment(attachment).tail
+            refusal, fields = sessions.check_topic_command(tail, me)
+            py = refusal[0] if refusal else (sessions.topic_command_late(fields["deadline_ns"], now) or ("",))[0]
+            cpp = _core.topic_command(tail, me, now, sessions.TOPIC_MAX_AHEAD_NS)
+            assert py == cpp[0] == "", (tail, py, cpp)
+            assert (fields["node"], fields["zid"], fields["deadline_ns"], fields["count"]) == cpp[1:]
+            # and both refuse it for another reader alike
+            assert sessions.check_topic_command(tail, "0123abcd")[0][0] == _core.topic_command(
+                tail, "0123abcd", now, sessions.TOPIC_MAX_AHEAD_NS)[0] == "not_target"
+        commands.close()
+        b.close()
+    finally:
+        tap.undeclare()
+        reader.close()
+        status.close()
+        a.close()

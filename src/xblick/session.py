@@ -651,7 +651,17 @@ def _parse_attachment(attachment, ros_head: bool = False) -> tuple[str, str, dic
             data = ros.decode_attachment(data).tail
         except ros.RosError as error:
             return "invalid", f"its attachment is no ROS attachment: {error}", {}
-    if f'"{COMMAND_FIELD}"'.encode() not in data:
+    return parse_command_bytes(data)
+
+
+def parse_command_bytes(data: bytes, marked: bool = True) -> tuple[str, str, dict]:
+    """``_parse_attachment`` of the bytes of our object alone (after ROS's 33 bytes, or on a key of ours): the one
+    parser of every command object, of a service's request and reply and of a command topic's sample (spec 9.10;
+    C++ ``parse_command_object``). ``count`` is the field of a topic command (an integer like ``deadline_ns``), ``v``
+    a sample's object's version. ``marked`` False (a command topic's sample): the bytes are read by the same rules
+    also without the bytes ``"xblick_command"``, and an object without the field at its top level is kind ``none``
+    with its fields."""
+    if marked and f'"{COMMAND_FIELD}"'.encode() not in data:
         return "none", "", {}
     what = f"its {COMMAND_FIELD} attachment "
     if len(data) > MAX_BYTES:
@@ -669,12 +679,13 @@ def _parse_attachment(attachment, ros_head: bool = False) -> tuple[str, str, dic
         return "invalid", what + "is no valid JSON", {}
     if _depth(record) > MAX_DEPTH:
         return "invalid", what + f"is nested deeper than {MAX_DEPTH}", {}
-    if COMMAND_FIELD not in record:
+    if COMMAND_FIELD not in record and marked:
         return "invalid", what + f"names {COMMAND_FIELD} below its top level", {}
     fields = {"version": _field(record, COMMAND_FIELD, int), "node": _field(record, "node", str),
               "deadline_ns": _field(record, "deadline_ns", int), "zid": _field(record, "zid", str),
-              "clock_ns": _field(record, "clock_ns", int), "checked": _field(record, "checked", list)}
-    return "ours", "", fields
+              "clock_ns": _field(record, "clock_ns", int), "checked": _field(record, "checked", list),
+              "count": _field(record, "count", int), "v": _field(record, "v", int)}
+    return ("ours" if COMMAND_FIELD in record else "none"), "", fields
 
 
 def refuse_on_receipt(kind: str, problem: str, fields: dict, zid: str) -> tuple[str, str] | None:
@@ -706,6 +717,59 @@ def refuse_at_effect(kind: str, fields: dict, now_ns: int) -> tuple[str, str] | 
         return EXPIRED, f"its deadline had passed {(now_ns - deadline) / 1e9:.3f} s before this node came to execute it"
     if deadline - now_ns > MAX_AHEAD_NS:
         return INVALID_COMMAND, f"its deadline lies more than {MAX_AHEAD_NS // 10**9} s ahead"
+    return None
+
+
+# ---------------------------------------------------------------------------- a command on a topic (spec 9.10)
+# A sample of a command topic carries one object after ROS's 33 bytes that is both a sample's object (spec 5.2.2: v 1)
+# and a command object: xblick_command 1, node (the reader's session it is meant for), deadline_ns (on that reader's
+# command clock), count (per publisher entity, from 1, one more per command) and zid (the sending session). The
+# reader's checks, in this order, each a case of its own (C++ ros::check_topic_command; tests/test_queries.py runs one
+# table through both): plain, no_command, malformed, not_target here; unknown_publisher in the reader (ROS's graph);
+# expired and ahead (topic_command_late), count (the reader's last count of that publisher).
+
+TOPIC_MAX_AHEAD_NS = 10**9  # a topic command's deadline at most 1 s ahead (C++ kTopicCommandMaxAheadNs)
+PLAIN, NO_COMMAND, MALFORMED, NOT_TARGET_CASE = "plain", "no_command", "malformed", "not_target"
+UNKNOWN_PUBLISHER, EXPIRED_CASE, AHEAD, COUNT, OTHER_HASH = "unknown_publisher", "expired", "ahead", "count", "hash"
+
+
+def check_topic_command(tail: bytes, zid: str) -> tuple[tuple[str, str] | None, dict]:
+    """``(refusal, fields)`` of the bytes after ROS's 33 of a command topic's sample, for the reader of session
+    ``zid``: ``refusal`` None or ``(case, reason)`` (the module's comment above), ``fields`` the parser's
+    (``parse_command_bytes``). Never raises."""
+    tail = bytes(tail)
+    plain = (PLAIN, "it has no xblick object after ROS's 33 bytes (a stock ROS node, ros2 topic pub?)")
+    if tail[:1] != b"{":  # the object from the first byte on, as a sample's (ros.frame_meta)
+        return plain, {}
+    marked = f'"{COMMAND_FIELD}"'.encode() in tail
+    kind, problem, fields = parse_command_bytes(tail, marked=False)
+    if kind == "invalid":
+        return ((MALFORMED, problem) if marked else plain), fields
+    if fields["v"] != 1:  # ros.TAIL_VERSION: no sample's object of ours
+        return plain, fields
+    if kind == "none":
+        if marked:
+            return (MALFORMED, f"its object names {COMMAND_FIELD} below its top level"), fields
+        return (NO_COMMAND, f"its object has no {COMMAND_FIELD} (no node, deadline and count)"), fields
+    if fields["version"] != COMMAND_VERSION:
+        return (MALFORMED, f"its {COMMAND_FIELD} is not version {COMMAND_VERSION}"), fields
+    if (not fields["node"] or not fields["zid"] or fields["deadline_ns"] is None or fields["deadline_ns"] < 0
+            or fields["count"] is None or fields["count"] < 1):
+        return (MALFORMED, f"its {COMMAND_FIELD} object has no node, zid, deadline_ns and count of at least 1"), fields
+    if fields["node"] != zid:
+        return (NOT_TARGET_CASE, f"it is meant for the reader of session {fields['node']}, this is {zid}"), fields
+    return None, fields
+
+
+def topic_command_late(deadline_ns: int, now_ns: int, max_ahead_ns: int = TOPIC_MAX_AHEAD_NS
+                       ) -> tuple[str, str] | None:
+    """``(case, reason)`` when a topic command's deadline has passed on this PC's command clock ``now_ns``, or lies
+    more than ``max_ahead_ns`` ahead of it; None to go on. Checked on receipt and again right before the effect."""
+    if now_ns >= deadline_ns:
+        return EXPIRED_CASE, f"its deadline had passed {(now_ns - deadline_ns) / 1e9:.3f} s before"
+    if deadline_ns - now_ns > max_ahead_ns:
+        return AHEAD, (f"its deadline lies {(deadline_ns - now_ns) / 1e9:.3f} s ahead (at most "
+                       f"{max_ahead_ns / 1e9:g} s: the sender's clock offset is wrong)")
     return None
 
 

@@ -1,7 +1,8 @@
 """A robot's controller over Durchblick (topics.py): what it is told on the command topic
 ``/<robot>/controller/<instance>/command`` and what it reports on the topics below ``/<robot>/controller/<instance>``
-(its diagnostics on ROS's ``/diagnostics``, ``hardware_id`` the controller). A command reader is strict on the type
-hash and refuses a command without xblick's part of the attachment (ros.RosSubscriber, spec 9.9).
+(its diagnostics on ROS's ``/diagnostics``, ``hardware_id`` the controller). A command reader refuses a publisher of
+another type hash and a command without xblick's part of the attachment and its command object (ros.RosSubscriber,
+spec 9.9, 9.10); a client follows the controller's clock in its status for each command's deadline.
 
 The sides, each usable on its own: a client sends commands (CommandPublisher) and reads the state
 (ControllerSubscriber); a controller, or a simulation in its place, takes the commands (CommandSubscriber) and
@@ -110,28 +111,59 @@ def command_of(message: RobotState) -> Command:
 
 class CommandPublisher:
     """A client's commands to one controller, ``<robot>/controller/<controller>/command`` (module docstring). Stamps
-    must increase: ValueError otherwise, as the controller's side would refuse the command as stale."""
+    must increase: ValueError otherwise, as the controller's side would refuse the command as stale.
 
-    def __init__(self, session: zenoh.Session, robot: str, controller: str, root_frame: str):
+    Each command carries xblick's command object (spec 9.10, ros.CommandSender): meant for the controller whose clock
+    its status (``<controller>/status``, ``ControllerPublisher.status``) gives, with a deadline ``lead`` s ahead on
+    that clock and a count. ``node``: the controller's session when several controllers' statuses come on the topic
+    (else such a command is not sent). The newest command goes out, one the network cannot take is dropped, as in 0.5.
+    A command is not sent while no reader is matched or no controller's clock is known; ``unsent`` counts them, and a
+    warning line says it at most every ros.UNSENT_LINE_S s; :meth:`ready` waits until commands can go out."""
+
+    def __init__(self, session: zenoh.Session, robot: str, controller: str, root_frame: str,
+                 lead: float = MAX_COMMAND_AGE, node: str | None = None):
         self.root_frame = root_frame
         self.key = topics.controller_command(robot, controller)
-        self._publisher = CountedPublisher(session, self.key, cdr_encoding(RobotState))
+        self._sender = ros.CommandSender(ros.of(session).node, self.key, RobotState.TYPE,
+                                         ros.status_topic_of(self.key), lead, node)
+        self._publisher = self._sender.publisher
         self._last_ns = -1
+
+    @property
+    def matched(self) -> bool:
+        return self._sender.matched
+
+    @property
+    def unsent(self) -> int:
+        return self._sender.unsent
+
+    def status(self) -> dict:
+        """matched, readers (their nodes), sent, unsent and the last reason (ros.CommandSender.status)."""
+        return self._sender.status()
+
+    def ready(self, timeout: float) -> bool:
+        """Waits up to ``timeout`` s until a reader is matched and its controller's clock known; True then."""
+        end = time.monotonic() + timeout
+        while not (self._sender.matched and isinstance(self._sender.clock.target(self._sender.target), tuple)):
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.01)
+        return True
 
     def send(self, poses: dict | None = None, joints: dict | None = None, stamp_ns: int | None = None) -> int:
         """``poses``: {controlled frame: (position, quaternion [w, x, y, z])} in the root frame; ``joints``:
         {name: position}. ``stamp_ns``: the command's time (default: now, the wall clock, which gives the controller
-        its latency). Returns the stamp."""
+        its latency). Returns the stamp, also of a command not sent (``unsent``, the class's docstring)."""
         stamp_ns = time.time_ns() if stamp_ns is None else int(stamp_ns)
         if stamp_ns <= self._last_ns:
             raise ValueError(f"command stamp {stamp_ns} is not newer than the last one sent, {self._last_ns}")
         message = command_message(Command(stamp_ns, self.root_frame, dict(poses or {}), dict(joints or {})))
-        self._publisher.put(bytes(message.serialize()))
+        self._sender.put(bytes(message.serialize()))
         self._last_ns = stamp_ns
         return stamp_ns
 
     def close(self):
-        self._publisher.close()
+        self._sender.close()
 
 
 class CommandSubscriber:
@@ -143,24 +175,34 @@ class CommandSubscriber:
     or frame twice or an unreadable one as malformed: ``on_refused(reason)`` is called (in the same thread) and
     :attr:`refused` counts them. A publisher of another type hash has its commands refused the same way, one line
     per publisher (spec 12.8); the commands of other publishers are still taken. :meth:`check` raises an error of
-    the callbacks."""
+    the callbacks.
+
+    Before the payload's checks, the command object (spec 9.10, ros.RosSubscriber): a command without it, one meant
+    for another session's reader, one from a publisher that ROS's graph does not name, one whose deadline has passed
+    or lies more than ``max_ahead`` s ahead, and one whose count does not advance from its publisher's last are
+    refused the same way; the deadline is checked again right before the callback. A sender learns this reader's
+    clock from the controller's status: publish it with ``ControllerPublisher.status`` on this session, else no client
+    sends (ros.CommandSender)."""
 
     def __init__(self, session: zenoh.Session, robot: str, controller: str, callback: Callable[[Command], None],
-                 on_refused: Callable[[str], None] | None = None, max_age: float = MAX_COMMAND_AGE):
+                 on_refused: Callable[[str], None] | None = None, max_age: float = MAX_COMMAND_AGE,
+                 max_ahead: float | None = None):
         self._callback = callback
         self.max_age = max_age
         self._on_refused = on_refused
         self.refused = 0
         self._lock = threading.Condition()
-        self._queue: list = []  # commands, or refusal reasons (str), in arrival order
+        self._queue: list = []  # (command, its deadline), or refusal reasons (str), in arrival order
         self._last_ns: dict[bytes, int] = {}  # publisher gid -> the stamp of its last command taken
         self._closed = False
         self._error: BaseException | None = None
         # a command topic: strict on the type hash, and a command without our part of the attachment is refused
-        # (ros.RosSubscriber, spec 9.9)
+        # (ros.RosSubscriber, spec 9.9, 9.10)
         self._subscriber = ros.of(session).node.subscriber(topics.controller_command(robot, controller),
                                                            RobotState.TYPE, self._on_sample,
                                                            on_refused=self._refuse)
+        if max_ahead is not None:
+            self._subscriber.max_ahead_ns = round(max_ahead * 1e9)
         self._thread = threading.Thread(target=self._run, name="xblick-commands", daemon=True)
         self._thread.start()
         close_at_exit(self, f"the command subscriber of {robot}/{controller}")  # its thread runs the callback
@@ -204,8 +246,18 @@ class CommandSubscriber:
                             f"({sample.gid.hex()[:8]}), {last}")
                 else:
                     self._last_ns[sample.gid] = item.stamp_ns
+            if isinstance(item, Command):
+                if sample.command is None:  # the reader takes no command without its object (ros.RosSubscriber)
+                    raise ros.RosError(f"{self._subscriber.topic}: a command without its object reached the reader")
+                item = (item, sample.command["deadline_ns"])
             self._queue.append(item)
             self._lock.notify_all()
+
+    def _late(self, deadline_ns: int) -> str | None:
+        """Why a command's deadline forbids its effect now (spec 9.10.5), None when it does not."""
+        from .session import command_clock_ns, topic_command_late
+        late = topic_command_late(deadline_ns, command_clock_ns(), self._subscriber.max_ahead_ns)
+        return f"command: refused ({late[0]}) right before its effect: {late[1]}" if late is not None else None
 
     def _run(self):
         while True:
@@ -217,8 +269,9 @@ class CommandSubscriber:
                 ready, self._queue = self._queue, []
             for item in ready:
                 try:
-                    if isinstance(item, Command):  # it may have waited behind a slow callback
-                        item = self._age(item) or item
+                    if isinstance(item, tuple):  # it may have waited behind a slow callback
+                        command, deadline_ns = item
+                        item = self._late(deadline_ns) or self._age(command) or command
                     if isinstance(item, str):
                         self.refused += 1
                         if self._on_refused is not None:
@@ -289,6 +342,7 @@ class ControllerPublisher:
         self._status = CountedPublisher(session, topics.controller(robot, instance, topics.STATUS),
                                         cdr_encoding(DiagnosticArray))
         self._instance = instance
+        self._zid = ros.of(session).zid
 
     def records(self, records: np.ndarray):
         """Publish recorded cycles (count x len(fields)): the batch on record, per record joint_states, tf, wrench."""
@@ -330,8 +384,14 @@ class ControllerPublisher:
 
     def status(self, values: dict):
         """The status at the controller's status rate (module docstring): e.g. active, level, commands_accepted,
-        commands_rejected, last_reject_reason."""
-        self._status.put(bytes(_status_array("status", self._instance, values).serialize()))
+        commands_rejected, last_reject_reason. It also carries ``zid`` and ``clock_ns`` (ros.clock_values): the clock
+        of this session's command reader, which senders follow for the deadline (spec 9.10.7)."""
+        taken = [k for k in ros.CLOCK_KEYS if k in values]
+        if taken:
+            raise ValueError(f"status: {', '.join(taken)} are the command clock's values (spec 9.10.7), set by "
+                             "status()")
+        self._status.put(bytes(_status_array("status", self._instance,
+                                             {**values, **ros.clock_values(self._zid)}).serialize()))
 
     def close(self):
         for p in (self._state, self._hands, self._records, self._diagnostics, self._status):

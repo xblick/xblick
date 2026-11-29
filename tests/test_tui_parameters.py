@@ -133,3 +133,40 @@ def test_parameters_tab_fits(fake, node, tmp_path, size):  # noqa: F811
         assert app.screen.virtual_size.height <= height
 
     run_app(app, test, size=size)
+
+
+def test_a_late_echo_of_a_shown_value_sends_no_set(fake, node, tmp_path):  # noqa: F811
+    """M7 of the command review: a Checkbox's or Select's Changed message with the value the tab last showed from
+    the node's event, delivered after the tab stopped updating (Textual may deliver it late), is the widget's echo,
+    never the user's: no set goes out. A change to another value still does."""
+    from textual.widgets import Checkbox, Select
+    app = tui.XblickApp(fake.connection(), tui.Presets(tmp_path / "presets.json"), discover_every=0.5)
+
+    async def test(pilot):
+        pane = app.query_one(tui.ParametersPane)
+        await until(pilot, lambda: NODE in pane.nodes)
+        await pilot.press("5")
+        pane.open(NODE)
+        await until(pilot, lambda: len(pane.descriptors) == 6)
+        await pilot.pause(0.3)
+        submitted = []
+        submit = pane._submit
+        pane._submit = lambda i, given: submitted.append((i, given)) or submit(i, given)
+        _, draw = field(app, "draw")
+        _, mode = field(app, "mode")
+        # another program's changes, shown from the node's events (_show)
+        app.query_one("#param-nodes").focus()
+        node.set("draw", False)
+        node.set("mode", "accurate")
+        await until(pilot, lambda: draw.value is False and mode.value == "accurate")
+        await pilot.pause(0.3)
+        assert not pane._updating
+        pane.post_message(Checkbox.Changed(draw, False))  # the echo of the shown values, late
+        pane.post_message(Select.Changed(mode, "accurate"))
+        await pilot.pause(0.5)
+        assert submitted == [], submitted
+        pane.post_message(Checkbox.Changed(draw, True))  # another value: the user's
+        await until(pilot, lambda: node["draw"] is True)
+        assert len(submitted) == 1
+
+    run_app(app, test, size=(170, 45))

@@ -183,6 +183,18 @@ NB_MODULE(_core, m)
           }, "data"_a, "zid"_a, "now_ns"_a,
           "(kind, version, node, deadline_ns, zid, clock_ns, checked, refused on receipt, refused at the effect) of "
           "a command's attachment by command.hpp's rules, for the tests");
+    // a command topic's object (command.hpp, spec 9.10): the C++ rules, which tests compare with session.py's
+    m.def("topic_command", [](nb::bytes tail, const std::string& zid, std::int64_t now_ns, std::int64_t max_ahead_ns) {
+              xblick::CommandAttachment a;
+              auto refusal = xblick::check_topic_command(std::string_view(tail.c_str(), tail.size()), zid, a);
+              if (not refusal and a.deadline_ns)
+              {
+                  refusal = xblick::topic_command_late(*a.deadline_ns, now_ns, max_ahead_ns);
+              }
+              return nb::make_tuple(refusal ? refusal->schema : std::string(), a.node, a.zid, a.deadline_ns, a.count);
+          }, "tail"_a, "zid"_a, "now_ns"_a, "max_ahead_ns"_a,
+          "(refusal case or empty, node, zid, deadline_ns, count) of a command topic's object by command.hpp's rules "
+          "(the publisher and count checks aside), for the tests");
     // pairing by stamp (pairing.hpp): history.PartnerHistory pairs with these
     m.attr("PAIR_MAX_OFFSET_NS") = xblick::kPairMaxOffsetNs;
     m.def("partner_period_ns", &xblick::partner_period_ns, "kept"_a,

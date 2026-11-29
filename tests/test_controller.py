@@ -1,19 +1,23 @@
-"""A robot's controller over Durchblick (controller.py): its commands (one message each, addressed, stale ones refused)
-and its records, typed state, hands, status and diagnostics from publisher to subscriber, over real Zenoh sessions."""
+"""A robot's controller over Durchblick (controller.py): its commands (one message each, addressed, with the command
+object of spec 9.10, stale ones refused) and its records, typed state, hands, status and diagnostics from publisher
+to subscriber, over real Zenoh sessions."""
 
+import json
+import logging
 import socket
+import threading
 import time
 
 import numpy as np
 import pytest
 
-from xblick import topics
+from xblick import ros, topics
 from xblick.controller import (ArmFields, Command, CommandPublisher, CommandSubscriber, ControllerPublisher,
-                               ControllerSubscriber, command_of)
-from xblick.msg import JointState, TFMessage, WrenchStamped
+                               ControllerSubscriber, command_message, command_of)
+from xblick.msg import JointState, RobotState, TFMessage, WrenchStamped
 from xblick.parameters import Parameters
 from xblick.robot import RobotStateSubscriber
-from xblick.session import open_session
+from xblick.session import command_clock_ns, open_session
 
 ROOT = "base_link"
 
@@ -42,6 +46,30 @@ def sessions():
     a.close()
 
 
+class Clock:
+    """The controller's status on ``session`` at 50 Hz, which carries its command reader's clock (spec 9.10.7)."""
+
+    def __init__(self, session, robot="robot", controller="arms"):
+        self.publisher = ControllerPublisher(session, robot, controller, ["time"], [], ROOT)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.wait(0.02):
+            self.publisher.status({"active": "true"})
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
+        self.publisher.close()
+
+
+def ready(publisher: CommandPublisher):
+    assert publisher.ready(5.0), publisher.status()
+    return publisher
+
+
 POSE = (np.array([0.4, 0.2, 1.0]), np.array([1.0, 0.0, 0.0, 0.0]))
 
 
@@ -51,8 +79,8 @@ def test_one_message_per_command_addressed_to_its_controller(sessions):
     other: list[Command] = []
     reader = CommandSubscriber(b, "robot", "arms", got.append)
     other_reader = CommandSubscriber(b, "robot", "arms_test", other.append)
-    time.sleep(0.3)  # the subscribers reach the other session
-    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
 
     # pose and posture with one stamp: one command, both parts
     commands.send({"left_tcp": POSE}, {"left_shoulder_1": 0.1, "left_shoulder_2": -0.2}, stamp_ns=2_000)
@@ -71,10 +99,12 @@ def test_one_message_per_command_addressed_to_its_controller(sessions):
     assert got[3].poses == {} and got[3].joints == {}
     time.sleep(0.1)
     assert other == [] and reader.refused == 0  # another controller's commands do not reach this one
+    assert commands.status()["sent"] == 4 and commands.unsent == 0
     reader.check()
     for r in (reader, other_reader):
         r.close()
     commands.close()
+    clock.close()
 
 
 def test_stale_and_frameless_commands_are_refused(sessions):
@@ -82,15 +112,15 @@ def test_stale_and_frameless_commands_are_refused(sessions):
     got: list[Command] = []
     refusals: list[str] = []
     reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
-    time.sleep(0.3)
-    first = CommandPublisher(a, "robot", "arms", ROOT)
-    second = CommandPublisher(a, "robot", "arms", ROOT)  # a second client of the same controller
-    from xblick.controller import command_message
+    clock = Clock(b)
+    first = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    second = ready(CommandPublisher(a, "robot", "arms", ROOT))  # a second client of the same controller
     first.send({"left_tcp": POSE}, stamp_ns=5_000)
     wait_until(lambda: len(got) == 1)
-    # the same publisher's command again, and an older one of it (sent past CommandPublisher's own check): stale
+    # the same publisher's command again, and an older one of it (sent past CommandPublisher's own check, each with a
+    # fresh command object): stale by the payload's stamp, the check of 0.5 that stays
     for stamp in (5_000, 4_000):
-        first._publisher.put(bytes(command_message(Command(stamp, ROOT, {"left_tcp": POSE}, {})).serialize()))
+        first._sender.put(bytes(command_message(Command(stamp, ROOT, {"left_tcp": POSE}, {})).serialize()))
     wait_until(lambda: len(refusals) == 2)
     assert all("not newer" in r for r in refusals) and reader.refused == 2 and len(got) == 1
     # the stamps count per publisher: a second client's own older stamp is taken, it does not block or get blocked
@@ -99,7 +129,7 @@ def test_stale_and_frameless_commands_are_refused(sessions):
     assert got[1].stamp_ns == 4_000
     with pytest.raises(ValueError, match="not newer"):
         first.send(stamp_ns=5_000)  # the publisher refuses its own non-increasing stamps
-    frameless = CommandPublisher(a, "robot", "arms", "")
+    frameless = ready(CommandPublisher(a, "robot", "arms", ""))
     frameless.send({"left_tcp": POSE}, stamp_ns=6_000)
     wait_until(lambda: len(refusals) == 3)
     assert "frame" in refusals[2] and len(got) == 2
@@ -107,14 +137,14 @@ def test_stale_and_frameless_commands_are_refused(sessions):
     wait_until(lambda: len(got) == 3)
 
     # a wall-clock stamp too old (a backlog) or from the future (the clocks disagree): refused
-    clock = CommandPublisher(a, "robot", "arms", ROOT)
-    clock.send(joints={"left_shoulder_1": 0.2}, stamp_ns=time.time_ns() - 2_000_000_000)
+    wall = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    wall.send(joints={"left_shoulder_1": 0.2}, stamp_ns=time.time_ns() - 2_000_000_000)
     wait_until(lambda: len(refusals) == 4)
     assert "from now" in refusals[3] and len(got) == 3
-    clock.send(joints={"left_shoulder_1": 0.2}, stamp_ns=time.time_ns() + 60_000_000_000)
+    wall.send(joints={"left_shoulder_1": 0.2}, stamp_ns=time.time_ns() + 60_000_000_000)
     wait_until(lambda: len(refusals) == 5)
     assert "from now" in refusals[4] and len(got) == 3
-    clock.close()
+    wall.close()
     # a joint or a frame twice: refused (as the bridge does), not the last one taken
     message = command_message(Command(8_000, ROOT, {"left_tcp": POSE}, {"left_shoulder_1": 0.1}))
     message.joint_state.name.append("left_shoulder_1")
@@ -125,34 +155,214 @@ def test_stale_and_frameless_commands_are_refused(sessions):
     reader.close()
     for p in (first, second, frameless):
         p.close()
+    clock.close()
 
 
 def put_command(session, robot, controller, payload: bytes, type_hash: str, gid: bytes = bytes(16),
                 tail: dict | bytes | None = None):
     """A command sample put by hand on the controller's topic, with ROS's 33 bytes and ``tail`` (our object)."""
-    from xblick import ros
-    from xblick.msg import RobotState
     key = ros.data_key(session.ros.domain, topics.controller_command(robot, controller), RobotState.TYPE, type_hash)
     ros._raw(session).put(key, payload, attachment=ros.encode_attachment(1, time.time_ns(), gid,
                                                                          {"v": 1} if tail is None else tail))
+
+
+def a_payload(stamp_ns=None) -> bytes:
+    stamp_ns = time.time_ns() if stamp_ns is None else stamp_ns
+    return bytes(command_message(Command(stamp_ns, ROOT, {}, {"j": 0.1})).serialize())
+
+
+def command_tail(node: str, sender: str, n: int, /, ahead_s: float = 0.2, **changes) -> dict:
+    """A command topic's object (spec 9.10.1) for the reader ``node`` from the session ``sender`` with count ``n``,
+    ``changes`` merged in (None removes a field)."""
+    tail = {"v": 1, "seq": n, "publish_ns": time.time_ns(), "source": "", "xblick_command": 1, "node": node,
+            "deadline_ns": command_clock_ns() + round(ahead_s * 1e9), "count": n, "zid": sender}
+    tail.update(changes)
+    return {k: v for k, v in tail.items() if v is not None}
+
+
+def robot_state_hash():
+    return ros.hash_of(RobotState.TYPE)
 
 
 @pytest.mark.parametrize("tail", [b"", b'{"x":1}', b'{"v":true}'], ids=["ros only", "another object", "v true"])
 def test_a_command_without_our_object_is_refused(sessions, tail):
     """A command sample with ROS's 33 bytes only (a stock node, ros2 topic pub), or with a rest that is no object of
     ours, is refused (spec 9.9.3): on_refused and refused, nothing taken."""
-    from xblick import ros
-    from xblick.controller import command_message
-    from xblick.msg import RobotState
     a, b = sessions
     got, refusals = [], []
     reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
     time.sleep(0.3)
-    payload = bytes(command_message(Command(time.time_ns(), ROOT, {}, {"j": 0.1})).serialize())
-    put_command(a, "robot", "arms", payload, ros.hash_of(RobotState.TYPE), tail=tail)
+    put_command(a, "robot", "arms", a_payload(), robot_state_hash(), tail=tail)
     wait_until(lambda: refusals)
     assert "without xblick's part of the attachment" in refusals[0] and got == [] and reader.refused == 1
     reader.close()
+
+
+# each case of spec 9.10.4 that the object alone decides (an announced publisher's gid and session, where the case
+# needs them); "minimal" is the review's probe {"v":1}, which 0.6 before this rule took
+OBJECT_CASES = {
+    "minimal": (lambda me, a: {"v": 1}, "no_command"),
+    "command field only": (lambda me, a: {"v": 1, "xblick_command": 1}, "malformed"),
+    "no zid": (lambda me, a: command_tail(me, a, 1, zid=None), "malformed"),
+    "no count": (lambda me, a: command_tail(me, a, 1, count=None), "malformed"),
+    "count 0": (lambda me, a: command_tail(me, a, 0), "malformed"),
+    "count true": (lambda me, a: command_tail(me, a, 1, count=True), "malformed"),
+    "deadline 1.0": (lambda me, a: command_tail(me, a, 1, deadline_ns=1.0), "malformed"),
+    "version 2": (lambda me, a: command_tail(me, a, 1, xblick_command=2), "malformed"),
+    "nested 17 deep": (lambda me, a: json.dumps(command_tail(me, a, 1)).encode()[:-1] + b',"x":' + b"[" * 16
+                       + b"]" * 16 + b"}", "malformed"),
+    "another reader": (lambda me, a: command_tail("0123abcd", a, 1), "not_target"),
+    "another session": (lambda me, a: command_tail(me, "0123abcd", 1), "unknown_publisher"),
+    "deadline passed": (lambda me, a: command_tail(me, a, 1, ahead_s=-0.01), "expired"),
+    "deadline 5 s ahead": (lambda me, a: command_tail(me, a, 1, ahead_s=5.0), "ahead"),
+}
+
+
+@pytest.mark.parametrize("case", list(OBJECT_CASES))
+def test_a_command_object_that_breaks_a_rule_is_refused(sessions, case):
+    """Spec 9.10.4: each sample whose command object breaks a rule is refused with its case, one line per publisher
+    and case, counted (refused, on_refused); nothing reaches the callback. The publisher is announced (a ROS
+    publisher of the topic in session a), so that only the object decides."""
+    a, b = sessions
+    got, refusals = [], []
+    reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
+    announced = ros.of(a).node.publisher(topics.controller_command("robot", "arms"), RobotState.TYPE)
+    time.sleep(0.3)
+    tail, expected = OBJECT_CASES[case]
+    for _ in range(2):
+        put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=announced.gid,
+                    tail=tail(ros.of(b).zid, ros.of(a).zid))
+    wait_until(lambda: len(refusals) == 2)
+    time.sleep(0.1)
+    assert all(f"({expected}, publisher {announced.gid.hex()[:8]})" in r for r in refusals), refusals
+    assert got == [] and reader.refused == 2
+    announced.close()
+    reader.close()
+
+
+def test_a_forged_object_from_another_gid_is_refused_and_the_real_sender_goes_on(sessions, caplog):
+    """A raw Zenoh put with the right hash and an object that would pass (this reader's node, a deadline ahead, count
+    1, the real sender's session) from a gid that no publisher token names: refused (unknown_publisher), with one line
+    per gid. A forged count far ahead from that gid does not block the real sender, whose counts are its own. The
+    object authenticates nobody: a put that copies the real sender's gid is taken (spec 9.10.9)."""
+    a, b = sessions
+    got, refusals = [], []
+    reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    forged = bytes(range(16))
+    with caplog.at_level(logging.ERROR, logger="xblick"):
+        for count in (1, 10**15):
+            put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=forged,
+                        tail=command_tail(ros.of(b).zid, ros.of(a).zid, count))
+        wait_until(lambda: len(refusals) == 2)
+    assert all("(unknown_publisher, publisher 00010203)" in r for r in refusals) and got == []
+    assert sum("unknown_publisher" in r.getMessage() for r in caplog.records) == 1  # one line per gid and case
+    commands.send(joints={"j": 0.1})
+    wait_until(lambda: len(got) == 1)
+    assert reader.refused == 2
+    reader.check()
+    commands.close()
+    clock.close()
+    reader.close()
+
+
+def test_two_publishers_on_one_command_topic_count_each_on_their_own(sessions):
+    """Two clients of one controller: each publisher's count is its own (spec 9.10.4). Both are taken interleaved; a
+    repeated count of the first (a copy of its last object) is refused and does not touch the second."""
+    a, b = sessions
+    got, refusals = [], []
+    reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
+    clock = Clock(b)
+    first = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    second = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    for k in range(3):
+        first.send(joints={"j": 0.1 * k})
+        second.send(joints={"j": -0.1 * k})
+    wait_until(lambda: len(got) == 6)
+    assert first._sender.count == 3 and second._sender.count == 3
+    # first's count 3 again (its publisher's gid and session): refused, second goes on
+    put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=first._publisher.gid,
+                tail=command_tail(ros.of(b).zid, ros.of(a).zid, 3))
+    wait_until(lambda: refusals)
+    assert f"(count, publisher {first._publisher.gid.hex()[:8]})" in refusals[0] and "does not advance" in refusals[0]
+    second.send(joints={"j": 0.5})
+    first.send(joints={"j": 0.5})
+    wait_until(lambda: len(got) == 8)
+    assert reader.refused == 1
+    reader.check()
+    for p in (first, second, reader, clock):
+        p.close()
+
+
+def test_a_sender_whose_clock_is_stale_sends_nothing_and_says_so(sessions, caplog):
+    """Spec 9.10.7: a sender follows the reader's clock in the controller's status; once no status came for
+    ros.CLOCK_FRESH_S, it sends nothing (unsent, one warning line), and with the status back it sends again."""
+    a, b = sessions
+    got = []
+    reader = CommandSubscriber(b, "robot", "arms", got.append)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    commands.send(joints={"j": 0.0})
+    wait_until(lambda: len(got) == 1)
+    clock.close()
+    time.sleep(ros.CLOCK_FRESH_S + 0.3)
+    with caplog.at_level(logging.WARNING, logger="xblick"):
+        commands.send(joints={"j": 0.1})
+        commands.send(joints={"j": 0.2})
+    time.sleep(0.3)
+    assert len(got) == 1 and commands.unsent == 2 and "no clock of a reader" in commands.status()["last_unsent"]
+    lines = [r.getMessage() for r in caplog.records if "not sent" in r.getMessage()]
+    assert len(lines) == 1 and "no clock of a reader" in lines[0], lines  # at most one line per UNSENT_LINE_S
+    clock = Clock(b)
+    ready(commands).send(joints={"j": 0.3})
+    wait_until(lambda: len(got) == 2)
+    for p in (commands, reader, clock):
+        p.close()
+
+
+def test_a_sender_without_a_reader_warns_and_counts(sessions, caplog):
+    """Spec 9.10.8: no matched reader: send() returns, puts nothing, counts it (unsent) and says it in one warning
+    line at most every ros.UNSENT_LINE_S."""
+    a, _ = sessions
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    with caplog.at_level(logging.WARNING, logger="xblick"):
+        for k in range(3):
+            commands.send(joints={"j": 0.1 * k})
+    assert not commands.matched and commands.unsent == 3 and commands.status()["sent"] == 0
+    lines = [r.getMessage() for r in caplog.records if "not sent" in r.getMessage()]
+    assert len(lines) == 1 and "no reader of the command topic is matched" in lines[0], lines
+    commands.close()
+
+
+def test_two_readers_are_named_and_a_command_goes_to_one(caplog):
+    """Spec 9.10.8: two readers announce a subscription (a simulation and a robot on one domain): one warning line
+    names both nodes. Both statuses give a clock, so without a node nothing is sent; with node, only that reader
+    takes the command and the other refuses it (not_target)."""
+    port = free_port()
+    a = open_session(listen=[f"127.0.0.1:{port}"])
+    b, c = (open_session(connect=[f"127.0.0.1:{port}"]) for _ in range(2))
+    got_b, got_c, refused_c = [], [], []
+    reader_b = CommandSubscriber(b, "robot", "arms", got_b.append)
+    reader_c = CommandSubscriber(c, "robot", "arms", got_c.append, on_refused=refused_c.append)
+    clocks = [Clock(b), Clock(c)]
+    with caplog.at_level(logging.WARNING, logger="xblick"):
+        commands = CommandPublisher(a, "robot", "arms", ROOT)
+        wait_until(lambda: len(commands.status()["readers"]) == 2)
+        time.sleep(0.3)
+        commands.send(joints={"j": 0.0})
+    lines = [r.getMessage() for r in caplog.records if "readers announce a subscription" in r.getMessage()]
+    assert len(lines) == 1 and all(n in lines[0] for n in commands.status()["readers"]), lines
+    assert commands.unsent == 1 and "2 readers' clocks" in commands.status()["last_unsent"]
+    commands.close()
+    to_b = ready(CommandPublisher(a, "robot", "arms", ROOT, node=ros.of(b).zid))
+    to_b.send(joints={"j": 0.1})
+    wait_until(lambda: got_b and refused_c)
+    assert got_c == [] and "(not_target" in refused_c[0]
+    for p in (to_b, reader_b, reader_c, *clocks):
+        p.close()
+    for s in (c, b, a):
+        s.close()
 
 
 def test_a_command_publisher_of_another_type_hash_is_refused_and_the_others_taken(sessions):
@@ -162,44 +372,44 @@ def test_a_command_publisher_of_another_type_hash_is_refused_and_the_others_take
     a, b = sessions
     got, refusals = [], []
     reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
+    clock = Clock(b)
     time.sleep(0.3)
     for _ in range(2):
         put_command(a, "robot", "arms", b"\x00\x01\x00\x00", "RIHS01_" + "0" * 64, gid=bytes(range(16)))
     wait_until(lambda: len(refusals) == 2)
     assert all("another type" in r and "publisher 00010203" in r for r in refusals), refusals
-    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
     commands.send(joints={"left_shoulder_1": 0.1})
     wait_until(lambda: len(got) == 1)
     assert reader.refused == 2 and len(refusals) == 2
     reader.check()
     commands.close()
+    clock.close()
     reader.close()
 
 
 def test_a_command_stamp_ahead_from_another_publisher_does_not_block(sessions):
-    """The last stamp is kept per publisher (gid): a sample stamped ahead of time by another publisher does not make
-    the real client's commands stale."""
-    from xblick.controller import command_message
+    """The last stamp is kept per publisher (gid): a command stamped ahead of time by another publisher does not
+    make the real client's commands stale."""
     a, b = sessions
     got, refusals = [], []
     reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
-    time.sleep(0.3)
-    from xblick import ros
-    from xblick.msg import RobotState
-    ahead = bytes(command_message(Command(time.time_ns() + 200_000_000, ROOT, {}, {"j": 0.0})).serialize())
-    put_command(a, "robot", "arms", ahead, ros.hash_of(RobotState.TYPE), gid=bytes(range(16)))
+    clock = Clock(b)
+    other = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    other.send(joints={"j": 0.0}, stamp_ns=time.time_ns() + 200_000_000)
     wait_until(lambda: len(got) == 1)
-    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
     commands.send(joints={"j": 0.1})
     wait_until(lambda: len(got) == 2)
     assert refusals == []
     reader.check()
-    commands.close()
-    reader.close()
+    for p in (other, commands, clock, reader):
+        p.close()
 
 
 def test_a_command_that_waited_behind_a_slow_callback_is_refused_as_too_old(sessions):
-    """The age is checked again right before the callback: a backlog behind a slow callback does not run late."""
+    """The deadline and the age are checked again right before the callback: a backlog behind a slow callback does
+    not run late (spec 9.10.5)."""
     a, b = sessions
     got, refusals = [], []
 
@@ -208,15 +418,16 @@ def test_a_command_that_waited_behind_a_slow_callback_is_refused_as_too_old(sess
         time.sleep(0.4)
 
     reader = CommandSubscriber(b, "robot", "arms", slow, on_refused=refusals.append, max_age=0.2)
-    time.sleep(0.3)
-    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
     for k in range(3):
         commands.send(joints={"j": 0.1 * k})
     wait_until(lambda: len(got) + len(refusals) == 3)
-    assert len(got) == 1 and len(refusals) == 2 and all("from now" in r for r in refusals), refusals
+    assert len(got) == 1 and len(refusals) == 2, refusals
+    assert all("(expired) right before its effect" in r for r in refusals), refusals
     reader.check()
-    commands.close()
-    reader.close()
+    for p in (commands, clock, reader):
+        p.close()
 
 
 def fields_and_arms():
@@ -266,7 +477,12 @@ def test_records_typed_state_hands_and_diagnostics(sessions):
 
     wait_until(lambda: batches and len(joints) == 3 and len(tf) == 3 and len(wrench) == 3 and hands and statuses
                and fast)
-    assert {v.key: v.value for v in fast[0].values} == {"active": "true", "commands_rejected": "2"}
+    values = {v.key: v.value for v in fast[0].values}
+    # the command reader's clock rides along (spec 9.10.7): this session's zid, its command clock when it was sent
+    assert values.pop("zid") == ros.of(a).zid and 0 < int(values.pop("clock_ns")) <= command_clock_ns()
+    assert values == {"active": "true", "commands_rejected": "2"}
+    with pytest.raises(ValueError, match="command clock"):
+        state.status({"clock_ns": "1"})
     assert fast[0].hardware_id == "arms"
     np.testing.assert_array_equal(batches[0], records)
     assert joints[2].name == ["A1", "A2"] and joints[2].position[1] == pytest.approx(2.5)

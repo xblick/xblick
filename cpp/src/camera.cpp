@@ -1411,13 +1411,13 @@ namespace xblick
         return deadline;
     }
 
-    std::optional<CommandTarget> target_of(const zenoh::Reply& reply, std::int64_t answered_ns)
+    std::optional<CommandTarget> target_of(const zenoh::Reply& reply, std::int64_t answered_ns, bool ros_head)
     {
         if (not reply.is_ok())
         {
             return std::nullopt;
         }
-        const CommandAttachment a = attachment_of(reply.get_ok().get_attachment());
+        const CommandAttachment a = attachment_of(reply.get_ok().get_attachment(), ros_head);
         if (a.kind == CommandAttachment::Kind::none)
         {
             return std::nullopt;
@@ -1480,13 +1480,13 @@ namespace xblick
         return error_schema(reply) == p::kNotTarget;
     }
 
-    bool checked(const zenoh::Reply& reply, const std::optional<CommandTarget>& to)
+    bool checked(const zenoh::Reply& reply, const std::optional<CommandTarget>& to, bool ros_head)
     {
         if (not to or not reply.is_ok())
         {
             return false;
         }
-        const CommandAttachment a = attachment_of(reply.get_ok().get_attachment());
+        const CommandAttachment a = attachment_of(reply.get_ok().get_attachment(), ros_head);
         if (a.kind != CommandAttachment::Kind::ours or a.version != static_cast<std::int64_t>(p::kCommandVersion) or
             a.zid != to->node or not a.checked)
         {

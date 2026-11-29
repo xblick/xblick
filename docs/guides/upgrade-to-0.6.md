@@ -120,13 +120,22 @@ Command and control topics and services with a message type are ROS topics and s
 
 These rules apply:
 
-- A reader of a command topic always stops at a sample of another type hash.
+- A reader of a command topic refuses the samples of a publisher of another type hash and takes the others'.
 - A command sample or request without Durchblick's JSON object after ROS's 33 bytes is refused with one line. A
   stock ROS node and `ros2 topic pub` send such samples. For a service, the refusal is an error reply. An option to
   accept such commands is [issue #52](https://github.com/xblick/xblick/issues/52).
+- A command sample carries a command object, as a command service's request does: the controller's session it is
+  meant for, a deadline on the controller's clock, a count per publisher and the sender's session. A sample without
+  it, meant for another controller, from a publisher not in ROS's graph, past its deadline or with a count that does
+  not advance is refused
+  ([the wire specification](../project/one-wire-format-spec.md#910-the-command-object-on-a-topic)).
 - The checks of 0.5 on a command stay: the node, the deadline and the stamp.
+- A sender takes the controller's clock from its status. A controller that reads commands puts `zid` and `clock_ns`
+  into its status (`ControllerPublisher.status` does it, `ros::clock_values` in C++). Without that status, a client
+  sends nothing: it counts the commands as unsent and says it in one line every 5 s.
 
 The robot's software, or a bridge to it, must serve the controller manager and the torque step as these ROS services.
+A controller with its own copy of the protocol must check the command object and put its clock into its status.
 
 ## Recordings
 

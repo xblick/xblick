@@ -348,12 +348,17 @@ elif kind == "overlay":  # its thread draws and publishes
         overlay.put(time.time_ns(), "exit", np.zeros((120, 160, 3), np.uint8), None)
         time.sleep(0.01)
 elif kind == "commands":  # its thread runs the callback, which publishes
-    from xblick.controller import CommandPublisher, CommandSubscriber
+    from xblick.controller import CommandPublisher, CommandSubscriber, ControllerPublisher
 
     echo = CountedPublisher(s, "exit/echo", "std_msgs/msg/Float64MultiArray")  # a type, as every topic has
     commands = CommandSubscriber(s, "exit", "arms", lambda command: [echo.put(b"x" * 1000) for _ in range(20)])
+    state = ControllerPublisher(s, "exit", "arms", ["time"], [], "base")  # its status: the reader's clock (9.10.7)
     sender = CommandPublisher(s, "exit", "arms", "base")
+    end = time.monotonic() + 10
+    while not sender.ready(0.05) and time.monotonic() < end:
+        state.status({})
     for i in range(300):
+        state.status({})
         sender.send(joints={"a": float(i)})
 elif kind == "recorder":  # its writer, discovery and status threads, its parameters
     from xblick.recording import Recorder

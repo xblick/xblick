@@ -38,8 +38,8 @@
 //
 // Command and control topics with a message type (a controller's command, a robot's command/joints and command/tf, a
 // controller's torque_step, a controller manager's services) are ROS topics and services as all others (David,
-// 2026-11-29); their readers are always strict on the type hash, and a command sample without our object after ROS's
-// 33 bytes is refused (ros::refuses_without_tail).
+// 2026-11-29); their readers refuse a publisher of another type hash, and a command sample without our object after
+// ROS's 33 bytes, or without the command object in it (spec 9.10, command.hpp check_topic_command), is refused.
 //
 // Every sample, request and reply carries ROS's 33-byte attachment; frames, clouds, camera_info, ring notes,
 // detections and diagnostics carry after it our JSON object {"v":1,"seq":<frame number>,"publish_ns":<ns>,
