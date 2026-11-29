@@ -676,7 +676,7 @@ TYPE_HASHES = {
 
 # Every message type of TYPE_HASHES: True when it has Buffer fields (rosidl has_buffer_fields_<pkg>__msg__<Name>(): an
 # unbounded uint8[] field of its own or of a type it uses). ROS's: asked of a Lyrical install (rmw_zenoh_cpp 0.10.6,
-# vision_msgs 4.2.0); ours by the same rule (spec 6.1). tests/test_ros.py checks every message type over msgdefs.py
+# vision_msgs 4.2.0); ours by the same rule (spec 6.4). tests/test_ros.py checks every message type over msgdefs.py
 BUFFER_FIELDS = {
     "moveit_msgs/msg/RobotState": False,
     "builtin_interfaces/msg/Time": False,
@@ -745,7 +745,7 @@ def hash_of(type_name: str) -> str:
 def add_message_type(type_name: str, lookup: Callable[[str], str]):
     """Makes a message type that TYPE_HASHES lacks known for this process (a channel of another program's recording
     that ``xblick play`` plays, from the definitions in its MCAP schema): its hash ``message_hash`` over ``lookup``
-    and its buffer status (an unbounded ``uint8[]`` field of its own or of a type it uses, spec 6.1) from the same
+    and its buffer status (an unbounded ``uint8[]`` field of its own or of a type it uses, spec 6.4) from the same
     definitions. RosError for a definition it cannot read, or for a type that is known with another hash."""
     dds_type(type_name)
     found = message_hash(type_name, lookup)
@@ -1274,13 +1274,23 @@ class Ros:
         """The values that this session's command readers of ``topic`` give their controller's status (spec 9.10.6):
         per publisher gid its refusals (``refused/<gid hex>``: "<count> <last case>") and, once a reader stopped
         taking commands, ``commands_stopped`` with its error; {} without a reader. ControllerPublisher.status adds
-        them, as the clock (clock_values)."""
+        them, as the clock (clock_values). While a reader of the topic takes commands, only the readers that take
+        them give values: a reader that stopped and was not closed does not mark a working one as stopped. Only when
+        every reader stopped do their values, ``commands_stopped`` among them, go into the status."""
         with self._lock:
             readers = list(self._command_readers.get(topic, ()))
+        taking = [r for r in readers if r.stopped is None]
         values: dict = {}
-        for reader in readers:
+        for reader in taking or readers:
             values.update(reader.status_values())
         return values
+
+    def takes_commands(self, topic: str) -> bool:
+        """Whether a command reader of ``topic`` in this session takes commands: one is open and has not stopped
+        (spec 9.10.7: only then does its controller's status carry the clock)."""
+        with self._lock:
+            readers = list(self._command_readers.get(topic, ()))
+        return any(reader.stopped is None for reader in readers)
 
     def add_node(self, name: str, namespace: str = "/") -> RosNode:
         node = RosNode(self, check_node_name(name), namespace)
@@ -1900,12 +1910,17 @@ class CommandClock:
     status names (its token's zid equals the status's ``zid``): a status of a publisher no token names (a raw put, a
     playback of a recorded status) or of another session is ignored, counted (``ignored``) and said in one line per
     publisher. ``own_gid()``: the sender's gid; the reader's refusals of it (``refused/<gid>`` in the status, spec
-    9.10.6) are kept (``refused_by_reader``) and said in one warning line per reader and case."""
+    9.10.6) are kept per reader (``refused_by``) and said in one warning line per reader and case."""
 
-    def __init__(self, node: RosNode, status_topic: str, own_gid: Callable[[], bytes] | None = None):
+    def __init__(self, node: RosNode, status_topic: str, own_gid: Callable[[], bytes] | None = None,
+                 is_target: Callable[[str], bool] = lambda zid: True):
         from .msg import DiagnosticArray
         self.topic = status_topic
         self._own_gid = own_gid
+        self._is_target = is_target
+        self._stopped: dict[str, tuple[float, str]] = {}  # reader zid -> (when, why), its commands_stopped
+        self._refused: dict[str, str] = {}  # reader zid -> "<count> <case>" of this sender's gid
+        self._unannounced: dict[str, str] = {}  # reader zid -> its refused/unannounced
         self._lock = threading.Lock()
         self._offsets: dict[str, collections.deque] = {}
         self._announced: dict[bytes, str] = {}  # status publisher gid -> its token's zid
@@ -1913,7 +1928,6 @@ class CommandClock:
         self._said: set = set()
         self.ignored = 0
         self.last_ignored = ""
-        self.refused_by_reader = ""  # "<count> <case> (reader session <zid>)", the last a reader's status said
         self._refusal_said: set = set()
         pattern = "/".join([ADMIN_SPACE, str(node.ros.domain), "*", "*", "*", PUBLISHER, "*", "*", "*",
                             mangle(status_topic), "**"])
@@ -1959,6 +1973,8 @@ class CommandClock:
             values = {kv.key: kv.value for kv in status.values}
             zid, clock = values.get("zid"), values.get("clock_ns", "")
             if not zid or not re.fullmatch(r"[0-9]{1,18}", clock):
+                if token_zid is not None and STOPPED_KEY in values:  # a reader that stopped gives no clock
+                    self._reader_state(token_zid, values)
                 continue
             if token_zid is None:
                 self._ignore(sample.gid, "no publisher token of the status topic in ROS's graph has its gid (a raw "
@@ -1976,36 +1992,72 @@ class CommandClock:
                         old.popleft()
                     if not old:
                         del self._offsets[z]
-            if self._own_gid is not None:
-                self._refusals_of(zid, values.get(f"{REFUSED_PREFIX}{self._own_gid().hex()}"))
+            self._reader_state(zid, values)
+
+    def _reader_state(self, zid: str, values: dict):
+        """A status of the reader of session ``zid``: whether it stopped taking commands (``commands_stopped``: its
+        clock is forgotten at once, and target() names the reason), its refusals of this sender (``refused/<own
+        gid>``) and of publishers it does not know (``refused/unannounced``), kept per reader (spec 9.10.6)."""
+        stopped = values.get(STOPPED_KEY)
+        with self._lock:
+            if stopped is not None:
+                self._stopped[zid] = (time.monotonic(), stopped)
+                self._offsets.pop(zid, None)
+            else:
+                self._stopped.pop(zid, None)
+            self._unannounced[zid] = values.get(REFUSED_UNANNOUNCED_KEY, "")
+        if self._own_gid is not None:
+            self._refusals_of(zid, values.get(f"{REFUSED_PREFIX}{self._own_gid().hex()}"))
 
     def _refusals_of(self, zid: str, value: str | None):
-        """The reader of session ``zid`` refused commands of this sender: kept and said (one line per reader and
-        case)."""
+        """The reader of session ``zid`` refused commands of this sender: kept per reader and said (one line per
+        reader and case). A ``not_target`` of a reader that is not this sender's target (``is_target``) is the normal
+        case beside a second controller: kept, but not said."""
         if value is None:
             return
         count, _, case = value.partition(" ")
         with self._lock:
-            self.refused_by_reader = f"{value} (reader session {zid})"
-            say = (zid, case) not in self._refusal_said and len(self._refusal_said) < MAX_SAID
+            self._refused[zid] = value
+            say = ((zid, case) not in self._refusal_said and len(self._refusal_said) < MAX_SAID
+                   and (case != "not_target" or self._is_target(zid)))
             if say:
                 self._refusal_said.add((zid, case))
         if say:
             log.warning(f"{self.topic.rpartition('/')[0]}/command: the reader of session {zid} refused {count} "
                         f"command(s) of this sender, the last as {case} (its status, spec 9.10.6)")
 
+    def refused_by(self, zid: str | None) -> str:
+        """The last refusals of this sender that the reader of session ``zid`` stated: "<count> <case> (reader
+        session <zid>)", or ""."""
+        with self._lock:
+            value = self._refused.get(zid) if zid is not None else None
+        return f"{value} (reader session {zid})" if value else ""
+
+    def unannounced_of(self, zid: str | None) -> str:
+        """The reader's count of refused commands of publishers that it does not know (``refused/unannounced``,
+        "<count> <last case>"), or "": a sender whose token the reader has not seen sees its refusals there."""
+        with self._lock:
+            return self._unannounced.get(zid, "") if zid is not None else ""
+
     def target(self, node: str | None = None) -> tuple[str, int] | str:
         """``(zid, offset_ns)`` of the reader that a command goes to: ``node``, or the one reader whose clock came
-        within CLOCK_FRESH_S; else why there is none (no clock, a stale one, or several readers and no ``node``)."""
+        within CLOCK_FRESH_S; else why there is none (no clock, a stale one, a reader that stopped taking commands,
+        or several readers and no ``node``)."""
         at = time.monotonic()
         with self._lock:
             fresh = {z: max(o for _, o in kept) for z, kept in self._offsets.items()
                      if kept and kept[-1][0] >= at - CLOCK_FRESH_S}
+            stopped = {z: why for z, (when, why) in self._stopped.items() if when >= at - CLOCK_FRESH_S}
+        if node is not None and node in stopped:
+            return f"the reader of session {node} stopped taking commands: {stopped[node]}"
         if node is not None:
             if node in fresh:
                 return node, fresh[node]
             return (f"no clock of the reader of session {node} on {self.topic} within {CLOCK_FRESH_S:g} s (its status "
                     "stopped, or it is not up)")
+        if not fresh and len(stopped) == 1:
+            (z, why), = stopped.items()
+            return f"the reader of session {z} stopped taking commands: {why}"
         if len(fresh) == 1:
             return next(iter(fresh.items()))
         if not fresh:
@@ -2058,7 +2110,18 @@ class CommandSender:
                             mangle(topic), "**"])
         # in Zenoh's thread (no thread of its own: it ends with the session, as the publisher)
         self._readers = self.publisher._raw.liveliness().declare_subscriber(pattern, self._on_reader, history=True)
-        self.clock = CommandClock(node, status_topic, lambda: self.publisher.gid)
+        self._last_node: str | None = None  # the reader session the last command went to
+        self.clock = CommandClock(node, status_topic, lambda: self.publisher.gid, self._is_target)
+
+    def _is_target(self, zid: str) -> bool:
+        return zid == (self.target if self.target is not None else self._last_node)
+
+    def pin(self, node: str):
+        """From now on only the reader of session ``node`` gets commands (a playback's first reader, spec 15.1.2);
+        ValueError when another session is named already: a pinned sender never moves to another reader."""
+        if self.target is not None and self.target != node:
+            raise ValueError(f"{self.topic}: the sender is meant for session {self.target}, not {node}")
+        self.target = node  # the sender's reader session, not a Zenoh query's target
 
     @property
     def matched(self) -> bool:
@@ -2103,14 +2166,29 @@ class CommandSender:
             log.warning(f"{self.topic}: {count} command(s) not sent: {reason} ({self.unsent} unsent in all)")
         return False
 
+    def reader(self) -> tuple[str, int] | str:
+        """``(zid, offset_ns)`` of the reader that a command would go to now, else why none (spec 9.10.8): a
+        subscriber is matched, the reader's clock is fresh and its reader takes commands (CommandClock.target), and
+        that reader's session announces a subscription to the command topic in ROS's graph. Zenoh's matching counts any
+        subscriber (a recorder, a tap, ``ros2 topic echo``), so it alone sends nothing; when the reader's token goes,
+        the next command is not sent."""
+        if not self.matched:
+            return ("no reader of the command topic is matched (a wrong ROS_DOMAIN_ID, or the controller is not up)")
+        target = self.clock.target(self.target)
+        if isinstance(target, str):
+            return target
+        with self._lock:
+            visible = any(t.zid == target[0] for t in self._tokens.values())
+        if not visible:
+            return (f"no subscription token of session {target[0]} on the command topic in ROS's graph (its command "
+                    "reader is closed or not made; another subscriber does not count)")
+        return target
+
     def put(self, payload: bytes, source: str = "") -> bool:
         """One command: True when it went out (to the network: whether a reader took it, only the reader's status
         says, ``status()["refused_by_reader"]``); False when it was not sent (``last_unsent`` says why)."""
         from .session import COMMAND_FIELD, COMMAND_VERSION, command_clock_ns
-        if not self.matched:
-            return self._not_sent("no reader of the command topic is matched (a wrong ROS_DOMAIN_ID, or the "
-                                  "controller is not up)")
-        target = self.clock.target(self.target)
+        target = self.reader()
         if isinstance(target, str):
             return self._not_sent(target)
         node, offset = target
@@ -2131,17 +2209,22 @@ class CommandSender:
             with self._lock:
                 self.count = count
                 self.sent += 1
+                self._last_node = node
         return True
 
     def status(self) -> dict:
         """What the sender knows: matched, the readers' nodes, the commands sent and not sent, the last reason a
         command was not sent, its start, the statuses ignored as clocks (CommandClock) and the reader's last word on
-        this sender's refused commands (``refused_by_reader``: "<count> <case> (reader session <zid>)", or "")."""
+        this sender's refused commands (``refused_by_reader``: "<count> <case> (reader session <zid>)", or ""), of
+        its target (``target``, else the reader the last command went to); a second reader's ``not_target`` is not
+        its word. ``refused_unannounced``: that reader's count of commands of publishers it does not know."""
         with self._lock:
             sent, unsent, last = self.sent, self.unsent, self.last_unsent
+            reader = self.target if self.target is not None else self._last_node
         return {"matched": self.matched, "readers": self.readers, "sent": sent, "unsent": unsent,
                 "last_unsent": last, "start": self.start, "ignored_statuses": self.clock.ignored,
-                "refused_by_reader": self.clock.refused_by_reader}
+                "refused_by_reader": self.clock.refused_by(reader),
+                "refused_unannounced": self.clock.unannounced_of(reader)}
 
     def close(self):
         self.clock.close()
@@ -2153,8 +2236,17 @@ MAX_SAID = 256  # a reader's "said once" entries, at most (a line each; later on
 MAX_STARTS = 4  # a command reader's chains (starts) per publisher gid, at most
 MAX_STATUS_PUBLISHERS = 16  # the publishers whose refusals a command reader puts into its controller's status
 REFUSED_PREFIX = "refused/"  # a status value per publisher: refused/<gid hex> = "<count> <last case>" (spec 9.10.6)
+REFUSED_UNANNOUNCED_KEY = "refused/unannounced"  # "<count> <last case>" of the gids no publisher token names
+RECENT_TAKEN_S = 2.0  # a gid that had a command taken this recently keeps its refused/<gid> entry first (spec 9.10.6)
 STOPPED_KEY = "commands_stopped"  # a status value once the reader stopped taking commands: why (spec 9.10.6)
 FORMS = ("bytes", "shm", "cuda")  # what a reader reads: the bytes, or our host or GPU ring notes (spec 6.2)
+
+
+def is_reader_value(key: str) -> bool:
+    """Whether a controller status value is the command reader's (spec 9.10.6, 9.10.7): its clock (CLOCK_KEYS), its
+    refusals per publisher (``refused/<gid hex>``) or ``commands_stopped``. Only the reader sets them, and a playback
+    leaves them out of a recorded status (spec 15.1.2)."""
+    return key in CLOCK_KEYS or key == STOPPED_KEY or str(key).startswith(REFUSED_PREFIX)
 
 
 class RosSubscriber(_Entity):
@@ -2206,6 +2298,8 @@ class RosSubscriber(_Entity):
         self.max_ahead_ns = TOPIC_MAX_AHEAD_NS
         self._counts: dict[bytes, collections.OrderedDict] = {}
         self._refusals: dict[bytes, list] = {}  # gid -> [count, last case], announced gids only, last refused last
+        self._unannounced = [0, ""]  # [count, last case] of the refusals of gids that no publisher token names
+        self._taken_at: dict[bytes, float] = {}  # gid -> when a command of it was last taken (time.monotonic)
         self._announced: dict[bytes, Token] = {}
         self._announced_keys: dict[str, bytes] = {}
         self._gone_listeners: list[Callable[[bytes], None]] = []  # told a gid whose token went
@@ -2327,6 +2421,9 @@ class RosSubscriber(_Entity):
                 kept[0] += 1
                 kept[1] = case
                 self._refusals[gid_] = kept  # the last refused last
+            elif case is not None:  # a raw put, or a publisher whose token has not come: one total (spec 9.10.6)
+                self._unannounced[0] += 1
+                self._unannounced[1] = case
         if self._on_refused is not None:
             self._on_refused(reason)
 
@@ -2361,11 +2458,21 @@ class RosSubscriber(_Entity):
 
     def status_values(self) -> dict:
         """What this command reader gives its controller's status (spec 9.10.6): ``refused/<gid hex>`` = "<count>
-        <last case>" for the MAX_STATUS_PUBLISHERS publishers refused last, and ``commands_stopped`` = why, once
-        stopped."""
+        <last case>" for at most MAX_STATUS_PUBLISHERS announced publishers, first those with a command taken within
+        RECENT_TAKEN_S (a flood of other gids cannot push a working sender's entry out), then those refused last;
+        ``refused/unannounced`` = "<count> <last case>" of the gids that no publisher token names, once there is one;
+        and ``commands_stopped`` = why, once stopped."""
+        now = time.monotonic()
         with self._command_lock:
-            values = {f"{REFUSED_PREFIX}{g.hex()}": f"{n} {case}"
-                      for g, (n, case) in list(self._refusals.items())[-MAX_STATUS_PUBLISHERS:]}
+            refused = list(self._refusals.items())  # the last refused last
+            recent = [r for r in refused if now - self._taken_at.get(r[0], -math.inf) <= RECENT_TAKEN_S]
+            others = [r for r in refused if now - self._taken_at.get(r[0], -math.inf) > RECENT_TAKEN_S]
+            chosen = recent[-MAX_STATUS_PUBLISHERS:]
+            room = MAX_STATUS_PUBLISHERS - len(chosen)
+            chosen = (others[-room:] if room else []) + chosen
+            values = {f"{REFUSED_PREFIX}{g.hex()}": f"{n} {case}" for g, (n, case) in chosen}
+            if self._unannounced[0]:
+                values[REFUSED_UNANNOUNCED_KEY] = f"{self._unannounced[0]} {self._unannounced[1]}"
             if self._stopped is not None:
                 values[STOPPED_KEY] = self._stopped
         return values
@@ -2382,6 +2489,7 @@ class RosSubscriber(_Entity):
                 self._announced.pop(gid_, None)
                 self._counts.pop(gid_, None)
                 self._refusals.pop(gid_, None)
+                self._taken_at.pop(gid_, None)
                 self._said = {w for w in self._said if not (isinstance(w, tuple) and len(w) == 2 and w[1] == gid_)}
             for listener in list(self._gone_listeners):
                 listener(gid_)
@@ -2455,6 +2563,7 @@ class RosSubscriber(_Entity):
                         f"taken, {last} (start {start}): no sender drops that many")
             chains[start] = count
             chains.move_to_end(start)
+            self._taken_at[gid_] = time.monotonic()
             while len(chains) > MAX_STARTS:
                 chains.popitem(last=False)
         return None

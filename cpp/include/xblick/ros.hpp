@@ -254,9 +254,9 @@ namespace xblick::ros
     std::string hash_of(const std::string& type_name);  // RosError for a type without a hash here
 
     // Every message type of type_hashes(): true when ROS 2 Lyrical's typesupport says it has Buffer fields (Python's
-    // ros.BUFFER_FIELDS, rule 6.1), xblick_msgs' by the same rule.
+    // ros.BUFFER_FIELDS, rule 6.4), xblick_msgs' by the same rule.
     const std::map<std::string, bool>& buffer_fields();
-    // True for a volatile entity of a buffer type: its addresses below its key (rule 6.2: never on its key).
+    // True for a volatile entity of a buffer type (rule 6.4): its addresses below its key, never on it (rule 6.1.1).
     bool buffered(const std::string& type_name, const Qos& qos);
 
     // ---------------------------------------------------------------------------------- taking part on the wire
@@ -666,6 +666,10 @@ namespace xblick::ros
     inline constexpr std::size_t kMaxStatusPublishers = 16;  // the publishers whose refusals go into the status
     inline constexpr std::string_view kRefusedPrefix = "refused/";  // status: refused/<gid hex> = "<count> <case>"
     inline constexpr std::string_view kStoppedKey = "commands_stopped";  // status: why the reader stopped
+    // status: "<count> <last case>" of the refusals of gids that no publisher token names (spec 9.10.6)
+    inline constexpr std::string_view kRefusedUnannouncedKey = "refused/unannounced";
+    // a gid with a command taken this recently keeps its refused/<gid> entry first (spec 9.10.6)
+    inline constexpr std::chrono::milliseconds kRecentTaken{2000};
 
     // A command's deadline right before its effect (spec 9.10.5), on this PC's command clock: kTopicExpired or
     // kTopicAhead; empty to go on (also for a sample without a command object, which a command reader never takes).
@@ -807,8 +811,11 @@ namespace xblick::ros
         std::int64_t count() const;            // the last count sent
         const std::string& start() const;      // this sender's start (spec 9.10.1)
         std::uint64_t ignored_statuses() const;
-        // "<count> <case> (reader session <zid>)": the last refusals of this sender a reader's status named; empty.
+        // "<count> <case> (reader session <zid>)": the last refusals of this sender that its target's status named (the
+        // named target, else the reader the last command went to); empty without one.
         std::string refused_by_reader() const;
+        // that reader's "<count> <last case>" of refused commands of publishers it does not know; empty without.
+        std::string refused_unannounced() const;
         const Publisher& publisher() const { return *publisher_; }
 
     private:
@@ -886,7 +893,8 @@ namespace xblick::ros
         std::size_t waiting() const;    // the commands queued now
         void on_refused(std::function<void(const std::string&)> callback);  // in Zenoh's or take()'s thread
         std::uint64_t on_refused_errors() const;  // exceptions of the on_refused callback, caught
-        // The controller's status values of this reader: zid, clock_ns, refused/<gid hex>, commands_stopped.
+        // The controller's status values of this reader: zid and clock_ns while it takes commands (none once stopped),
+        // refused/<gid hex>, commands_stopped.
         std::vector<std::pair<std::string, std::string>> status_values() const;
         const std::string& zid() const;
         Subscriber& subscriber() { return *subscriber_; }

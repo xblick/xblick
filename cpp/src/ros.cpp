@@ -2208,6 +2208,8 @@ namespace xblick::ros
         };
         std::map<Gid, Refusals> refusals;
         std::uint64_t refusal_order = 0;
+        Refusals unannounced;  // the refusals of gids that no publisher token names: one total (spec 9.10.6)
+        std::map<Gid, std::chrono::steady_clock::time_point> taken_at;  // when a command of the gid was last taken
         std::optional<std::string> stopped;  // why the reader takes no more commands (stop_commands)
         std::map<Gid, std::pair<std::string, std::string>> announced;  // gid -> (zid, fully qualified node)
         std::map<std::string, Gid> announced_keys;
@@ -2292,6 +2294,8 @@ namespace xblick::ros
         {
             if (not announced.count(gid))
             {
+                ++unannounced.count;
+                unannounced.kase = kase;
                 return;
             }
             Refusals& r = refusals[gid];
@@ -2447,6 +2451,7 @@ namespace xblick::ros
                 chains.erase(it);
             }
             chains.emplace_back(start, count);  // the most recently taken last
+            taken_at[gid] = std::chrono::steady_clock::now();
             if (chains.size() > kMaxStarts)
             {
                 chains.erase(chains.begin());
@@ -2482,6 +2487,7 @@ namespace xblick::ros
                     announced.erase(g);
                     counts.erase(g);
                     refusals.erase(g);
+                    taken_at.erase(g);
                     for (auto said = said_case.begin(); said != said_case.end();)
                     {
                         said = said->second == g ? said_case.erase(said) : std::next(said);
@@ -2871,18 +2877,40 @@ namespace xblick::ros
     std::vector<std::pair<std::string, std::string>> Subscriber::status_values() const
     {
         std::lock_guard lock(state_->mutex);
-        std::vector<std::pair<Gid, State::Refusals>> last(state_->refusals.begin(), state_->refusals.end());
-        std::sort(last.begin(), last.end(),
-                  [](const auto& a, const auto& b) { return a.second.order < b.second.order; });
-        if (last.size() > kMaxStatusPublishers)
+        // at most kMaxStatusPublishers: first the gids with a command taken within kRecentTaken (a flood of other gids
+        // cannot push a working sender's entry out), then those refused last
+        const auto now = std::chrono::steady_clock::now();
+        std::vector<std::pair<Gid, State::Refusals>> recent, others;
+        for (const auto& entry : state_->refusals)
         {
-            last.erase(last.begin(), last.end() - static_cast<std::ptrdiff_t>(kMaxStatusPublishers));
+            const auto it = state_->taken_at.find(entry.first);
+            (it != state_->taken_at.end() and now - it->second <= kRecentTaken ? recent : others).push_back(entry);
+        }
+        const auto by_order = [](const auto& a, const auto& b) { return a.second.order < b.second.order; };
+        std::sort(recent.begin(), recent.end(), by_order);
+        std::sort(others.begin(), others.end(), by_order);
+        if (recent.size() > kMaxStatusPublishers)
+        {
+            recent.erase(recent.begin(), recent.end() - static_cast<std::ptrdiff_t>(kMaxStatusPublishers));
+        }
+        const std::size_t room = kMaxStatusPublishers - recent.size();
+        if (others.size() > room)
+        {
+            others.erase(others.begin(), others.end() - static_cast<std::ptrdiff_t>(room));
         }
         std::vector<std::pair<std::string, std::string>> values;
-        for (const auto& [gid, r] : last)
+        for (const auto* chosen : {&others, &recent})
         {
-            values.emplace_back(std::string(kRefusedPrefix) + State::hex_of(gid),
-                                std::to_string(r.count) + " " + r.kase);
+            for (const auto& [gid, r] : *chosen)
+            {
+                values.emplace_back(std::string(kRefusedPrefix) + State::hex_of(gid),
+                                    std::to_string(r.count) + " " + r.kase);
+            }
+        }
+        if (state_->unannounced.count > 0)
+        {
+            values.emplace_back(std::string(kRefusedUnannouncedKey),
+                                std::to_string(state_->unannounced.count) + " " + state_->unannounced.kase);
         }
         if (state_->stopped)
         {
@@ -3094,7 +3122,10 @@ namespace xblick::ros
         std::set<Gid> said_ignored;
         std::set<std::pair<std::string, std::string>> said_refusal;  // (reader zid, case)
         std::uint64_t ignored = 0;
-        std::string refused_by_reader;
+        // per reader session (spec 9.10.6): its refusals of this sender's gid, of unannounced gids, and its stop
+        std::map<std::string, std::string> refused, unannounced;
+        std::map<std::string, std::pair<std::chrono::steady_clock::time_point, std::string>> stopped;
+        std::optional<std::string> last_node;  // the reader session the last command went to
         std::function<Gid()> own_gid;
         // per reader session: (when the status came, its clock minus this PC's), those of the last kClockFresh
         std::map<std::string, std::deque<std::pair<std::chrono::steady_clock::time_point, std::int64_t>>> offsets;
@@ -3186,8 +3217,8 @@ namespace xblick::ros
             const std::string mine = own_gid ? std::string(kRefusedPrefix) + hex_gid(own_gid()) : std::string();
             for (const DiagnosticStatus& status : DiagnosticArray::deserialize(payload).status)
             {
-                std::string zid_of, clock;
-                std::optional<std::string> refusals;
+                std::string zid_of, clock, unannounced_of;
+                std::optional<std::string> refusals, stopped_why;
                 for (const KeyValue& kv : status.values)
                 {
                     if (kv.key == "zid")
@@ -3198,6 +3229,14 @@ namespace xblick::ros
                     {
                         clock = kv.value;
                     }
+                    else if (kv.key == kStoppedKey)
+                    {
+                        stopped_why = kv.value;
+                    }
+                    else if (kv.key == kRefusedUnannouncedKey)
+                    {
+                        unannounced_of = kv.value;
+                    }
                     else if (not mine.empty() and kv.key == mine)
                     {
                         refusals = kv.value;
@@ -3205,6 +3244,10 @@ namespace xblick::ros
                 }
                 if (zid_of.empty() or not std::regex_match(clock, digits))
                 {
+                    if (token_zid and stopped_why)  // a reader that stopped gives no clock (spec 9.10.7)
+                    {
+                        reader_state(*token_zid, stopped_why, unannounced_of, refusals);
+                    }
                     continue;
                 }
                 if (not token_zid)
@@ -3220,8 +3263,6 @@ namespace xblick::ros
                            "it names session " + zid_of + ", its publisher's token session " + *token_zid);
                     continue;
                 }
-                bool say_refusal = false;
-                std::string kase, count;
                 {
                     std::lock_guard lock(mutex);
                     auto& kept = offsets[zid_of];
@@ -3234,21 +3275,51 @@ namespace xblick::ros
                         }
                         z = z->second.empty() ? offsets.erase(z) : std::next(z);
                     }
-                    if (refusals)
-                    {
-                        const std::size_t space = refusals->find(' ');
-                        count = refusals->substr(0, space);
-                        kase = space == std::string::npos ? std::string() : refusals->substr(space + 1);
-                        refused_by_reader = *refusals + " (reader session " + zid_of + ")";
-                        say_refusal = not said_refusal.count({zid_of, kase}) and said_refusal.size() < kMaxSaid and
-                                      said_refusal.insert({zid_of, kase}).second;
-                    }
                 }
-                if (say_refusal)
+                reader_state(zid_of, stopped_why, unannounced_of, refusals);
+            }
+        }
+
+        bool is_target(const std::string& zid) const  // under mutex
+        {
+            return target ? zid == *target : (last_node and zid == *last_node);
+        }
+
+        // A status of the reader of session zid (spec 9.10.6): its stop (its clock is forgotten at once), its count of
+        // refused unannounced gids, and its refusals of this sender, kept per reader and said once per reader and
+        // case; a not_target of a reader that is not this sender's target is the normal case beside a second
+        // controller: kept, not said.
+        void reader_state(const std::string& zid, const std::optional<std::string>& stopped_why,
+                          const std::string& unannounced_of, const std::optional<std::string>& refusals)
+        {
+            bool say_refusal = false;
+            std::string kase, count;
+            {
+                std::lock_guard lock(mutex);
+                if (stopped_why)
                 {
-                    say(topic + ": the reader of session " + zid_of + " refused " + count + " command(s) of this "
-                                "sender, the last as " + kase + " (its status, spec 9.10.6)");
+                    stopped[zid] = {std::chrono::steady_clock::now(), *stopped_why};
+                    offsets.erase(zid);
                 }
+                else
+                {
+                    stopped.erase(zid);
+                }
+                unannounced[zid] = unannounced_of;
+                if (refusals)
+                {
+                    const std::size_t space = refusals->find(' ');
+                    count = refusals->substr(0, space);
+                    kase = space == std::string::npos ? std::string() : refusals->substr(space + 1);
+                    refused[zid] = *refusals;
+                    say_refusal = (kase != "not_target" or is_target(zid)) and not said_refusal.count({zid, kase}) and
+                                  said_refusal.size() < kMaxSaid and said_refusal.insert({zid, kase}).second;
+                }
+            }
+            if (say_refusal)
+            {
+                say(topic + ": the reader of session " + zid + " refused " + count + " command(s) of this sender, "
+                            "the last as " + kase + " (its status, spec 9.10.6)");
             }
         }
 
@@ -3297,8 +3368,21 @@ namespace xblick::ros
         {
             const auto at = std::chrono::steady_clock::now();
             std::map<std::string, std::int64_t> fresh;
+            std::map<std::string, std::string> stopped_now;
+            std::set<std::string> visible;  // the sessions that announce a subscription to the command topic
             {
                 std::lock_guard lock(mutex);
+                for (const auto& [z, entry] : stopped)
+                {
+                    if (entry.first >= at - kClockFresh)
+                    {
+                        stopped_now[z] = entry.second;
+                    }
+                }
+                for (const auto& [k, t] : tokens)
+                {
+                    visible.insert(t.zid);
+                }
                 for (const auto& [z, kept] : offsets)
                 {
                     if (not kept.empty() and kept.back().first >= at - kClockFresh)
@@ -3314,19 +3398,39 @@ namespace xblick::ros
             }
             const std::string within = std::to_string(kClockFresh.count() / 1000) + " s";
             const std::string status = status_topic_of(topic);
+            // Zenoh's matching counts any subscriber (a recorder, a tap, ros2 topic echo): the target's session must
+            // announce a subscription to the command topic in ROS's graph (spec 9.10.8)
+            const auto checked = [&](const std::pair<std::string, std::int64_t>& found)
+                -> std::variant<std::pair<std::string, std::int64_t>, std::string> {
+                if (not visible.count(found.first))
+                {
+                    return "no subscription token of session " + found.first + " on the command topic in ROS's "
+                           "graph (its command reader is closed or not made; another subscriber does not count)";
+                }
+                return found;
+            };
+            if (target and stopped_now.count(*target))
+            {
+                return "the reader of session " + *target + " stopped taking commands: " + stopped_now[*target];
+            }
+            if (not target and fresh.empty() and stopped_now.size() == 1)
+            {
+                return "the reader of session " + stopped_now.begin()->first + " stopped taking commands: " +
+                       stopped_now.begin()->second;
+            }
             if (target)
             {
                 const auto it = fresh.find(*target);
                 if (it != fresh.end())
                 {
-                    return *it;
+                    return checked(*it);
                 }
                 return "no clock of the reader of session " + *target + " on " + status + " within " + within +
                        " (its status stopped, or it is not up)";
             }
             if (fresh.size() == 1)
             {
-                return *fresh.begin();
+                return checked(*fresh.begin());
             }
             if (fresh.empty())
             {
@@ -3482,6 +3586,7 @@ namespace xblick::ros
         std::lock_guard lock(state_->mutex);
         state_->count = count;
         ++state_->sent;
+        state_->last_node = node;
         return true;
     }
 
@@ -3545,7 +3650,25 @@ namespace xblick::ros
     std::string CommandSender::refused_by_reader() const
     {
         std::lock_guard lock(state_->mutex);
-        return state_->refused_by_reader;
+        const std::optional<std::string> reader = state_->target ? state_->target : state_->last_node;
+        if (not reader)
+        {
+            return {};
+        }
+        const auto it = state_->refused.find(*reader);
+        return it == state_->refused.end() ? std::string() : it->second + " (reader session " + *reader + ")";
+    }
+
+    std::string CommandSender::refused_unannounced() const
+    {
+        std::lock_guard lock(state_->mutex);
+        const std::optional<std::string> reader = state_->target ? state_->target : state_->last_node;
+        if (not reader)
+        {
+            return {};
+        }
+        const auto it = state_->unannounced.find(*reader);
+        return it == state_->unannounced.end() ? std::string() : it->second;
     }
 
     // ------------------------------------------------------------------ the reading side of a command topic
@@ -3995,7 +4118,18 @@ namespace xblick::ros
 
     std::vector<std::pair<std::string, std::string>> CommandReader::status_values() const
     {
-        std::vector<std::pair<std::string, std::string>> values = clock_values(state_->zid);
+        bool stopped = false;
+        {
+            std::lock_guard lock(state_->mutex);
+            stopped = static_cast<bool>(state_->error);
+        }
+        // the clock only while the reader takes commands (Python's ControllerPublisher.status, spec 9.10.7): a
+        // stopped reader gives no clock, so a sender neither sends to it nor counts it among several readers' clocks
+        std::vector<std::pair<std::string, std::string>> values;
+        if (not stopped and not subscriber_->stopped())
+        {
+            values = clock_values(state_->zid);
+        }
         for (auto& v : subscriber_->status_values())
         {
             values.push_back(std::move(v));

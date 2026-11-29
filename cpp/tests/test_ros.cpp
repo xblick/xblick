@@ -716,12 +716,16 @@ namespace
         }
         check(soon([&] { return reader.refused() == before + 3; }) and reader.waiting() == 0 and not reader.take(),
               "N4: later commands refused (stopped), nothing queued");
-        bool says = false;
+        bool says = false, clock = false;
         for (const auto& [k, v] : reader.status_values())
         {
             says = says or (k == ros::kStoppedKey and v.find("boom") != std::string::npos);
+            clock = clock or k == "zid" or k == "clock_ns";
         }
         check(says, "N4: the status says commands_stopped with the error");
+        // a stopped reader gives no clock (as Python's ControllerPublisher.status): no sender sends to it or counts
+        // it among several readers' clocks
+        check(not clock, "N4: a stopped reader's status values hold no zid and no clock_ns");
         check(soon([&] { return sender.refused_by_reader().find(" stopped (reader session") != std::string::npos; }),
               "N4: the sender sees its commands refused as stopped: " + sender.refused_by_reader());
         // made-up gids: at most kMaxSaid said entries

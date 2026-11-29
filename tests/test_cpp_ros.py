@@ -268,10 +268,11 @@ CASES = (
 )
 
 
-def test_cpp_ros_wire_is_pythons():
+def test_cpp_ros_wire_is_pythons(monkeypatch):
     """Every case gives the same bytes in C++ and Python (a refusal: ERROR on both sides): interop cases 1 to 4 and
-    10 of spec 16.4 without a session."""
-    env = {k: v for k, v in os.environ.items() if k != "ROS_DOMAIN_ID"}
+    10 of spec 16.4 without a session; both sides without ROS_DOMAIN_ID (the default domain)."""
+    monkeypatch.delenv("ROS_DOMAIN_ID", raising=False)
+    env = dict(os.environ)
     got = cpp_wire(CASES, env)
     cpp_types = {entry.split("=")[0] for entry in got[CASES.index(["hashes"])].split(";")}
     assert set(ros.TYPE_HASHES) - cpp_types == MISSING_IN_CPP
@@ -817,7 +818,8 @@ def test_cpp_camera_is_one_ros_node(tmp_path):
         assert publishers["/tf"].qos == ros.TF_QOS and publishers["/tf_static"].qos == ros.TF_STATIC_QOS
         assert publishers["/tf_static"].backends is None
         assert all(t.zid == node.zid and t.node_id == node.node_id for t in parsed)
-        assert "xblick-cpp-camera: in ROS 2 as node /xblick_cpp_camera on domain 0" in camera.log.read_text()
+        domain = os.environ.get("ROS_DOMAIN_ID", "0")
+        assert f"xblick-cpp-camera: in ROS 2 as node /xblick_cpp_camera on domain {domain}" in camera.log.read_text()
     finally:
         camera.close()
 

@@ -629,10 +629,23 @@ def schema_definitions(type_name: str, schema) -> dict[str, str]:
     found = {type_name: blocks[0]}
     for block in blocks[1:]:
         head, _, text = block.lstrip("\n").partition("\n")
+        if head.startswith(("SRV: ", "ACTION: ")):  # rosbag2's for a service event and an action's topics
+            raise ValueError(f"{type_name}: its schema is the definition of a service or an action "
+                             f"({head.strip()}), not of the message type; its hash cannot be derived from it")
         if not head.startswith("MSG: "):
             raise ValueError(f"{type_name}: a part of its schema without a line MSG: <type> ({head[:60]!r})")
-        pkg, _, name = head[len("MSG: "):].strip().partition("/")
-        found[f"{pkg}/msg/{name.rpartition('/')[2]}"] = text
+        parts = head[len("MSG: "):].strip().split("/")
+        if len(parts) == 2:  # rosbag2 names a message type pkg/Name
+            found[f"{parts[0]}/msg/{parts[1]}"] = text
+        elif len(parts) == 3 and parts[1] in ("msg", "srv", "action") and all(parts):  # a full name stays as it is
+            found["/".join(parts)] = text
+        else:
+            raise ValueError(f"{type_name}: a part of its schema names no type pkg/Name or pkg/<msg|srv|action>/Name "
+                             f"({head[:60]!r})")
+    own_fields = [line for line in blocks[0].splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if len(blocks) > 1 and not own_fields:  # parts of types that no field of the type uses
+        raise ValueError(f"{type_name}: its schema has no field of its own before the parts of other types; its "
+                         "hash cannot be derived from it")
     return found
 
 
@@ -2218,12 +2231,11 @@ class Player(Paced):
                 "commands_ended": self.commands_ended}
 
     def _not_ready(self) -> str | None:
-        """Why a sent command channel's reader is not ready (no reader matched, no clock or several, no subscription
-        token of the clock's session), None when every one is."""
+        """Why a sent command channel's reader is not ready, by the sender's own rule (CommandSender.reader: matched,
+        a fresh clock of a reader that takes commands, its subscription in ROS's graph) and this player's watch of
+        that subscription (``_watch_readers``), None when every one is."""
         for key, s in self._senders.items():
-            target = s.clock.target(s.target)
-            if not s.matched:
-                return f"{s.topic}: no reader matched"
+            target = s.reader()
             if isinstance(target, str):
                 return target
             if target[0] not in self._readers_seen.get(key, ()):
@@ -2255,9 +2267,14 @@ class Player(Paced):
                         "played")
             return False
         for key, s in self._senders.items():
-            zid = s.clock.target(s.target)[0]
-            self._pinned[key] = zid
-            s.target = zid  # the sender sends to this reader only from now on, never to another session
+            target = s.reader()  # the same rule as ready: the reader the next command would go to
+            if isinstance(target, str):
+                self.commands_ended = f"{s.topic}: its reader went just as the playback started ({target})"
+                log.warning(f"{', '.join(sorted(self._senders))}: {self.commands_ended}: the playback ends, nothing "
+                            "was played")
+                return False
+            self._pinned[key] = target[0]
+            s.pin(target[0])  # the sender sends to this reader only from now on, never to another session
         return True
 
     def _commands_play(self) -> bool:
@@ -2678,13 +2695,14 @@ class Player(Paced):
 
     @staticmethod
     def _without_clock(payload: bytes) -> bytes:
-        """A recorded controller status without the values ``zid`` and ``clock_ns`` (ros.CLOCK_KEYS): they are the
-        recorded command reader's clock, which no live sender may follow (spec 9.10.7, 15.1.2)."""
+        """A recorded controller status without the command reader's values (ros.is_reader_value): ``zid`` and
+        ``clock_ns`` are the recorded reader's clock, which no live sender may follow (spec 9.10.7, 15.1.2), and
+        ``refused/<gid hex>`` and ``commands_stopped`` are that reader's state, not a live one's (spec 9.10.6)."""
         array = DiagnosticArray.deserialize(payload)
-        if not any(kv.key in ros.CLOCK_KEYS for status in array.status for kv in status.values):
+        if not any(ros.is_reader_value(kv.key) for status in array.status for kv in status.values):
             return payload
         for status in array.status:
-            status.values = [kv for kv in status.values if kv.key not in ros.CLOCK_KEYS]
+            status.values = [kv for kv in status.values if not ros.is_reader_value(kv.key)]
         return bytes(array.serialize())
 
     def _messages(self, from_ns: int | None = None):

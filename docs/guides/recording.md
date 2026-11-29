@@ -199,9 +199,10 @@ A channel whose recorded name or whose topic has a part `command` is a command c
 type of commands, such as `geometry_msgs/msg/Twist`. The topic counts with its `--prefix`. A wrench, joint state or
 tf channel with a part `target`, `reference`, `desired`, `setpoint`, `goal` or `cmd` in its name is a target that a
 controller follows, so it is a command channel too: `<ctl>/target/joint_states`, `robot/wrench/left/target`, a 0.5
-`<robot>/target/tf` that plays on `/tf`. A controller's status
-`/<X>/status` is a command channel too. When it plays, it plays without the values `zid` and `clock_ns`: they are
-the clock of the recorded controller, and a live sender that followed it would stop sending.
+`<robot>/target/tf` that plays on `/tf`. A controller's status `/<X>/status` is a command channel too. When it
+plays, it plays without the recorded command reader's values `zid`, `clock_ns`, `refused/<gid>` and
+`commands_stopped`. They are the clock and the state of the recorded controller, and a live sender that followed them
+would stop sending.
 
 - Before it plays a channel that needs no question, `xblick play` looks for one second at ROS's graph. When the
   channel's topic already has a live publisher of another program, the playback would play into a running system,
@@ -271,11 +272,13 @@ topic as it is.
 | a topic of a type that Durchblick does not know | when asked, as a command channel; its type hash comes from the definitions in the bag's schema |
 | a command channel: any topic that is not camera or sensor data, such as `/cmd_vel` or `/goal_pose` | only when asked ([commands](#playback)) |
 
-A bag with both `image_raw` and `image_raw/compressed` of one stream plays `image_raw`. `play` says so in one line.
-A channel whose schema is not in rosbag2's `ros2msg` encoding, and whose type Durchblick does not know, is not
-played, with one line. The playback is a ROS node as every program is, so ROS nodes read its topics. rosbag2's
-sqlite3 storage (`.db3` files) is refused with a message, and so is a bag that rosbag2 compressed
-(`ros2 bag record --compression-mode file` or `message`). Convert such a bag to uncompressed MCAP:
+A bag with both `image_raw` and `image_raw/compressed` of one stream plays `image_raw`. `play` says so in one line. A
+channel whose schema is not in rosbag2's `ros2msg` encoding, and whose type Durchblick does not know, is not played,
+with one line. rosbag2 writes the schema of a service's event topic as the service's definition, and that of each topic
+of an action as the action's definition. Such a channel has no type hash that `play` can derive, so `play` does not play
+it and names the reason in one line. The playback is a ROS node as every program is, so ROS nodes read its topics.
+rosbag2's sqlite3 storage (`.db3` files) is refused with a message, and so is a bag that rosbag2 compressed (`ros2 bag
+record --compression-mode file` or `message`). Convert such a bag to uncompressed MCAP:
 
 ```yaml
 # out.yaml
