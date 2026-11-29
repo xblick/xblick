@@ -492,9 +492,9 @@ namespace xblick
 
         std::vector<ObjectHypothesisWithPose> read_results(CdrReader& r)
         {
-            // element by element: a corrupt count ends at the payload's end, not in an allocation
+            // a forged count is refused at once (class_id 4, score 8, pose 56, covariance 288: 356 bytes at least)
             std::vector<ObjectHypothesisWithPose> results;
-            const std::uint32_t n = r.u32();
+            const std::uint32_t n = r.count(356);
             for (std::uint32_t i = 0; i < n; ++i)
             {
                 ObjectHypothesisWithPose h;
@@ -532,7 +532,7 @@ namespace xblick
         CdrReader r(payload);
         Detection2DArray m;
         m.header = read_header(r);
-        const std::uint32_t n = r.u32();
+        const std::uint32_t n = r.count(60);  // a Detection2D: header 12, results 4, bbox 40, id 4
         for (std::uint32_t i = 0; i < n; ++i)
         {
             Detection2D& d = m.detections.emplace_back();
@@ -572,7 +572,7 @@ namespace xblick
         CdrReader r(payload);
         Detection3DArray m;
         m.header = read_header(r);
-        const std::uint32_t n = r.u32();
+        const std::uint32_t n = r.count(100);  // a Detection3D: header 12, results 4, center 56, size 24, id 4
         for (std::uint32_t i = 0; i < n; ++i)
         {
             Detection3D& d = m.detections.emplace_back();
@@ -604,7 +604,7 @@ namespace xblick
         CdrReader r(payload);
         Classification m;
         m.header = read_header(r);
-        const std::uint32_t n = r.u32();
+        const std::uint32_t n = r.count(12);  // an ObjectHypothesis: class_id 4, score 8
         for (std::uint32_t i = 0; i < n; ++i)
         {
             ObjectHypothesis& h = m.results.emplace_back();
@@ -722,7 +722,8 @@ namespace xblick
     {
         CdrReader r(payload);
         ListControllersResponse m;
-        for (std::uint32_t i = 0, n = r.count(1); i < n; ++i)  // appended, not pre-sized (a forged count)
+        // a ControllerState: 3 strings, is_async, update_rate, 5 string lists, 2 bools, chain_connections: 41 bytes
+        for (std::uint32_t i = 0, n = r.count(41); i < n; ++i)  // appended, not pre-sized (a forged count)
         {
             ControllerState& s = m.controller.emplace_back();
             s.name = r.string();
@@ -737,7 +738,7 @@ namespace xblick
             s.is_chained = r.u8() != 0;
             s.exported_state_interfaces = read_strings(r);
             s.reference_interfaces = read_strings(r);
-            for (std::uint32_t j = 0, k = r.count(1); j < k; ++j)  // appended, not pre-sized
+            for (std::uint32_t j = 0, k = r.count(8); j < k; ++j)  // a ChainConnection: name, reference_interfaces; appended, not pre-sized
             {
                 ChainConnection& c = s.chain_connections.emplace_back();
                 c.name = r.string();

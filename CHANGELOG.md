@@ -82,6 +82,16 @@ Compatible with 0.5.18: our own keys are unchanged, and with `--no-ros` no sampl
 is also answered on zenoh-ext's advanced-history key, for zenoh-bridge-ros2dds. New recordings hold one more
 channel, `/tf_static`, which 0.5.18 plays as the key `tf_static`.
 
+## 0.5.19
+
+A message from the network with a forged sequence count is refused at once.
+
+### Fixed
+
+- Messages read from the network (Python and C++): a sequence count whose elements cannot fit in the bytes left is refused at once (`CdrError`), so a forged count no longer builds objects until the data runs out. In Python a string that is no UTF-8, a `JointState` with lengths that `write` refuses and a `RobotState` with attached collision objects or mismatched multi-DOF lengths are `CdrError`s too (`JointState` failed only when written again, as in `xblick play --loop`).
+
+Compatible with 0.5.18: nothing on the wire changes.
+
 ## 0.5.18
 
 A script that ends without closing what it opened no longer aborts now and then at its end.

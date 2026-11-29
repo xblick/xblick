@@ -964,12 +964,18 @@ namespace ros2_cdr
                 }
             }
 
+            // the fewest bytes a list element takes (empty strings and sequences, no padding), as in msg.py
+            inline constexpr std::size_t kMinValue = 1 + 1 + 8 + 8 + 4 + 5 * 4;  // type, 4 values, 5 sequences
+            inline constexpr std::size_t kMinParameter = 4 + kMinValue;           // name, value
+            inline constexpr std::size_t kMinDescriptor = 3 * 4 + 1 + 2 + 2 * 4;  // 3 strings, type, 2 bools, ranges
+            inline constexpr std::size_t kMinResult = 1 + 4;                      // successful, reason
+
             template <typename T, typename F>
-            std::vector<T> read_list(CdrReader& r, F read)
+            std::vector<T> read_list(CdrReader& r, std::size_t elementBytes, F read)
             {
                 // appended, not pre-sized: an element (a Parameter is 224 bytes) can be far larger in memory than
                 // its smallest wire form, so a forged count allocates only as many as the payload actually holds
-                const std::uint32_t n = r.count(1);
+                const std::uint32_t n = r.count(elementBytes);  // elementBytes: the fewest an element takes
                 std::vector<T> items;
                 for (std::uint32_t i = 0; i < n; ++i)
                 {
@@ -1250,9 +1256,9 @@ namespace ros2_cdr
             e.stamp.sec = r.i32();
             e.stamp.nanosec = r.u32();
             e.node = r.string();
-            e.new_parameters = detail::read_list<Parameter>(r, detail::read_parameter);
-            e.changed_parameters = detail::read_list<Parameter>(r, detail::read_parameter);
-            e.deleted_parameters = detail::read_list<Parameter>(r, detail::read_parameter);
+            e.new_parameters = detail::read_list<Parameter>(r, detail::kMinParameter, detail::read_parameter);
+            e.changed_parameters = detail::read_list<Parameter>(r, detail::kMinParameter, detail::read_parameter);
+            e.deleted_parameters = detail::read_list<Parameter>(r, detail::kMinParameter, detail::read_parameter);
             r.expect_end();
             return e;
         }
@@ -1321,7 +1327,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             DescribeParametersResponse m;
-            m.descriptors = detail::read_list<ParameterDescriptor>(r, detail::read_descriptor);
+            m.descriptors = detail::read_list<ParameterDescriptor>(r, detail::kMinDescriptor, detail::read_descriptor);
             r.expect_end();
             return m;
         }
@@ -1337,7 +1343,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             GetParametersResponse m;
-            m.values = detail::read_list<ParameterValue>(r, detail::read_value);
+            m.values = detail::read_list<ParameterValue>(r, detail::kMinValue, detail::read_value);
             r.expect_end();
             return m;
         }
@@ -1370,7 +1376,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             ParametersRequest m;
-            m.parameters = detail::read_list<Parameter>(r, detail::read_parameter);
+            m.parameters = detail::read_list<Parameter>(r, detail::kMinParameter, detail::read_parameter);
             r.expect_end();
             return m;
         }
@@ -1386,7 +1392,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             SetParametersResponse m;
-            m.results = detail::read_list<SetParametersResult>(r, detail::read_result);
+            m.results = detail::read_list<SetParametersResult>(r, detail::kMinResult, detail::read_result);
             r.expect_end();
             return m;
         }
