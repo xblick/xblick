@@ -20,6 +20,8 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - One wire format, Python and C++: every topic is on `rmw_zenoh`'s keys (`<domain>/<topic>/<type>/RIHS01_<hash>`) with ROS's 33 attachment bytes and our JSON object after them, and every program is one ROS node with liveliness tokens for its node, publishers, subscribers and services.
 - Images, compressed images and clouds on Lyrical's buffer addresses: the bytes on `<key>/_buf_cpu`, the ring notes on `<key>/_buf_xblick_shm` and `<key>/_buf_xblick_cuda`, never on the key itself ([Addresses](docs/concepts/addresses.md)); a stock reader with a backend gets them on its private address `<key>/_buf/<gid>`.
 - `--ros-domain`, `--ros-node`, `--ros-params-writable` and `--ros-clock` in every command, in every node that opens its session with `open_from_args` and in the C++ programs, also as read-only node parameters; a program prints its node and domain at the start.
+- A queue depth for stream readers: C++ `SubscriberOptions::queue_depth` and `CloudSubscriberOptions::queue_depth`, `xblick-cpp-probe --queue-depth N`, and in Python `ros.stream_qos` and `ros.SampleQueue`. The reader's token states the depth; above 1, `latest(consume)` hands out the queued frames oldest first, each once, and a frame pushed out of the queue counts as overwritten. The default 1 is the newest frame, as before.
+- C++: the type hashes are constants (`ros::type_hashes()`), Python's values for ROS's types and ours; `tests/test_cpp_hashes.py` compares the two tables.
 - `--strict-hash`, `strict_hash=True` and `SubscriberOptions::strict_hash`: a reader stops at a sample of another type hash. Without them a reader writes one line per publisher and decodes; a sample of another hash that does not decode stops it with `ProtocolError`.
 - Transport `compressed_depth` (C++ `Transport::CompressedDepth`): RVL depth on image_transport's `<base>/image_raw/compressedDepth`, and every message of that plugin (PNG or RVL, 16UC1 and 32FC1) from ROS cameras.
 - ROS cameras as ROS publishes them: a name with a leading `/` is a ROS topic of any name (`/image_raw`, `/resize/image`), with its camera_info beside it or named, in Python, C++, `xblick hz` and `xblick snapshot`; with `auto`, a stream that only a ROS node publishes is read from its topics; `RGBDInputs` pairs a ROS camera's colour and depth.
@@ -58,6 +60,11 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 ### Fixed
 
 - C++: a request with a forged list length no longer allocates far more than the request holds.
+- C++: the compressed-cloud reader no longer reads freed memory: the rays table keeps its payload (`xblick-cpp-probe --points --transport compressed` ended with SIGSEGV).
+- The poses of a camera and of a robot (`CameraPoses`, `RobotPoses`) are read from the global `/tf` and `/tf_static`; `TransformBuffer` always reads both.
+- `xblick play` plays a recording's command channel only when a pattern of `--keys` that names a command matches it, with one warning line for each one left out.
+- `xblick play` of a 0.5 recording: a channel of our types no longer keeps its `@1` (play stopped at the compressed cloud), and a played camera has the source `play`.
+- Command messages name a ROS service (`/t/node/set_parameters`) in place of its key.
 - C++: the option structs (`SessionOptions`, `PublisherOptions`, `SubscriberOptions`, the cloud options) give every field a default, so designated initializers that leave fields out compile without `-Wmissing-field-initializers`.
 - A Session in ROS 2 that a program drops without `close()` is released again when it is collected, as without ROS.
 - `xblick play --loop`: a `/tf_static` held twice in a file no longer adds a gap as long as the recording between passes.
