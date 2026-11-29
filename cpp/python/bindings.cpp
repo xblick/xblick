@@ -195,6 +195,11 @@ NB_MODULE(_core, m)
           }, "tail"_a, "zid"_a, "now_ns"_a, "max_ahead_ns"_a,
           "(refusal case or empty, node, zid, deadline_ns, count) of a command topic's object by command.hpp's rules "
           "(the publisher and count checks aside), for the tests");
+    m.def("topic_command_start", [](nb::bytes tail, const std::string& zid) {
+              xblick::CommandAttachment a;
+              xblick::check_topic_command(std::string_view(tail.c_str(), tail.size()), zid, a);
+              return a.start;
+          }, "tail"_a, "zid"_a, "the start field of a command topic's object as command.hpp's parser reads it");
     // pairing by stamp (pairing.hpp): history.PartnerHistory pairs with these
     m.attr("PAIR_MAX_OFFSET_NS") = xblick::kPairMaxOffsetNs;
     m.def("partner_period_ns", &xblick::partner_period_ns, "kept"_a,

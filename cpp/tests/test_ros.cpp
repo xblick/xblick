@@ -6,14 +6,17 @@
 // by its first Parameters, the services without parameters over repeated Parameters, and the /tf_static reader that
 // the static publishers share. graph_history(): two sessions on the loopback, a Graph made while a program of ours
 // runs.
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -250,7 +253,7 @@ namespace
             zenoh::KeyExpr(key),
             [&](const zenoh::Query& query) {
                 // our object alone on a key of ours (ros_head false): read and checked, not taken as invalid
-                xblick::CommandQuery received(query, session.get_zid().to_string(), key, true, false);
+                xblick::CommandQuery received(query, session.get_zid().to_string(), key, false, true);
                 try
                 {
                     received.check_deadline();
@@ -289,7 +292,7 @@ namespace
         auto queryable = session.declare_queryable(
             zenoh::KeyExpr(key),
             [&](const zenoh::Query& query) {
-                xblick::CommandQuery received(query, zid, key, false, false);
+                xblick::CommandQuery received(query, zid, key, false, false);  // a key of ours, the plain mode
                 std::vector<std::string> done;
                 try
                 {
@@ -371,6 +374,58 @@ namespace
                   params.get("x").integer_value == 5,
               "an error beside a success is SeveralExecuted, a node executed it (" + what + "; applied " +
                   std::to_string(applied.load()) + ", x " + std::to_string(params.get("x").integer_value) + ")");
+    }
+
+    // N7 of the second review in C++: one set_parameters server answers an error while a second still holds the query
+    // at its timeout: the caller is told that a node may still execute it (PartlyAnswered, not retried), not a plain
+    // ParameterError (Python's test_an_error_beside_a_query_still_open_says_a_node_may_still_execute).
+    void an_error_beside_an_open_query()
+    {
+        const std::string endpoint = "tcp/127.0.0.1:" + std::to_string(free_port());
+        zenoh::Session session = xblick::open_session(
+            {.listen = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "n7_client"}});
+        // the busy server in a session of its own: a session's queries reach its queryables in one thread
+        zenoh::Session busy = xblick::open_session(
+            {.connect = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "n7_busy"}});
+        const auto service_key = [](const std::string& service, const std::string& type) {
+            return ros::data_key(kDomain, "/n7/probe/" + service, type, ros::hash_of(type));
+        };
+        const std::string list = service_key("list_parameters", "rcl_interfaces/srv/ListParameters");
+        const std::string set = service_key("set_parameters", "rcl_interfaces/srv/SetParameters");
+        std::vector<zenoh::Queryable<void>> queryables;
+        const auto serve = [&](zenoh::Session& on, const std::string& key,
+                               std::function<void(const zenoh::Query&)> handle) {
+            zenoh::Session::QueryableOptions options;
+            options.complete = true;  // a ROS service (ros::data_key), as ros::Service
+            queryables.push_back(on.declare_queryable(zenoh::KeyExpr(key), std::move(handle), zenoh::closures::none,
+                                                      std::move(options)));
+        };
+        serve(session, list, [list](const zenoh::Query& query) {
+            query.reply(zenoh::KeyExpr(list), zenoh::Bytes(xblick::ListParametersResponse{}.serialize()));
+        });
+        serve(session, set, [](const zenoh::Query& query) { query.reply_err(zenoh::Bytes(std::string("it broke"))); });
+        serve(busy, set, [](const zenoh::Query&) { std::this_thread::sleep_for(std::chrono::milliseconds(1500)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));  // both set servers known
+        xblick::ParameterClient client(session, "n7/probe", 500);
+        std::string kind = "nothing", what;
+        try
+        {
+            client.set({xblick::Parameter{"x", xblick::ParameterValue::of(std::int64_t{5})}});
+        }
+        catch (const xblick::PartlyAnswered& error)
+        {
+            kind = "PartlyAnswered";
+            what = error.what();
+        }
+        catch (const std::exception& error)
+        {
+            kind = "another error";
+            what = error.what();
+        }
+        check(kind == "PartlyAnswered" and what.find("answered with an error (it broke)") != std::string::npos and
+                  what.find("may still execute it") != std::string::npos,
+              "an error beside a query still open is PartlyAnswered (" + kind + ": " + what + ")");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     }
 
     // Spec 9.10 in C++: ros::CommandSender to a ros::Subscriber of another session that publishes its clock in the
@@ -456,7 +511,8 @@ namespace
             const auto object = [&](std::int64_t count) {
                 return "{\"v\":1,\"seq\":1,\"publish_ns\":1,\"source\":\"\",\"xblick_command\":1,\"node\":\"" + them +
                        "\",\"deadline_ns\":" + std::to_string(xblick::command_clock_ns() + 200000000) +
-                       ",\"count\":" + std::to_string(count) + ",\"zid\":\"" + me + "\"}";
+                       ",\"count\":" + std::to_string(count) + ",\"start\":\"" + sender.start() + "\",\"zid\":\"" +
+                       me + "\"}";
             };
             ros::Gid unknown{};
             unknown[0] = 7;
@@ -493,56 +549,309 @@ namespace
         check(refusal and refusal->schema == xblick::kTopicExpired, "command_late: a passed deadline is expired");
     }
 
-    // A command service (CommandQuery with command = true) refuses a request without our command object: ROS's 33
-    // bytes only (a stock client, ros2 service call) and no attachment at all (spec 9.9.3); C++ executed both.
+    // The second review's findings in C++ (N2-N4, N8, minor ones), with ros::CommandReader: its status values
+    // published from its session; a forged and a foreign status ignored as clocks (N2); a count far ahead refused
+    // and the sender told (N3); a new start of the sender's gid takes counts from 1 (N8); the deadline again when
+    // taken; a full queue; an application that throws stops the reader visibly (N4); made-up gids leave at most
+    // kMaxSaid said entries; two threads' commands keep their counts in order.
+    void command_reader()
+    {
+        const std::string endpoint = "tcp/127.0.0.1:" + std::to_string(free_port());
+        zenoh::Session reader_session = xblick::open_session(
+            {.listen = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "rd_reader"}});
+        zenoh::Session sender_session = xblick::open_session(
+            {.connect = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "rd_sender"}});
+        const std::string topic = "/rd_robot/controller/arms/command", type = "moveit_msgs/msg/RobotState";
+        const std::string status_type = "diagnostic_msgs/msg/DiagnosticArray";
+        const std::shared_ptr<ros::Ros> rpart = ros::of(reader_session), spart = ros::of(sender_session);
+        ros::CommandReader reader(reader_session, *rpart, rpart->node(), topic, type, 3);
+        std::mutex mutex;
+        std::vector<std::string> refusals;
+        reader.on_refused([&](const std::string& reason) {
+            std::lock_guard lock(mutex);
+            refusals.push_back(reason);
+        });
+        const auto refused_with = [&](const std::string& part) {
+            std::lock_guard lock(mutex);
+            return std::count_if(refusals.begin(), refusals.end(),
+                                 [&](const std::string& r) { return r.find(part) != std::string::npos; });
+        };
+        ros::Publisher status(reader_session, *rpart, rpart->node(), ros::status_topic_of(topic), status_type);
+        ros::Publisher foreign(sender_session, *spart, spart->node(), ros::status_topic_of(topic), status_type);
+        const auto status_of = [](const std::vector<std::pair<std::string, std::string>>& values) {
+            xblick::DiagnosticArray a;
+            xblick::DiagnosticStatus st;
+            for (const auto& [k, v] : values)
+            {
+                st.values.push_back(xblick::KeyValue{k, v});
+            }
+            a.status.push_back(st);
+            return a.serialize();
+        };
+        const std::string status_key = ros::data_key(kDomain, ros::status_topic_of(topic), status_type,
+                                                     ros::hash_of(status_type));
+        std::atomic<bool> stop{false};
+        std::thread beat([&] {
+            ros::Gid unknown{};
+            unknown[0] = 9;
+            while (not stop.load())
+            {
+                status.put(status_of(reader.status_values()));
+                // N2: a raw put of a status (no token: a forgery, a playback) and an announced publisher of the
+                // sender's session that names another zid: two more "clocks" before the fix
+                zenoh::Session::PutOptions options;
+                options.attachment = zenoh::Bytes(ros::encode_attachment(1, 0, unknown, "{\"v\":1}"));
+                sender_session.put(zenoh::KeyExpr(status_key),
+                                   zenoh::Bytes(status_of(ros::clock_values(std::string(32, 'f')))),
+                                   std::move(options));
+                foreign.put(status_of(ros::clock_values(std::string(32, 'e'))));
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        ros::CommandSender sender(sender_session, *spart, spart->node(), topic, type, std::chrono::milliseconds(250));
+        check(soon([&] {
+                  return sender.matched() and
+                         std::holds_alternative<std::pair<std::string, std::int64_t>>(sender.target()) and
+                         sender.ignored_statuses() > 4;
+              }),
+              "N2: the one real clock decides; the forged and the foreign status are ignored");
+        check(sender.start().size() == xblick::kTopicStartDigits, "the sender's start: 16 hex digits");
+        const xblick::RobotState m;
+        check(sender.put(m.serialize()) and sender.put(m.serialize()), "N2: put() says the commands went out");
+        check(soon([&] { return reader.waiting() == 2; }), "two commands wait");
+        std::vector<std::int64_t> counts;
+        while (const auto c = reader.take())
+        {
+            counts.push_back(*c->received.command->count);
+            check(*c->received.command->start == sender.start(), "the command carries the sender's start");
+        }
+        check(counts == std::vector<std::int64_t>{1, 2}, "taken in order, counts 1 and 2");
+
+        const std::string key = ros::data_key(kDomain, topic, type, ros::hash_of(type));
+        const std::string me = sender_session.get_zid().to_string(), them = reader_session.get_zid().to_string();
+        const auto put_object = [&](const ros::Gid& gid, std::int64_t count, const std::string& start) {
+            const std::string tail =
+                "{\"v\":1,\"seq\":1,\"publish_ns\":1,\"source\":\"\",\"xblick_command\":1,\"node\":\"" + them +
+                "\",\"deadline_ns\":" + std::to_string(xblick::command_clock_ns() + 200000000) + ",\"count\":" +
+                std::to_string(count) + ",\"start\":\"" + start + "\",\"zid\":\"" + me + "\"}";
+            zenoh::Session::PutOptions options;
+            options.attachment = zenoh::Bytes(ros::encode_attachment(1, 0, gid, tail));
+            sender_session.put(zenoh::KeyExpr(key), zenoh::Bytes(m.serialize()), std::move(options));
+        };
+        const ros::Gid gid = sender.publisher().current_gid();
+        // N3: the review's probe (2^63-1) and one step more than the bound, copying gid, session and start
+        put_object(gid, INT64_MAX, sender.start());
+        put_object(gid, 2 + xblick::kTopicMaxCountStep + 1, sender.start());
+        check(soon([&] { return refused_with("jumps more than") == 2; }), "N3: counts far ahead refused (count)");
+        check(sender.put(m.serialize()) and soon([&] { return reader.take().has_value(); }),
+              "N3: the real sender's next command is taken");
+        check(soon([&] { return sender.refused_by_reader().rfind("2 count (reader session " + them, 0) == 0; }),
+              "N3: the sender reads its refusals in the reader's status: " + sender.refused_by_reader());
+        // N8: a new start of the same gid starts a new count
+        put_object(gid, 1, "fedcba9876543210");
+        check(soon([&] { return reader.waiting() == 1; }) and reader.take().has_value(),
+              "N8: count 1 of a new start of the gid is taken");
+        // the deadline again when taken: a lead of 50 ms, taken after 150 ms
+        {
+            ros::CommandSender quick(sender_session, *spart, spart->node(), topic, type, std::chrono::milliseconds(50));
+            check(soon([&] {
+                      return quick.matched() and
+                             std::holds_alternative<std::pair<std::string, std::int64_t>>(quick.target());
+                  }),
+                  "a second sender knows the clock");
+            check(quick.put(m.serialize()) and soon([&] { return reader.waiting() == 1; }), "its command waits");
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            check(not reader.take() and refused_with("(expired") == 1, "refused as expired when taken");
+        }
+        // a full queue (depth 3)
+        for (int i = 0; i < 5; ++i)
+        {
+            sender.put(m.serialize());
+        }
+        check(soon([&] { return refused_with("(full") == 2; }) and reader.waiting() == 3, "two refused as full");
+        // N4: the application throws: the reader stops, visibly
+        bool thrown = false;
+        try
+        {
+            reader.execute([](const ros::Command&) { throw std::runtime_error("boom"); });
+        }
+        catch (const std::runtime_error&)
+        {
+            thrown = true;
+        }
+        check(thrown and reader.waiting() == 0 and refused_with("(stopped") == 2, "N4: the waiting ones refused");
+        bool rethrown = false;
+        try
+        {
+            reader.check();
+        }
+        catch (const std::runtime_error& e)
+        {
+            rethrown = std::string(e.what()) == "boom";
+        }
+        check(rethrown, "N4: check() rethrows the application's error");
+        const std::uint64_t before = reader.refused();
+        for (int i = 0; i < 3; ++i)
+        {
+            sender.put(m.serialize());
+        }
+        check(soon([&] { return reader.refused() == before + 3; }) and reader.waiting() == 0 and not reader.take(),
+              "N4: later commands refused (stopped), nothing queued");
+        bool says = false;
+        for (const auto& [k, v] : reader.status_values())
+        {
+            says = says or (k == ros::kStoppedKey and v.find("boom") != std::string::npos);
+        }
+        check(says, "N4: the status says commands_stopped with the error");
+        check(soon([&] { return sender.refused_by_reader().find(" stopped (reader session") != std::string::npos; }),
+              "N4: the sender sees its commands refused as stopped: " + sender.refused_by_reader());
+        // made-up gids: at most kMaxSaid said entries
+        for (std::size_t i = 0; i < ros::kMaxSaid + 40; ++i)
+        {
+            ros::Gid made_up{};
+            made_up[14] = static_cast<std::uint8_t>(i >> 8);
+            made_up[15] = static_cast<std::uint8_t>(i);
+            made_up[0] = 0xee;
+            put_object(made_up, 1, sender.start());
+        }
+        check(soon([&] { return reader.refused() >= before + 3 + ros::kMaxSaid + 40; }, 20) and
+                  reader.subscriber().said() <= ros::kMaxSaid,
+              "the said entries stay bounded: " + std::to_string(reader.subscriber().said()));
+        stop.store(true);
+        beat.join();
+    }
+
+    // Two threads put commands at once: each count goes out after the one before (the reader refuses none).
+    void commands_of_two_threads()
+    {
+        const std::string endpoint = "tcp/127.0.0.1:" + std::to_string(free_port());
+        zenoh::Session reader_session = xblick::open_session(
+            {.listen = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "tt_reader"}});
+        zenoh::Session sender_session = xblick::open_session(
+            {.connect = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "tt_sender"}});
+        const std::string topic = "/tt_robot/controller/arms/command", type = "moveit_msgs/msg/RobotState";
+        const std::shared_ptr<ros::Ros> rpart = ros::of(reader_session), spart = ros::of(sender_session);
+        std::mutex mutex;
+        std::vector<std::int64_t> taken;
+        ros::Subscriber reader(reader_session, *rpart, rpart->node(), topic, type,
+                               [&](std::vector<std::uint8_t>&&, const ros::Received& r) {
+                                   std::lock_guard lock(mutex);
+                                   taken.push_back(*r.command->count);
+                               });
+        ros::Publisher status(reader_session, *rpart, rpart->node(), ros::status_topic_of(topic),
+                              "diagnostic_msgs/msg/DiagnosticArray");
+        std::atomic<bool> stop{false};
+        std::thread beat([&] {
+            while (not stop.load())
+            {
+                xblick::DiagnosticArray a;
+                xblick::DiagnosticStatus st;
+                for (const auto& [k, v] : ros::clock_values(reader_session.get_zid().to_string()))
+                {
+                    st.values.push_back(xblick::KeyValue{k, v});
+                }
+                a.status.push_back(st);
+                status.put(a.serialize());
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        ros::CommandSender sender(sender_session, *spart, spart->node(), topic, type, std::chrono::milliseconds(250));
+        check(soon([&] {
+                  return sender.matched() and
+                         std::holds_alternative<std::pair<std::string, std::int64_t>>(sender.target());
+              }),
+              "two threads: the sender knows the clock");
+        const xblick::RobotState m;
+        const auto burst = [&] {
+            for (int i = 0; i < 300; ++i)
+            {
+                sender.put(m.serialize());
+            }
+        };
+        std::thread one(burst), two(burst);
+        one.join();
+        two.join();
+        check(soon([&] {
+                  std::lock_guard lock(mutex);
+                  return taken.size() + reader.refused() >= sender.sent();
+              }),
+              "two threads: every command sent arrived");
+        std::lock_guard lock(mutex);
+        check(reader.refused() == 0 and std::is_sorted(taken.begin(), taken.end()),
+              "two threads: no count refused, in order (" + std::to_string(reader.refused()) + " refused)");
+        stop.store(true);
+        beat.join();
+    }
+
+    // A command service (CommandQuery's default, command and ros_head on) refuses a request without our command
+    // object: ROS's 33 bytes only (a stock client, ros2 service call) and no attachment at all (spec 9.9.3); C++
+    // executed both. The plain mode, named (command = false), executes the 33 bytes alone and, as Python, refuses a
+    // request without ROS's attachment (N6 of the second review: C++ took it as nothing to check).
     void command_service_refuses_plain_requests()
     {
         zenoh::Session session = xblick::open_session({.ros = ros::Options{.domain = kDomain, .node = "plain_cmd"}});
         const std::string zid = session.get_zid().to_string();
         const std::string type = "xblick_msgs/srv/TorqueStep";
-        const std::string key = ros::data_key(kDomain, "/plain_cmd/torque_step", type, ros::hash_of(type));
-        std::atomic<int> executed{0};
-        zenoh::Session::QueryableOptions qoptions;
-        qoptions.complete = true;  // a ROS service (ros::data_key), as ros::Service
-        auto queryable = session.declare_queryable(
-            zenoh::KeyExpr(key),
-            [&](const zenoh::Query& query) {
-                try
-                {
-                    xblick::CommandQuery received(query, zid, "/plain_cmd/torque_step", true);
-                    received.check_deadline();
-                    ++executed;
-                    query.reply(zenoh::KeyExpr(key), zenoh::Bytes(std::string("done")));
-                }
-                catch (const xblick::CommandRefused& refused)
-                {
-                    xblick::refuse(query, refused);
-                }
-            },
-            zenoh::closures::none, std::move(qoptions));
-        for (const bool with_head : {true, false})
+        const std::string ok = "ok";
+        const std::string invalid = std::string("text/plain;") + std::string(xblick::protocol::kInvalidCommand);
+        for (const bool plain_mode : {false, true})
         {
-            auto answers = std::make_shared<Answers<std::string>>();
-            zenoh::Session::GetOptions options;
-            options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // as ROS clients ask
-            options.consolidation = zenoh::QueryConsolidation(Z_CONSOLIDATION_MODE_NONE);
-            if (with_head)
-            {
-                options.attachment = zenoh::Bytes(ros::encode_attachment(1, 0, ros::Gid{}));
-            }
-            options.payload = zenoh::Bytes(std::string("x"));
-            options.timeout_ms = 2000;
-            session.get(
-                zenoh::KeyExpr(key), "",
-                [answers](const zenoh::Reply& reply) {
-                    answers->add(reply.is_ok() ? std::string("ok") : reply.get_err().get_encoding().as_string());
+            const std::string name = plain_mode ? "/plain_cmd/plain_step" : "/plain_cmd/torque_step";
+            const std::string key = ros::data_key(kDomain, name, type, ros::hash_of(type));
+            std::atomic<int> executed{0};
+            zenoh::Session::QueryableOptions qoptions;
+            qoptions.complete = true;  // a ROS service (ros::data_key), as ros::Service
+            auto queryable = session.declare_queryable(
+                zenoh::KeyExpr(key),
+                [&, plain_mode, key, name](const zenoh::Query& query) {
+                    try
+                    {
+                        std::optional<xblick::CommandQuery> received;
+                        if (plain_mode)
+                        {
+                            received.emplace(query, zid, name, true, false);  // said: the plain mode
+                        }
+                        else
+                        {
+                            received.emplace(query, zid, name);  // the default
+                        }
+                        received->check_deadline();
+                        ++executed;
+                        query.reply(zenoh::KeyExpr(key), zenoh::Bytes(std::string("done")));
+                    }
+                    catch (const xblick::CommandRefused& refused)
+                    {
+                        xblick::refuse(query, refused);
+                    }
                 },
-                [answers] { answers->end(); }, std::move(options));
-            const auto got = answers->wait("a plain torque_step");
-            check(got.size() == 1 and got.front() == std::string("text/plain;") + std::string(xblick::protocol::kInvalidCommand),
-                  std::string("a plain request is refused as invalid ") + (with_head ? "(33 bytes)" : "(none)"));
+                zenoh::closures::none, std::move(qoptions));
+            for (const bool with_head : {true, false})
+            {
+                auto answers = std::make_shared<Answers<std::string>>();
+                zenoh::Session::GetOptions options;
+                options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // as ROS clients ask
+                options.consolidation = zenoh::QueryConsolidation(Z_CONSOLIDATION_MODE_NONE);
+                if (with_head)
+                {
+                    options.attachment = zenoh::Bytes(ros::encode_attachment(1, 0, ros::Gid{}));
+                }
+                options.payload = zenoh::Bytes(std::string("x"));
+                options.timeout_ms = 2000;
+                session.get(
+                    zenoh::KeyExpr(key), "",
+                    [answers](const zenoh::Reply& reply) {
+                        answers->add(reply.is_ok() ? std::string("ok") : reply.get_err().get_encoding().as_string());
+                    },
+                    [answers] { answers->end(); }, std::move(options));
+                const auto got = answers->wait("a plain request");
+                const std::string expected = plain_mode and with_head ? ok : invalid;
+                check(got.size() == 1 and got.front() == expected,
+                      std::string(plain_mode ? "the plain mode: " : "a command service: ") + "a request " +
+                          (with_head ? "with the 33 bytes only" : "without an attachment") + " is " +
+                          (expected == ok ? "executed" : "refused as invalid"));
+            }
+            check(executed.load() == (plain_mode ? 1 : 0), "only the plain mode executes the 33 bytes alone");
         }
-        check(executed.load() == 0, "a plain request to a command service is not executed");
     }
 
     // The publisher and reader rules of 0.6 on one session: addresses, one sequence number per message, the
@@ -685,7 +994,7 @@ namespace
             return "{\"v\":1,\"seq\":" + std::to_string(count) + ",\"publish_ns\":" + std::to_string(ns) +
                    ",\"source\":\"test\",\"xblick_command\":1,\"node\":\"" + zid + "\",\"deadline_ns\":" +
                    std::to_string(xblick::command_clock_ns() + 200000000) + ",\"count\":" + std::to_string(count) +
-                   ",\"zid\":\"" + zid + "\"}";
+                   ",\"start\":\"0123456789abcdef\",\"zid\":\"" + zid + "\"}";
         };
         commander.put(empty.serialize());
         commander.put(empty.serialize(), [&](std::int64_t ns) { return command_object(ns, 1); });
@@ -1050,6 +1359,9 @@ int main()
     checked_command_on_our_key();
     an_error_beside_a_success();
     topic_commands();
+    command_reader();
+    an_error_beside_an_open_query();
+    commands_of_two_threads();
 
     std::printf(failures ? "%d failure(s)\n" : "ros: ok\n", failures);
     return failures ? 1 : 0;

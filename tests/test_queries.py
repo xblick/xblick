@@ -1403,7 +1403,7 @@ def topic_table() -> list:
     session "me" at NOW (spec 9.10.4; the publisher and count checks are the reader's, test_controller)."""
     def obj(**changes) -> bytes:
         o = {"v": 1, "seq": 1, "publish_ns": 1, "source": "", zs.COMMAND_FIELD: 1, "node": "me",
-             "deadline_ns": NOW + 10**8, "count": 1, "zid": "them"}
+             "deadline_ns": NOW + 10**8, "count": 1, "start": "0123456789abcdef", "zid": "them"}
         o.update(changes)
         return json.dumps({k: v for k, v in o.items() if v is not None}).encode()
     return [
@@ -1433,6 +1433,12 @@ def topic_table() -> list:
         ("count as text", obj(count="2"), zs.MALFORMED),
         ("count 2^63", obj(count=2**63), zs.MALFORMED),
         ("count int64 max", obj(count=2**63 - 1), ""),
+        ("no start", obj(start=None), zs.MALFORMED),
+        ("start of 15 digits", obj(start="0123456789abcde"), zs.MALFORMED),
+        ("start of 17 digits", obj(start="0123456789abcdef0"), zs.MALFORMED),
+        ("start in capitals", obj(start="0123456789ABCDEF"), zs.MALFORMED),
+        ("start a number", obj(start=1234567890123456), zs.MALFORMED),
+        ("start with a g", obj(start="0123456789abcdeg"), zs.MALFORMED),
         ("depth 17", obj()[:-1] + b', "x": ' + b"[" * 16 + b"]" * 16 + b"}", zs.MALFORMED),
         ("longer than 64 KiB", obj(pad="x" * 70000), zs.MALFORMED),
         ("field below the top level", b'{"v":1,"a":{"xblick_command":1}}', zs.MALFORMED),
@@ -1460,6 +1466,7 @@ def test_python_and_cpp_read_a_topic_command_alike(name, tail, case):
     assert py[0] == cpp[0] == case, f"{name}: Python {py}, C++ {cpp}"
     if case in ("", zs.NOT_TARGET_CASE, zs.EXPIRED_CASE, zs.AHEAD):
         assert py == cpp, f"{name}: Python {py}, C++ {cpp}"
+        assert fields.get("start") == _core.topic_command_start(tail, "me"), name
 
 
 def test_the_sender_refuses_absurd_deadlines():

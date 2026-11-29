@@ -757,32 +757,26 @@ namespace
 
 namespace
 {
-    // --command-read TOPIC [--seconds S] [--max-ahead-ms MS]: a C++ command reader of moveit_msgs/msg/RobotState on
-    // TOPIC (spec 9.10) that also publishes its clock in the status of status_topic_of(TOPIC) every 20 ms, as a
-    // controller does; "ready" on stdout, then one JSON line per command taken ({"taken":<count>,"stamp_ns":...,
-    // "late":<case or null right before the effect>}) or refused ({"refused":<reason>}), for S s (interop: Python
-    // sends, C++ reads).
+    // --command-read TOPIC [--seconds S] [--max-ahead-ms MS] [--fail-at N]: a C++ command reader
+    // (ros::CommandReader) of moveit_msgs/msg/RobotState on TOPIC (spec 9.10) that takes its commands every 20 ms and
+    // publishes its status values (the clock, its refusals; CommandReader::status_values) in the status of
+    // status_topic_of(TOPIC) every 20 ms, as a controller does; "ready" on stdout, then one JSON line per command
+    // taken ({"taken":<count>,"stamp_ns":...,"late":<case or null right before the effect>}) or refused
+    // ({"refused":<reason>}), for S s (interop: Python sends, C++ reads). --fail-at N: the application fails at the
+    // N-th command taken (an exception in CommandReader::execute), which stops the reader ({"stopped":<error>}).
     int command_read(zenoh::Session& session, const xblick::tools::Args& args)
     {
         namespace ros = xblick::ros;
         using namespace xblick;
         const std::string topic = args.get("command-read", "");
         const auto seconds = std::chrono::duration<double>(std::stod(args.get("seconds", "10")));
+        const int fail_at = std::stoi(args.get("fail-at", "0"));
         const std::shared_ptr<ros::Ros> part = ros::of(session);
         std::mutex out;
-        ros::Subscriber reader(
-            session, *part, part->node(), topic, "moveit_msgs/msg/RobotState",
-            [&](std::vector<std::uint8_t>&& payload, const ros::Received& r) {
-                const RobotState m = RobotState::deserialize(payload);
-                const auto late = ros::command_late(r);
-                std::lock_guard lock(out);
-                std::cout << "{\"taken\":" << *r.command->count << ",\"stamp_ns\":"
-                          << m.joint_state.header.stamp.to_ns() << ",\"late\":"
-                          << (late ? ::quoted(late->schema) : std::string("null")) << "}" << std::endl;
-            });
+        ros::CommandReader reader(session, *part, part->node(), topic, "moveit_msgs/msg/RobotState");
         if (args.flag("max-ahead-ms"))
         {
-            reader.max_ahead_ns(std::stoll(args.get("max-ahead-ms", "1000")) * 1000000LL);
+            reader.subscriber().max_ahead_ns(std::stoll(args.get("max-ahead-ms", "1000")) * 1000000LL);
         }
         reader.on_refused([&](const std::string& reason) {
             std::lock_guard lock(out);
@@ -795,13 +789,37 @@ namespace
             std::lock_guard lock(out);
             std::cout << "ready " << zid << std::endl;
         }
+        int taken = 0;
+        const auto run = [&](const ros::Command& c) {
+            const RobotState m = RobotState::deserialize(c.payload);
+            const auto late = ros::command_late(c.received);
+            if (++taken == fail_at)
+            {
+                throw std::runtime_error("the application failed at command " + std::to_string(taken));
+            }
+            std::lock_guard lock(out);
+            std::cout << "{\"taken\":" << *c.received.command->count << ",\"stamp_ns\":"
+                      << m.joint_state.header.stamp.to_ns() << ",\"late\":"
+                      << (late ? ::quoted(late->schema) : std::string("null")) << "}" << std::endl;
+        };
         const auto end = std::chrono::steady_clock::now() + seconds;
         while (std::chrono::steady_clock::now() < end)
         {
+            try
+            {
+                while (reader.execute(run))
+                {
+                }
+            }
+            catch (const std::exception& e)
+            {
+                std::lock_guard lock(out);
+                std::cout << "{\"stopped\":" << ::quoted(e.what()) << "}" << std::endl;
+            }
             DiagnosticArray a;
             DiagnosticStatus st;
             st.name = "status";
-            for (const auto& [k, v] : ros::clock_values(zid))
+            for (const auto& [k, v] : reader.status_values())
             {
                 st.values.push_back(KeyValue{k, v});
             }
@@ -817,8 +835,9 @@ namespace
     // --command-send TOPIC [--count N] [--node ZID] [--lead-ms MS] [--timeout S]: a C++ command sender
     // (ros::CommandSender) of moveit_msgs/msg/RobotState on TOPIC; waits up to S s until a reader is matched and its
     // clock known (else it sends anyway: those commands are not sent and counted), sends N commands of one joint
-    // "j" (stamps now, 10 ms apart), then one JSON line {"sent":..,"unsent":..,"count":..,"last_unsent":..,
-    // "readers":[..]} (interop: C++ sends, Python reads).
+    // "j" (stamps now, 10 ms apart), waits --linger-ms MS (default 0), then one JSON line {"sent":..,"unsent":..,
+    // "count":..,"last_unsent":..,"readers":[..],"start":..,"ignored_statuses":..,"refused_by_reader":..}
+    // (interop: C++ sends, Python reads).
     int command_send(zenoh::Session& session, const xblick::tools::Args& args)
     {
         namespace ros = xblick::ros;
@@ -858,9 +877,12 @@ namespace
         {
             readers += (readers.empty() ? "" : ",") + ::quoted(r);
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::stoll(args.get("linger-ms", "0"))));
         std::cout << "{\"sent\":" << sender.sent() << ",\"unsent\":" << sender.unsent() << ",\"count\":"
                   << sender.count() << ",\"last_unsent\":" << ::quoted(sender.last_unsent()) << ",\"readers\":["
-                  << readers << "]}" << std::endl;
+                  << readers << "],\"start\":" << ::quoted(sender.start()) << ",\"ignored_statuses\":"
+                  << sender.ignored_statuses() << ",\"refused_by_reader\":" << ::quoted(sender.refused_by_reader())
+                  << "}" << std::endl;
         std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the last command on its way out
         return 0;
     }

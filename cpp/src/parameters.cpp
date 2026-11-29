@@ -1695,6 +1695,13 @@ namespace xblick
                                       std::to_string(plain_errors.size()) + " answered with an error (" +
                                       plain_errors.front() + "); not sent again (one key, one node)");
             }
+            if (not plain_errors.empty() and unanswered)  // another node may still execute it: no retry
+            {
+                throw PartlyAnswered(key + ": answered with an error (" + plain_errors.front() + "), and the query "
+                                     "was still open after " + std::to_string(timeout_ms_) + " ms (a second node, or "
+                                     "the answering node still holding the query after its reply): a second node may "
+                                     "still execute it; not sent again");
+            }
             if (not plain_errors.empty())
             {
                 throw ParameterError(plain_errors.front());

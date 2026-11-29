@@ -521,6 +521,7 @@ namespace xblick::ros
         const std::string& type_name() const { return *entity_.token.type_name; }
         const Qos& qos() const { return *entity_.token.qos; }
         const Entity& entity() const { return entity_; }
+        Gid current_gid() const;  // its gid now (a rename of its node changes it)
         // Called with each payload before it goes out (tf_publisher: the frames' parents).
         std::function<void(std::span<const std::uint8_t>)> check;
         // A subscription kept while this publisher lives (tf_publisher, static: ROS's /tf_static of others,
@@ -659,6 +660,12 @@ namespace xblick::ros
         std::optional<CommandAttachment> command;
     };
 
+    inline constexpr std::size_t kMaxSaid = 256;   // a reader's "said once" entries, at most (later ones: no line)
+    inline constexpr std::size_t kMaxStarts = 4;   // a command reader's chains (starts) per publisher gid, at most
+    inline constexpr std::size_t kMaxStatusPublishers = 16;  // the publishers whose refusals go into the status
+    inline constexpr std::string_view kRefusedPrefix = "refused/";  // status: refused/<gid hex> = "<count> <case>"
+    inline constexpr std::string_view kStoppedKey = "commands_stopped";  // status: why the reader stopped
+
     // A command's deadline right before its effect (spec 9.10.5), on this PC's command clock: kTopicExpired or
     // kTopicAhead; empty to go on (also for a sample without a command object, which a command reader never takes).
     std::optional<CommandRefusal> command_late(const Received& received,
@@ -713,6 +720,18 @@ namespace xblick::ros
         // A command topic's limit for a deadline ahead of this PC's clock (kTopicCommandMaxAheadNs by default).
         void max_ahead_ns(std::int64_t ns);
         std::int64_t max_ahead_ns() const;
+        // A command topic (spec 9.10.6): a command of publisher `gid` refused above this reader (CommandReader: its
+        // deadline when taken, a full queue), in the publisher's refusals, not in refused() (its owner counts it).
+        void note_refused(const Gid& gid, const std::string& kase);
+        // Takes no more commands, for good: each later sample is refused kTopicStopped, status_values() says why.
+        void stop_commands(const std::string& why);
+        std::optional<std::string> stopped() const;
+        // What this command reader gives its controller's status (spec 9.10.6): kRefusedPrefix + gid hex = "<count>
+        // <last case>" for the kMaxStatusPublishers publishers refused last, and kStoppedKey = why, once stopped.
+        std::vector<std::pair<std::string, std::string>> status_values() const;
+        // The refusals per announced publisher gid: (count, last case).
+        std::map<Gid, std::pair<std::uint64_t, std::string>> refusals() const;
+        std::size_t said() const;  // the "said once" entries kept (at most kMaxSaid)
         // The receiver of a subscription with a cuda_device, else null.
         std::shared_ptr<ros_cuda::Receiver> receiver() const;
         // Why the subscription stopped (a strict reader's different hash, a sample of another hash that its callback
@@ -752,10 +771,15 @@ namespace xblick::ros
     // The sending side of a command topic (spec 9.10), Python's ros.CommandSender: a publisher of the newest value
     // that drops when the network is full (kStreamQos, as 0.5), whose every sample carries the command object, meant
     // for the reader whose clock it follows on the status topic (status_topic_of), with a deadline `lead` ahead on
-    // that reader's clock and the next count. `target`: that reader's session when several readers' clocks come.
-    // put() puts nothing, and counts it in unsent() with one warning line at most every kUnsentLine, while no
-    // subscriber is matched or no reader's clock is known; one warning line names the readers' nodes when more than one
-    // announces a subscription. It never throws for these: a high-rate stream goes on. put() from one thread.
+    // that reader's clock, this sender's start (random, start()) and the next count. `target`: that reader's session
+    // when several readers' clocks come. put() puts nothing, returns false and counts it in unsent() with one warning
+    // line at most every kUnsentLine, while no subscriber is matched, no reader's clock is known, several are and
+    // none is named, the deadline is out of range, or the put finds no subscriber; last_unsent() says why. One
+    // warning line names the readers' nodes when more than one announces a subscription. It never throws for these: a
+    // high-rate stream goes on. A clock counts only from a status whose publisher's token (ROS's graph, the status
+    // topic) names the status's zid; others are ignored (ignored_statuses(), one line per publisher). The reader's
+    // refusals of this sender's gid in its status (spec 9.10.6) show in refused_by_reader() and one warning line per
+    // reader and case. Thread-safe: the count and the put of one command go together, so counts go out in order.
     class CommandSender
     {
     public:
@@ -777,6 +801,10 @@ namespace xblick::ros
         std::uint64_t unsent() const;
         std::string last_unsent() const;
         std::int64_t count() const;            // the last count sent
+        const std::string& start() const;      // this sender's start (spec 9.10.1)
+        std::uint64_t ignored_statuses() const;
+        // "<count> <case> (reader session <zid>)": the last refusals of this sender a reader's status named; empty.
+        std::string refused_by_reader() const;
         const Publisher& publisher() const { return *publisher_; }
 
     private:
@@ -785,7 +813,63 @@ namespace xblick::ros
         std::shared_ptr<State> state_;
         std::unique_ptr<Publisher> publisher_;     // first: its token before the first command
         std::optional<zenoh::Subscriber<void>> readers_;
+        std::optional<zenoh::Subscriber<void>> status_publishers_;  // the status topic's publisher tokens
         std::unique_ptr<Subscriber> status_;
+    };
+
+    // ------------------------------------------------------------------ the reading side of a command topic
+
+    inline constexpr std::size_t kCommandQueueDepth = 64;  // CommandReader: the commands waiting to be taken, at most
+
+    // One command as a CommandReader gives it: the payload (the message's CDR bytes) and the sample (its command
+    // object in received.command).
+    struct Command
+    {
+        std::vector<std::uint8_t> payload;
+        Received received;
+    };
+
+    // The reading side of a command topic (spec 9.10), Python's controller.CommandSubscriber without the payload's
+    // checks (the application decodes the message): a Subscriber that runs every check of 9.10.4 on receipt and keeps
+    // the per-publisher state (tokens, chains of counts, refusals), and a queue of the commands taken, from which the
+    // application takes them in arrival order. take() checks the deadline again right before the effect (9.10.5): a
+    // command whose deadline has passed meanwhile is refused (kTopicExpired) and the next one looked at. A command
+    // that finds `depth` commands waiting is refused (kTopicFull). execute(run) takes the next command and runs it; an
+    // exception of `run` stops the reader for good (stop()): check() rethrows it, the waiting commands and every later
+    // one are refused (kTopicStopped), nothing is queued any more, and status_values() says kStoppedKey with the
+    // error. Every refusal is counted (refused(), one line per publisher and case, on_refused) and in the publisher's
+    // refusals. status_values() gives the controller's status its values: the clock (clock_values) and the reader's
+    // (Subscriber::status_values); publish them from this reader's session. Thread-safe.
+    class CommandReader
+    {
+    public:
+        CommandReader(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
+                      const std::string& type_name, std::size_t depth = kCommandQueueDepth);
+        ~CommandReader();
+        CommandReader(const CommandReader&) = delete;
+        CommandReader& operator=(const CommandReader&) = delete;
+
+        // The next command whose deadline still holds now, or none (nothing waiting, or stopped).
+        std::optional<Command> take();
+        // take(), then run(command) when there was one: true then. An exception of run stops the reader (the class's
+        // note) and is rethrown.
+        bool execute(const std::function<void(const Command&)>& run);
+        // Takes no more commands, for good (the class's note); check() then throws a RosError naming `why`.
+        void stop(const std::string& why);
+        void check() const;  // rethrows what stopped the reader (execute's exception, stop()'s reason)
+        std::uint64_t refused() const;  // every command refused, on receipt and when taken
+        std::size_t waiting() const;    // the commands queued now
+        void on_refused(std::function<void(const std::string&)> callback);  // in Zenoh's or take()'s thread
+        // The controller's status values of this reader: zid, clock_ns, refused/<gid hex>, commands_stopped.
+        std::vector<std::pair<std::string, std::string>> status_values() const;
+        const std::string& zid() const;
+        Subscriber& subscriber() { return *subscriber_; }
+
+    private:
+        struct State;
+        void stop(const std::string& why, std::exception_ptr error);
+        std::shared_ptr<State> state_;
+        std::unique_ptr<Subscriber> subscriber_;
     };
 
     // A ROS service: a queryable on its exact key (rule 12.9), declared complete (ROS clients ask with target
