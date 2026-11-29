@@ -171,10 +171,8 @@ def python_wire(case: list[str]) -> str:
 
 
 TYPES = sorted(ros.TYPE_HASHES)
-# controller_manager_msgs: Python's hashes from our definitions (spec 8.7); the C++ table does not have them yet (C++ has
-# no controller manager client). The test below checks that exactly these are missing there.
-MISSING_IN_CPP = {"controller_manager_msgs/srv/ListControllers", "controller_manager_msgs/srv/SwitchController",
-                  "controller_manager_msgs/srv/UnloadController"}
+# types whose hash C++ does not have: none since the merge of 0.6-one-gpu (controller_manager_msgs added)
+MISSING_IN_CPP: set[str] = set()
 TAILS = ['{"v":1,"seq":9,"publish_ns":1000,"source":"test","publish_called_ns":990}', '{"v":1,"seq":9}',
          '{"v":1,"seq":9,"publish_ns":1000,"source":"","zid":"' + ZID + '"}',
          '{"xblick_command":1,"node":"' + ZID + '","deadline_ns":2000}', '{"xblick_command":1}',
