@@ -25,8 +25,8 @@ from xblick.msg import (BoundingBox2D, BoundingBox3D, CameraInfo, Detection2D, D
 from xblick.parameters import ParameterClient, Parameters
 
 JAZZY = Path("/opt/ros/jazzy")
-pytestmark = pytest.mark.skipif(not (JAZZY / "lib/rmw_zenoh_cpp/rmw_zenohd").exists(),
-                                reason="needs ROS 2 Jazzy with rmw_zenoh_cpp in /opt/ros/jazzy")
+# against ROS 2 Jazzy: skipped (conftest.py, "Jazzy, not a target of 0.6"), kept as they were for a later bridge
+pytestmark = pytest.mark.jazzy
 DOMAIN = 93
 CONFIGS = JAZZY / "share/rmw_zenoh_cpp/config"
 
