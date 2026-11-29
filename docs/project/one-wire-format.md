@@ -1,0 +1,159 @@
+# xblick 0.6: one wire format (ROS 2 Lyrical on Zenoh)
+
+Status: approved by David on 2026-11-29. No code is changed yet. The exact, testable format is in
+[the wire specification of 0.6](one-wire-format-spec.md).
+
+## 1. Goal
+
+- xblick uses the wire format of `rmw_zenoh` in ROS 2 Lyrical as its only format.
+- A second publication on other keys does not exist. There is one code path.
+- xblick does not depend on a ROS installation. All of the format is implemented in our code.
+- No feature of 0.5 is lost.
+- Topics, publishers and subscribers can be created and removed at run time.
+
+Not in 0.6: ROS 2 Jazzy, ROS on DDS, a ROS package of ours. A bridge or a package can follow later.
+
+## 2. What a program is on the wire
+
+| Part | Format in 0.6 |
+| --- | --- |
+| Program | One ROS node, announced with a liveliness token. |
+| Topic key | `<domain>/<topic>/<type name>/RIHS01_<type hash>` |
+| Topic names | As `image_transport` has them: `<base>/image_raw`, `<base>/image_raw/compressed`, `<base>/camera_info`. |
+| Payload | CDR, as today. |
+| Attachment | ROS's 33 bytes (sequence number per publisher, time, gid), then our JSON object with the frame number, the source and the publish time. |
+| Publisher, subscriber, service | One liveliness token each, with type, hash and QoS. |
+| Parameters | The six `rcl_interfaces` services of the node. |
+| Transforms, clock, diagnostics | ROS's global `/tf`, `/tf_static`, `/clock` and `/diagnostics`. |
+| Domain | `ROS_DOMAIN_ID`, else 0. `--ros-domain` sets it. |
+
+`--no-ros`, `--ros` and `XBLICK_ROS` are removed.
+
+## 3. Our additions to ROS
+
+A ROS node ignores these parts or does not see them.
+
+| Addition | Where |
+| --- | --- |
+| Frame number, source, publish time | After the 33 bytes of the attachment. Stock Lyrical subscribers accept this (probe of 2026-11-29). |
+| Program record (name, version, PC) and stream kind | One token and one record of ours per program, as today. |
+| Rings in host and GPU memory | Two shared addresses below the image topic (section 5). |
+| Types that ROS does not have (clouds on a ray table, `xblick_msgs`) | Keys in the same format, with our type names and our hashes. A later package `xblick_msgs` makes them readable for ROS nodes with no wire change. |
+| RVL depth | Moves to image_transport's `compressedDepth`, if the bytes per frame are not larger. To be measured. |
+| JSON keys (status, control of playback) | Our keys, as today. They have no message type. |
+
+## 4. Addresses of images, compressed images and point clouds
+
+Lyrical calls a type with a byte array a buffer type. Such a topic has more than one address. `K` is the topic's key.
+
+```
+K                         the topic's own key. Our publishers never send here.
+K/_buf_cpu                bytes, for all byte readers together
+K/_buf_xblick_shm         ring note, for all of our host ring readers together
+K/_buf_xblick_cuda        ring note, for all of our GPU ring readers together
+K/_buf/<id of a reader>   private: for one stock ROS reader with a backend plugin
+                            (NVIDIA's CUDA backend now, a plugin of ours later)
+```
+
+Rules for a publisher of ours:
+
+- It sends on an address only while a subscriber exists there. Zenoh reports that.
+- It never sends on `K`. A stock reader listens on `K` and on one more address, and it must not get a frame twice.
+- It sends on a private address only to a reader whose token asks for a backend (`cuda`, later `xblick`).
+- Its token says `backends:cpu:;xblick:<PC id>`, so that our readers know that it offers rings.
+
+Rules for a reader of ours:
+
+- It selects one form before it subscribes, as `auto` does today:
+  same PC and GPU reader: the GPU ring; same PC: the host ring; other PC: compressed or raw bytes;
+  publisher is a stock ROS node: bytes, or NVIDIA's note on the same GPU.
+- For bytes it listens on `K/_buf_cpu` and on `K`. A stock Lyrical publisher can use `K` at its start.
+- Its token says `backends:cpu:`, so that a stock publisher sends it bytes on the shared address.
+
+What other participants get:
+
+| Participant | Result |
+| --- | --- |
+| Stock ROS byte reader | Bytes on `K/_buf_cpu`. |
+| Isaac ROS node on the same GPU | NVIDIA's note on its private address. |
+| Stock ROS node with no plugin of ours | Never a ring note. |
+| Plain Zenoh tool with no token | It listens on `K/_buf_cpu` to get the bytes from our publishers. On `K` it gets nothing. |
+| Jazzy reader | No images or clouds. Other types work. |
+
+Nothing can be sent on `K` as a hint. Each stock reader decodes a sample on `K` as a full message.
+
+Not tested yet, and necessary before this part starts:
+
+- a ROS publisher that has a GPU plugin installed and sees `xblick` in a token;
+- a ROS reader that restricts the backends that it accepts;
+- what a stock Lyrical publisher sends when no subscriber token exists.
+
+## 5. Rings
+
+- A ring note is small. It names the ring, the PC and the GPU. All ring readers of a PC share one note per frame.
+- The reader decides what to do with the note: read on the same GPU, copy from another GPU, or use bytes.
+- Rings exist for raw images and point clouds. Compressed images go as bytes.
+- Later, a ROS node with a plugin of ours announces `xblick` and gets the note on its private address. Its code does
+  not change. This needs a ROS package of ours and is not part of 0.6.
+
+## 6. A different type hash
+
+A reader subscribes with a wildcard in place of the hash, so it sees every publisher of the topic and type.
+
+- Equal hash: normal.
+- Different hash: one warning line with both hashes, and the reader decodes the data. A decoding error stops the
+  reader with a clear line.
+- An option makes a different hash stop the reader at once.
+- Command and control topics always stop at a different hash.
+
+A stock ROS subscriber gets no data from a publisher with a different hash, and no message. We cannot change that.
+
+Rule for our own message types: add new fields only at the end of the outermost message.
+
+## 7. QoS
+
+- Defaults by kind of data, with no setting necessary:
+  images, clouds, detections: newest value, queue of 1, drop when the network is full;
+  `/tf_static`: transient local; services: reliable.
+- Two settings for a user: the queue depth of a reader, and "reliable" for a topic.
+- A camera never waits for a slow reader.
+- Each endpoint announces its true settings.
+- More of ROS's QoS set can follow later.
+
+## 8. Topics at run time
+
+- A program can declare and remove publishers, subscribers and services at any time. Each is one token.
+- If a program stops or loses its connection, its tokens disappear. A temporary graph leaves nothing behind.
+- A generated name must be a ROS name: letters, digits and `_`, and no part starts with a digit. A helper function
+  makes such names (for example `/track/t_3f9a/mask`).
+- One node per program stays. A program adds temporary topics to its node.
+- No file lists the topics. Type hashes are computed from the type.
+- A test in the gate creates and removes many topics while a ROS tool and a reader of ours watch the graph.
+
+## 9. Risks that stay
+
+| Risk | Control |
+| --- | --- |
+| Upstream changes the format with no notice. | Container tests against a stock Lyrical install in the release gate. |
+| A wrong attachment makes ROS subscriber processes abort. | One function writes every attachment. A test sends each form to a stock subscriber. |
+| ROS readers ignore extra attachment bytes, but upstream does not promise it. | The same test. |
+| The two shared ring addresses are our addition in upstream's `_buf` area. | Stock nodes never listen there. The names contain `xblick`. |
+| Our Zenoh version must fit the one in Lyrical's `rmw_zenoh`. | Stay in Zenoh 1.x. |
+| Many tokens per router. | Measure once with about 50 programs. |
+| C++: a late ROS subscriber can get a `/tf_static` message twice. | Harmless. Fixed by a Zenoh C library with the advanced publisher. |
+
+## 10. Change from 0.5
+
+- 0.5 programs and 0.6 programs do not exchange data. All programs of a setup change together.
+- `xblick play` maps recordings of 0.5 to the new keys.
+- Node code that uses our API does not change, except for removed options and for names that are not ROS names.
+- The relay and the bridge to a robot's software match keys. Their change is not examined yet.
+
+## 11. Order of work (proposal)
+
+1. The three missing tests (section 4) and the RVL comparison (section 3).
+2. Keys, attachment and tokens as the only format in Python and C++; remove the old keys and `--no-ros`.
+3. Buffer addresses and rings (sections 4 and 5).
+4. Types without a ROS type on the new keys; the wildcard reader for type hashes.
+5. Recordings of 0.5 in `xblick play`; relay and robot bridge.
+6. Tests for topics at run time and for many tokens; docs.

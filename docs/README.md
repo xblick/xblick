@@ -63,6 +63,8 @@ Complete lists for lookup.
 - [Development](project/development.md)
 - [Alternatives](project/alternatives.md)
 - [ROS 2 by default](project/ros-roadmap.md)
+- [One wire format](project/one-wire-format.md): the decision for 0.6, ROS 2 Lyrical's format as the only one
+- [Wire specification of 0.6](project/one-wire-format-spec.md): every byte of that format, with the work split
 - [Writing documentation](project/writing-docs.md)
 - [Changelog](../CHANGELOG.md)
 
