@@ -2149,6 +2149,15 @@ namespace xblick::ros
         bool strict = false;
         bool command = false;  // a command topic (commanding): a publisher of another hash is refused, not a stop
         std::atomic<std::uint64_t> refused{0};  // command samples refused (another hash, no object of ours)
+        // a command topic (spec 9.10): this reader's session, the deadline's limit ahead, and under `mutex` the
+        // callback of a refusal, the last count taken per publisher gid and the topic's publishers by their tokens
+        std::string zid;
+        std::atomic<std::int64_t> max_ahead{kTopicCommandMaxAheadNs};
+        std::function<void(const std::string&)> on_refused;
+        std::map<Gid, std::int64_t> counts;
+        std::map<Gid, std::pair<std::string, std::string>> announced;  // gid -> (zid, fully qualified node)
+        std::map<std::string, Gid> announced_keys;
+        std::set<std::pair<std::string, Gid>> said_case;
         std::atomic<bool> warned{false};
         std::atomic<bool> closed{false};
         std::atomic<bool> failed{false};
@@ -2191,6 +2200,132 @@ namespace xblick::ros
         {
             std::lock_guard lock(mutex);
             return said_of.insert(gid).second;
+        }
+
+        static std::string hex_of(const Gid& gid)
+        {
+            std::string hex;
+            for (const std::uint8_t b : gid)
+            {
+                hex += "0123456789abcdef"[b >> 4];
+                hex += "0123456789abcdef"[b & 15];
+            }
+            return hex;
+        }
+
+        // A refused command counted, and told to on_refused.
+        void refused_one(const std::string& reason)
+        {
+            ++refused;
+            std::function<void(const std::string&)> callback;
+            {
+                std::lock_guard lock(mutex);
+                callback = on_refused;
+            }
+            if (callback)
+            {
+                callback(reason);
+            }
+        }
+
+        // A command refused by a rule of spec 9.10.4: one line per publisher and case, every one counted.
+        void refuse_command(const std::string& kase, const Gid& gid, const std::string& reason)
+        {
+            std::string node;
+            bool say_it = false;
+            {
+                std::lock_guard lock(mutex);
+                const auto it = announced.find(gid);
+                node = it == announced.end() ? "" : ", node " + it->second.second;
+                say_it = said_case.insert({kase, gid}).second;
+            }
+            if (say_it)
+            {
+                say(topic + ": a command of publisher " + hex_of(gid) + node + " refused (" + kase + "): " + reason +
+                    "; its later ones of this case are refused without a line");
+            }
+            refused_one(topic + ": a command refused (" + kase + ", publisher " + hex_of(gid).substr(0, 8) +
+                        "): " + reason);
+        }
+
+        // The checks of a command sample's object (spec 9.10.4) but the late one before the effect: its object, or
+        // empty when it was refused (said and counted).
+        std::optional<CommandAttachment> command_of(const Attachment& attachment)
+        {
+            const Gid& gid = attachment.gid;
+            CommandAttachment c;
+            std::optional<CommandRefusal> refusal = check_topic_command(attachment.tail, zid, c);
+            if (not refusal)
+            {
+                std::lock_guard lock(mutex);
+                const auto it = announced.find(gid);
+                if (it == announced.end())
+                {
+                    refusal = CommandRefusal{std::string(kTopicUnknownPublisher),
+                                             "no publisher token of this topic in ROS's graph has its gid (a raw "
+                                             "Zenoh put, or a publisher not announced yet)"};
+                }
+                else if (it->second.first != *c.zid)
+                {
+                    refusal = CommandRefusal{std::string(kTopicUnknownPublisher),
+                                             "its object names session " + *c.zid + ", its publisher's token session " +
+                                                 it->second.first};
+                }
+            }
+            if (not refusal)
+            {
+                refusal = topic_command_late(*c.deadline_ns, command_clock_ns(), max_ahead.load());
+            }
+            if (not refusal)
+            {
+                std::lock_guard lock(mutex);
+                const auto it = counts.find(gid);
+                const std::int64_t last = it == counts.end() ? 0 : it->second;
+                if (*c.count <= last)
+                {
+                    refusal = CommandRefusal{std::string(kTopicCount), "its count " + std::to_string(*c.count) +
+                                                                           " does not advance (last taken " +
+                                                                           std::to_string(last) + ")"};
+                }
+                else
+                {
+                    counts[gid] = *c.count;
+                }
+            }
+            if (refusal)
+            {
+                refuse_command(refusal->schema, gid, refusal->reason);
+                return std::nullopt;
+            }
+            return c;
+        }
+
+        // A publisher token of the command topic came or went: its gid known, or forgotten with its last count.
+        void on_publisher(const zenoh::Sample& sample)
+        {
+            const std::string key(sample.get_keyexpr().as_string_view());
+            std::lock_guard lock(mutex);
+            if (sample.get_kind() != Z_SAMPLE_KIND_PUT)
+            {
+                const auto it = announced_keys.find(key);
+                if (it != announced_keys.end())
+                {
+                    announced.erase(it->second);
+                    counts.erase(it->second);
+                    announced_keys.erase(it);
+                }
+                return;
+            }
+            try
+            {
+                const Token t = Token::parse(key);
+                const Gid g = ros::gid(key);
+                announced_keys[key] = g;
+                announced[g] = {t.zid, t.fully_qualified_node()};
+            }
+            catch (const RosError&)
+            {
+            }
         }
 
         void fail(std::exception_ptr e)
@@ -2294,19 +2429,14 @@ namespace xblick::ros
                 {
                     if (command)  // rule 12.8: that publisher's commands refused, the others' still taken
                     {
-                        ++refused;
                         if (first(said_refused_hash, gid))
                         {
-                            std::string hex;
-                            for (const std::uint8_t b : gid)
-                            {
-                                hex += "0123456789abcdef"[b >> 4];
-                                hex += "0123456789abcdef"[b & 15];
-                            }
-                            say(topic + ": a publisher (" + hex + ") sends type hash " + r.hash +
+                            say(topic + ": a publisher (" + hex_of(gid) + ") sends type hash " + r.hash +
                                 ", this command reader of " + type_name + " has " + hash +
                                 ": its commands are refused, those of other publishers are taken");
                         }
+                        refused_one(topic + ": a command of another type (type hash " + r.hash + " there, " + hash +
+                                    " here, publisher " + hex_of(gid).substr(0, 8) + ")");
                         return;
                     }
                     if (strict)
@@ -2333,13 +2463,21 @@ namespace xblick::ros
                 }
                 if (r.attachment.tail.empty() and refuses_without_tail(topic))
                 {
-                    ++refused;
                     if (first(said_refused, gid))
                     {
                         say(topic + ": a command without xblick's part of the attachment (a stock ROS node's, "
                                     "ros2 topic pub's) refused; its later ones are refused without a line");
                     }
+                    refused_one(topic + ": a command without xblick's part of the attachment");
                     return;
+                }
+                if (command and not r.attachment.tail.empty())  // spec 9.10: the command object's checks
+                {
+                    r.command = command_of(r.attachment);
+                    if (not r.command)
+                    {
+                        return;
+                    }
                 }
                 try
                 {
@@ -2393,9 +2531,14 @@ namespace xblick::ros
         state_->domain = ros.domain();
         state_->strict = strict_of(ros, topic, strict);
         state_->command = commanding(topic);
+        state_->zid = session.get_zid().to_string();
         if (reads != Reads::Bytes and not entity_.token.backends)
         {
             throw RosError(topic + ": " + type_name + " has no ring notes (no buffer type, or transient local)");
+        }
+        if (state_->command)
+        {
+            watch_publishers(session);
         }
         declare(session, ros, node, reads);
     }
@@ -2442,6 +2585,11 @@ namespace xblick::ros
         }
         state_->receiver->enter();
         state_->say_notes();
+        state_->zid = session.get_zid().to_string();
+        if (state_->command)
+        {
+            watch_publishers(session);
+        }
         declare(session, ros, node, Reads::Bytes);
         // the topic's publishers (their tokens): decided by the receiver from the backend's registry
         const Token& t = entity_.token;
@@ -2492,6 +2640,56 @@ namespace xblick::ros
     std::uint64_t Subscriber::refused() const
     {
         return state_->refused.load();
+    }
+
+    void Subscriber::on_refused(std::function<void(const std::string&)> callback)
+    {
+        std::lock_guard lock(state_->mutex);
+        state_->on_refused = std::move(callback);
+    }
+
+    void Subscriber::max_ahead_ns(std::int64_t ns)
+    {
+        if (ns <= 0)
+        {
+            throw RosError(state_->topic + ": a command's deadline limit ahead is above 0, not " + std::to_string(ns));
+        }
+        state_->max_ahead.store(ns);
+    }
+
+    std::int64_t Subscriber::max_ahead_ns() const
+    {
+        return state_->max_ahead.load();
+    }
+
+    void Subscriber::watch_publishers(zenoh::Session& session)
+    {
+        // in Zenoh's thread, as the samples: a token is known when it comes, before the publisher's first command
+        // (rule 4.11)
+        const std::string pattern = std::string(kAdminSpace) + "/" + std::to_string(state_->domain) + "/*/*/*/" +
+                                    std::string(kPublisher) + "/*/*/*/" + mangle(state_->topic) + "/**";
+        zenoh::Session::LivelinessSubscriberOptions options;
+        options.history = true;
+        std::weak_ptr<State> weak = state_;
+        command_publishers_.emplace(session.liveliness_declare_subscriber(
+            zenoh::KeyExpr(pattern),
+            [weak](const zenoh::Sample& sample) {
+                const std::shared_ptr<State> state = weak.lock();
+                if (state and not state->closed.load())
+                {
+                    state->on_publisher(sample);
+                }
+            },
+            zenoh::closures::none, std::move(options)));
+    }
+
+    std::optional<CommandRefusal> command_late(const Received& received, std::int64_t max_ahead_ns)
+    {
+        if (not received.command or not received.command->deadline_ns)
+        {
+            return std::nullopt;
+        }
+        return topic_command_late(*received.command->deadline_ns, command_clock_ns(), max_ahead_ns);
     }
 
     std::exception_ptr Subscriber::error() const
@@ -2616,7 +2814,323 @@ namespace xblick::ros
         history_.reset();
         buffer_.reset();
         publishers_.reset();
+        command_publishers_.reset();
         subscribers_.clear();
+    }
+
+    // ------------------------------------------------------------------ the sending side of a command topic
+
+    std::string status_topic_of(const std::string& command_topic)
+    {
+        const std::size_t slash = command_topic.rfind('/');
+        if (slash == std::string::npos or slash == 0 or command_topic.substr(slash + 1) != "command")
+        {
+            throw RosError(command_topic + ": no status topic carries the clock of its readers (only /<X>/command "
+                                           "has one, /<X>/status)");
+        }
+        return command_topic.substr(0, slash) + "/status";
+    }
+
+    std::vector<std::pair<std::string, std::string>> clock_values(const std::string& zid)
+    {
+        return {{"zid", zid}, {"clock_ns", std::to_string(command_clock_ns())}};
+    }
+
+    struct CommandSender::State
+    {
+        std::string topic, zid;
+        std::optional<std::string> target;
+        std::int64_t lead_ns = 0;
+        mutable std::mutex mutex;
+        // per reader session: (when the status came, its clock minus this PC's), those of the last kClockFresh
+        std::map<std::string, std::deque<std::pair<std::chrono::steady_clock::time_point, std::int64_t>>> offsets;
+        std::map<std::string, Token> tokens;  // the readers' subscription tokens
+        std::set<std::string> warned_readers;
+        std::uint64_t sent = 0, unsent = 0, unsent_since_line = 0;
+        std::int64_t count = 0;
+        std::string last_unsent;
+        std::optional<std::chrono::steady_clock::time_point> line_at;
+        std::atomic<bool> closed{false};
+
+        void on_status(std::span<const std::uint8_t> payload)
+        {
+            const std::int64_t now_ns = command_clock_ns();
+            const auto at = std::chrono::steady_clock::now();
+            static const std::regex digits("[0-9]{1,18}");
+            for (const DiagnosticStatus& status : DiagnosticArray::deserialize(payload).status)
+            {
+                std::string zid_of, clock;
+                for (const KeyValue& kv : status.values)
+                {
+                    if (kv.key == "zid")
+                    {
+                        zid_of = kv.value;
+                    }
+                    else if (kv.key == "clock_ns")
+                    {
+                        clock = kv.value;
+                    }
+                }
+                if (zid_of.empty() or not std::regex_match(clock, digits))
+                {
+                    continue;
+                }
+                std::lock_guard lock(mutex);
+                auto& kept = offsets[zid_of];
+                kept.emplace_back(at, std::stoll(clock) - now_ns);
+                while (not kept.empty() and kept.front().first < at - kClockFresh)
+                {
+                    kept.pop_front();
+                }
+            }
+        }
+
+        void on_reader(const zenoh::Sample& sample)
+        {
+            const std::string key(sample.get_keyexpr().as_string_view());
+            std::set<std::string> nodes;
+            {
+                std::lock_guard lock(mutex);
+                if (sample.get_kind() == Z_SAMPLE_KIND_PUT)
+                {
+                    try
+                    {
+                        tokens.insert_or_assign(key, Token::parse(key));
+                    }
+                    catch (const RosError&)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    tokens.erase(key);
+                }
+                for (const auto& [k, t] : tokens)
+                {
+                    nodes.insert(t.fully_qualified_node() + " (session " + t.zid + ")");
+                }
+                if (nodes.size() < 2 or nodes == warned_readers)
+                {
+                    return;
+                }
+                warned_readers = nodes;
+            }
+            std::string names;
+            for (const std::string& n : nodes)
+            {
+                names += (names.empty() ? "" : ", ") + n;
+            }
+            say(topic + ": " + std::to_string(nodes.size()) + " readers announce a subscription to this command "
+                        "topic: " + names + "; each command goes to the one whose clock it follows, and the others "
+                        "refuse it (spec 9.10)");
+        }
+
+        std::variant<std::pair<std::string, std::int64_t>, std::string> target_now() const
+        {
+            const auto at = std::chrono::steady_clock::now();
+            std::map<std::string, std::int64_t> fresh;
+            {
+                std::lock_guard lock(mutex);
+                for (const auto& [z, kept] : offsets)
+                {
+                    if (not kept.empty() and kept.back().first >= at - kClockFresh)
+                    {
+                        std::int64_t best = kept.front().second;
+                        for (const auto& [when, offset] : kept)
+                        {
+                            best = std::max(best, offset);
+                        }
+                        fresh[z] = best;
+                    }
+                }
+            }
+            const std::string within = std::to_string(kClockFresh.count() / 1000) + " s";
+            const std::string status = status_topic_of(topic);
+            if (target)
+            {
+                const auto it = fresh.find(*target);
+                if (it != fresh.end())
+                {
+                    return *it;
+                }
+                return "no clock of the reader of session " + *target + " on " + status + " within " + within +
+                       " (its status stopped, or it is not up)";
+            }
+            if (fresh.size() == 1)
+            {
+                return *fresh.begin();
+            }
+            if (fresh.empty())
+            {
+                return "no clock of a reader on " + status + " within " + within +
+                       " (no controller status with zid and clock_ns: the controller is not up, or its status stopped)";
+            }
+            std::string zids;
+            for (const auto& [z, o] : fresh)
+            {
+                zids += (zids.empty() ? "" : ", ") + z;
+            }
+            return std::to_string(fresh.size()) + " readers' clocks on " + status + " (sessions " + zids +
+                   "): name the one the commands are meant for (node)";
+        }
+    };
+
+    CommandSender::CommandSender(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
+                                 const std::string& type_name, std::chrono::nanoseconds lead,
+                                 std::optional<std::string> target)
+        : state_(std::make_shared<State>())
+    {
+        if (lead.count() <= 0 or lead.count() > kTopicCommandMaxAheadNs)
+        {
+            throw RosError(topic + ": a command's lead is above 0 and at most 1 s (a reader refuses a deadline further "
+                                   "ahead), not " + std::to_string(lead.count()) + " ns");
+        }
+        state_->topic = topic;
+        state_->zid = session.get_zid().to_string();
+        state_->target = std::move(target);
+        state_->lead_ns = lead.count();
+        const std::string status = status_topic_of(topic);
+        publisher_ = std::make_unique<Publisher>(session, ros, node, topic, type_name, kStreamQos);
+        const std::string pattern = std::string(kAdminSpace) + "/" + std::to_string(ros.domain()) + "/*/*/*/" +
+                                    std::string(kSubscription) + "/*/*/*/" + mangle(topic) + "/**";
+        zenoh::Session::LivelinessSubscriberOptions options;
+        options.history = true;
+        std::weak_ptr<State> weak = state_;
+        readers_.emplace(session.liveliness_declare_subscriber(
+            zenoh::KeyExpr(pattern),
+            [weak](const zenoh::Sample& sample) {
+                const std::shared_ptr<State> state = weak.lock();
+                if (state and not state->closed.load())
+                {
+                    state->on_reader(sample);
+                }
+            },
+            zenoh::closures::none, std::move(options)));
+        status_ = std::make_unique<Subscriber>(
+            session, ros, node, status, "diagnostic_msgs/msg/DiagnosticArray",
+            [weak](std::vector<std::uint8_t>&& payload, const Received&) {
+                const std::shared_ptr<State> state = weak.lock();
+                if (state and not state->closed.load())
+                {
+                    state->on_status(payload);
+                }
+            });
+    }
+
+    CommandSender::~CommandSender()
+    {
+        state_->closed.store(true);
+        status_.reset();
+        readers_.reset();
+        publisher_.reset();
+    }
+
+    bool CommandSender::not_sent(const std::string& reason)
+    {
+        std::uint64_t count = 0, all = 0;
+        {
+            std::lock_guard lock(state_->mutex);
+            ++state_->unsent;
+            ++state_->unsent_since_line;
+            state_->last_unsent = reason;
+            const auto now = std::chrono::steady_clock::now();
+            if (state_->line_at and now - *state_->line_at < kUnsentLine)
+            {
+                return false;
+            }
+            state_->line_at = now;
+            count = state_->unsent_since_line;
+            all = state_->unsent;
+            state_->unsent_since_line = 0;
+        }
+        say(state_->topic + ": " + std::to_string(count) + " command(s) not sent: " + reason + " (" +
+            std::to_string(all) + " unsent in all)");
+        return false;
+    }
+
+    bool CommandSender::put(std::span<const std::uint8_t> payload, const std::string& source)
+    {
+        if (not publisher_->matched())
+        {
+            return not_sent("no reader of the command topic is matched (a wrong ROS_DOMAIN_ID, or the controller is "
+                            "not up)");
+        }
+        const auto target = state_->target_now();
+        if (const auto* why = std::get_if<std::string>(&target))
+        {
+            return not_sent(*why);
+        }
+        const auto& [node, offset] = std::get<std::pair<std::string, std::int64_t>>(target);
+        const std::int64_t deadline = command_clock_ns() + state_->lead_ns + offset;
+        if (deadline < 0)
+        {
+            return not_sent("the deadline on the reader of session " + node + " is out of range (its clock reading "
+                            "cannot be right)");
+        }
+        std::int64_t count = 0;
+        {
+            std::lock_guard lock(state_->mutex);
+            count = ++state_->count;
+        }
+        const std::string fixed = ",\"source\":" + json::quote(source) + ",\"" + std::string(protocol::kCommandField) +
+                                  "\":" + std::to_string(protocol::kCommandVersion) + ",\"node\":" + json::quote(node) +
+                                  ",\"deadline_ns\":" + std::to_string(deadline) + ",\"count\":" +
+                                  std::to_string(count) + ",\"zid\":" + json::quote(state_->zid) + "}";
+        const std::string seq = std::to_string(count);
+        publisher_->put(payload, [&](std::int64_t source_ns) {
+            return "{\"v\":" + std::to_string(protocol::kAttachmentVersion) + ",\"seq\":" + seq +
+                   ",\"publish_ns\":" + std::to_string(source_ns) + fixed;
+        });
+        std::lock_guard lock(state_->mutex);
+        ++state_->sent;
+        return true;
+    }
+
+    bool CommandSender::matched() const
+    {
+        return publisher_->matched();
+    }
+
+    std::vector<std::string> CommandSender::readers() const
+    {
+        std::lock_guard lock(state_->mutex);
+        std::vector<std::string> out;
+        for (const auto& [k, t] : state_->tokens)
+        {
+            out.push_back(t.fully_qualified_node());
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    std::variant<std::pair<std::string, std::int64_t>, std::string> CommandSender::target() const
+    {
+        return state_->target_now();
+    }
+
+    std::uint64_t CommandSender::sent() const
+    {
+        std::lock_guard lock(state_->mutex);
+        return state_->sent;
+    }
+
+    std::uint64_t CommandSender::unsent() const
+    {
+        std::lock_guard lock(state_->mutex);
+        return state_->unsent;
+    }
+
+    std::string CommandSender::last_unsent() const
+    {
+        std::lock_guard lock(state_->mutex);
+        return state_->last_unsent;
+    }
+
+    std::int64_t CommandSender::count() const
+    {
+        std::lock_guard lock(state_->mutex);
+        return state_->count;
     }
 
     Service::Service(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& name,

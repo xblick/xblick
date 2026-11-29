@@ -31,7 +31,7 @@ namespace xblick
         };
         Kind kind = Kind::none;
         std::string problem;
-        std::optional<std::int64_t> version, deadline_ns, clock_ns;
+        std::optional<std::int64_t> version, deadline_ns, clock_ns, count;  // count: a topic command's (spec 9.10)
         std::optional<std::string> node, zid;
         std::optional<std::vector<std::string>> checked;
     };
@@ -54,4 +54,31 @@ namespace xblick
     // The second check, just before the effect, on this PC's command clock `now_ns`: the deadline reached, or one more
     // than kCommandMaxAheadNs ahead (no sender's). Empty: go on. Call it only after refuse_on_receipt gave none.
     std::optional<CommandRefusal> refuse_at_effect(const CommandAttachment& a, std::int64_t now_ns);
+
+    // ------------------------------------------------------------------------ a command on a topic (spec 9.10)
+    // A sample of a command topic carries one object after ROS's 33 bytes that is both a sample's object (rule 5.2.2:
+    // v 1) and a command object: xblick_command 1, node (the reader's session it is meant for), deadline_ns (on that
+    // reader's command clock), count (per publisher entity, from 1, one more per command) and zid (the sending
+    // session). A refusal's `schema` is then its case, one of these (Python's session module has the same names).
+    inline constexpr std::string_view kTopicPlain = "plain";                // no object of ours after the 33 bytes
+    inline constexpr std::string_view kTopicNoCommand = "no_command";       // an object without xblick_command
+    inline constexpr std::string_view kTopicMalformed = "malformed";        // a command object that breaks a rule
+    inline constexpr std::string_view kTopicNotTarget = "not_target";       // meant for another reader's session
+    inline constexpr std::string_view kTopicUnknownPublisher = "unknown_publisher";  // no token names its gid
+    inline constexpr std::string_view kTopicExpired = "expired";            // the deadline has passed
+    inline constexpr std::string_view kTopicAhead = "ahead";                // the deadline lies too far ahead
+    inline constexpr std::string_view kTopicCount = "count";                // the count does not advance
+    inline constexpr std::string_view kTopicOtherHash = "hash";             // a publisher of another type hash
+    // A topic command's deadline at most this far ahead of the reader's clock (a reader's default).
+    inline constexpr std::int64_t kTopicCommandMaxAheadNs = 1000000000LL;
+
+    // The checks of a command topic's sample that its object alone decides, for the reader of session `zid`: plain,
+    // no_command, malformed, not_target, in this order. `out`: the parsed object. Empty: go on (the reader then checks
+    // the publisher, topic_command_late and the count). Never throws.
+    std::optional<CommandRefusal> check_topic_command(std::string_view tail, const std::string& zid,
+                                                      CommandAttachment& out);
+    // Expired (now_ns at or past the deadline) or ahead (more than max_ahead_ns before it), on this PC's command clock
+    // now_ns; empty: go on. Checked on receipt and again right before the effect.
+    std::optional<CommandRefusal> topic_command_late(std::int64_t deadline_ns, std::int64_t now_ns,
+                                                     std::int64_t max_ahead_ns = kTopicCommandMaxAheadNs);
 }  // namespace xblick

@@ -30,6 +30,8 @@
 #include <thread>
 
 #include "xblick/camera.hpp"
+#include "xblick/msg.hpp"
+#include "xblick/ros.hpp"
 #include "xblick/version.hpp"
 #include "xblick/parameters.hpp"
 #include "xblick/points.hpp"
@@ -741,6 +743,117 @@ namespace
     }
 }  // namespace
 
+namespace
+{
+    // --command-read TOPIC [--seconds S] [--max-ahead-ms MS]: a C++ command reader of moveit_msgs/msg/RobotState on
+    // TOPIC (spec 9.10) that also publishes its clock in the status of status_topic_of(TOPIC) every 20 ms, as a
+    // controller does; "ready" on stdout, then one JSON line per command taken ({"taken":<count>,"stamp_ns":...,
+    // "late":<case or null right before the effect>}) or refused ({"refused":<reason>}), for S s (interop: Python
+    // sends, C++ reads).
+    int command_read(zenoh::Session& session, const xblick::tools::Args& args)
+    {
+        namespace ros = xblick::ros;
+        using namespace xblick;
+        const std::string topic = args.get("command-read", "");
+        const auto seconds = std::chrono::duration<double>(std::stod(args.get("seconds", "10")));
+        const std::shared_ptr<ros::Ros> part = ros::of(session);
+        std::mutex out;
+        ros::Subscriber reader(
+            session, *part, part->node(), topic, "moveit_msgs/msg/RobotState",
+            [&](std::vector<std::uint8_t>&& payload, const ros::Received& r) {
+                const RobotState m = RobotState::deserialize(payload);
+                const auto late = ros::command_late(r);
+                std::lock_guard lock(out);
+                std::cout << "{\"taken\":" << *r.command->count << ",\"stamp_ns\":"
+                          << m.joint_state.header.stamp.to_ns() << ",\"late\":"
+                          << (late ? ::quoted(late->schema) : std::string("null")) << "}" << std::endl;
+            });
+        if (args.flag("max-ahead-ms"))
+        {
+            reader.max_ahead_ns(std::stoll(args.get("max-ahead-ms", "1000")) * 1000000LL);
+        }
+        reader.on_refused([&](const std::string& reason) {
+            std::lock_guard lock(out);
+            std::cout << "{\"refused\":" << ::quoted(reason) << "}" << std::endl;
+        });
+        ros::Publisher status(session, *part, part->node(), ros::status_topic_of(topic),
+                              "diagnostic_msgs/msg/DiagnosticArray");
+        const std::string zid = session.get_zid().to_string();
+        {
+            std::lock_guard lock(out);
+            std::cout << "ready " << zid << std::endl;
+        }
+        const auto end = std::chrono::steady_clock::now() + seconds;
+        while (std::chrono::steady_clock::now() < end)
+        {
+            DiagnosticArray a;
+            DiagnosticStatus st;
+            st.name = "status";
+            for (const auto& [k, v] : ros::clock_values(zid))
+            {
+                st.values.push_back(KeyValue{k, v});
+            }
+            a.status.push_back(st);
+            status.put(a.serialize());
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::lock_guard lock(out);
+        std::cout << "{\"end\":true,\"refused_count\":" << reader.refused() << "}" << std::endl;
+        return 0;
+    }
+
+    // --command-send TOPIC [--count N] [--node ZID] [--lead-ms MS] [--timeout S]: a C++ command sender
+    // (ros::CommandSender) of moveit_msgs/msg/RobotState on TOPIC; waits up to S s until a reader is matched and its
+    // clock known (else it sends anyway: those commands are not sent and counted), sends N commands of one joint
+    // "j" (stamps now, 10 ms apart), then one JSON line {"sent":..,"unsent":..,"count":..,"last_unsent":..,
+    // "readers":[..]} (interop: C++ sends, Python reads).
+    int command_send(zenoh::Session& session, const xblick::tools::Args& args)
+    {
+        namespace ros = xblick::ros;
+        using namespace xblick;
+        const std::string topic = args.get("command-send", "");
+        const std::shared_ptr<ros::Ros> part = ros::of(session);
+        std::optional<std::string> node;
+        if (args.flag("node"))
+        {
+            node = args.get("node", "");
+        }
+        ros::CommandSender sender(session, *part, part->node(), topic, "moveit_msgs/msg/RobotState",
+                                  std::chrono::milliseconds(std::stoll(args.get("lead-ms", "250"))), node);
+        const auto end = std::chrono::steady_clock::now() +
+                         std::chrono::duration<double>(std::stod(args.get("timeout", "5")));
+        while (std::chrono::steady_clock::now() < end and
+               not(sender.matched() and std::holds_alternative<std::pair<std::string, std::int64_t>>(sender.target())))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const int n = std::stoi(args.get("count", "3"));
+        for (int i = 0; i < n; ++i)
+        {
+            RobotState m;
+            const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count();
+            m.joint_state.header.stamp = Time::from_ns(now);
+            m.multi_dof_joint_state.header.stamp = m.joint_state.header.stamp;
+            m.joint_state.name = {"j"};
+            m.joint_state.position = {0.1 * i};
+            sender.put(m.serialize());
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::string readers;
+        for (const std::string& r : sender.readers())
+        {
+            readers += (readers.empty() ? "" : ",") + ::quoted(r);
+        }
+        std::cout << "{\"sent\":" << sender.sent() << ",\"unsent\":" << sender.unsent() << ",\"count\":"
+                  << sender.count() << ",\"last_unsent\":" << ::quoted(sender.last_unsent()) << ",\"readers\":["
+                  << readers << "]}" << std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the last command on its way out
+        return 0;
+    }
+}  // namespace
+
 int main(int argc, char** argv)
 {
     using namespace xblick;
@@ -790,6 +903,14 @@ int main(int argc, char** argv)
         if (args.flag("declare-topics"))
         {
             return declare_topics(session, args);
+        }
+        if (args.flag("command-read"))
+        {
+            return command_read(session, args);
+        }
+        if (args.flag("command-send"))
+        {
+            return command_send(session, args);
         }
         SubscriberOptions options;
         options.transport = transports.at(name);

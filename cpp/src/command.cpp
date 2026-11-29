@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <variant>
 
+#include "json.hpp"
 #include "xblick/protocol.hpp"
 
 namespace xblick
@@ -418,6 +419,7 @@ namespace xblick
             a.node = field<std::string>(o, "node");
             a.zid = field<std::string>(o, "zid");
             a.checked = field<std::vector<std::string>>(o, "checked");
+            a.count = field<std::int64_t>(o, "count");
         }
         catch (const std::exception& e)  // Bad, or anything a malformed input may cause: refused, never thrown on
         {
@@ -476,6 +478,94 @@ namespace xblick
             return CommandRefusal{std::string(p::kInvalidCommand),
                                   "its deadline lies more than " + std::to_string(p::kCommandMaxAheadNs / 1000000000) +
                                       " s ahead"};
+        }
+        return std::nullopt;
+    }
+
+    namespace
+    {
+        // rule 5.3.4 as ros::tail_is_frame reads it: one JSON object from the first byte on, with the integer v 1
+        bool frame_object(std::string_view tail)
+        {
+            const std::size_t last = tail.find_last_not_of(" \t\r\n");
+            if (tail.empty() or tail.front() != '{' or last == std::string_view::npos or tail[last] != '}')
+            {
+                return false;
+            }
+            try
+            {
+                const json::Object o = json::parse(std::string(tail));
+                return json::get<std::int64_t>(o, "v") == static_cast<std::int64_t>(p::kAttachmentVersion);
+            }
+            catch (const std::exception&)
+            {
+                return false;
+            }
+        }
+
+        std::string seconds_of(std::int64_t ns)
+        {
+            char text[64];
+            std::snprintf(text, sizeof text, "%.3f", static_cast<double>(ns) / 1e9);
+            return text;
+        }
+    }  // namespace
+
+    std::optional<CommandRefusal> check_topic_command(std::string_view tail, const std::string& zid,
+                                                      CommandAttachment& out)
+    {
+        const std::string field(p::kCommandField);
+        out = CommandAttachment{};
+        if (not frame_object(tail))
+        {
+            return CommandRefusal{std::string(kTopicPlain),
+                                  "it has no xblick object after ROS's 33 bytes (a stock ROS node, ros2 topic pub?)"};
+        }
+        out = parse_command_attachment(tail);
+        if (out.kind == CommandAttachment::Kind::none)
+        {
+            return CommandRefusal{std::string(kTopicNoCommand),
+                                  "its object has no " + field + " (no node, deadline and count)"};
+        }
+        if (out.kind == CommandAttachment::Kind::invalid)
+        {
+            return CommandRefusal{std::string(kTopicMalformed), out.problem};
+        }
+        if (out.version != static_cast<std::int64_t>(p::kCommandVersion))
+        {
+            return CommandRefusal{std::string(kTopicMalformed),
+                                  "its " + field + " is not version " + std::to_string(p::kCommandVersion)};
+        }
+        if (not out.node or out.node->empty() or not out.zid or out.zid->empty() or not out.deadline_ns or
+            *out.deadline_ns < 0 or not out.count or *out.count < 1)
+        {
+            return CommandRefusal{std::string(kTopicMalformed),
+                                  "its " + field + " object has no node, zid, deadline_ns and count of at least 1"};
+        }
+        if (*out.node != zid)
+        {
+            return CommandRefusal{std::string(kTopicNotTarget),
+                                  "it is meant for the reader of session " + *out.node + ", this is " + zid};
+        }
+        return std::nullopt;
+    }
+
+    std::optional<CommandRefusal> topic_command_late(std::int64_t deadline_ns, std::int64_t now_ns,
+                                                     std::int64_t max_ahead_ns)
+    {
+        // deadline_ns >= 0 (check_topic_command) and now_ns >= 0 (CLOCK_BOOTTIME): no overflow below
+        if (now_ns >= deadline_ns)
+        {
+            return CommandRefusal{std::string(kTopicExpired),
+                                  "its deadline had passed " + seconds_of(now_ns - deadline_ns) + " s before"};
+        }
+        if (deadline_ns - now_ns > max_ahead_ns)
+        {
+            char limit[64];
+            std::snprintf(limit, sizeof limit, "%g", static_cast<double>(max_ahead_ns) / 1e9);
+            return CommandRefusal{std::string(kTopicAhead),
+                                  "its deadline lies " + seconds_of(deadline_ns - now_ns) + " s ahead (at most " +
+                                      limit + " s: the sender's clock offset is wrong)"};
         }
         return std::nullopt;
     }

@@ -35,6 +35,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -51,10 +52,12 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <zenoh.hxx>
 
+#include "xblick/command.hpp"
 #include "xblick/protocol.hpp"
 #include "xblick/ros_cuda.hpp"
 #include "xblick/ros_gid.hpp"
@@ -642,7 +645,15 @@ namespace xblick::ros
         std::string key;
         std::string hash;
         bool other_hash = false;
+        // A command topic's sample: its command object (spec 9.10), checked on receipt; command_late() checks its
+        // deadline again right before the effect.
+        std::optional<CommandAttachment> command;
     };
+
+    // A command's deadline right before its effect (spec 9.10.5), on this PC's command clock: kTopicExpired or
+    // kTopicAhead; empty to go on (also for a sample without a command object, which a command reader never takes).
+    std::optional<CommandRefusal> command_late(const Received& received,
+                                               std::int64_t max_ahead_ns = kTopicCommandMaxAheadNs);
 
     // A ROS subscription: callback(payload, received) for each sample, in Zenoh's thread. It subscribes with '*' in
     // place of the hash (rule 3.6; a transient-local one: the exact key) to the addresses of `reads`. A sample without
@@ -684,9 +695,15 @@ namespace xblick::ros
         const std::string& topic() const { return *entity_.token.topic; }
         const Entity& entity() const { return entity_; }
         bool strict() const;
-        // The command samples refused (a command topic: of a publisher with another type hash, or without our
-        // object after ROS's 33 bytes); each refused publisher has one line.
+        // The command samples refused (a command topic: of a publisher with another type hash, without our object
+        // after ROS's 33 bytes, or one whose command object breaks a rule of spec 9.10.4); one line per publisher and
+        // case.
         std::uint64_t refused() const;
+        // Called with the reason of each command refused (in Zenoh's thread), as Python's on_refused.
+        void on_refused(std::function<void(const std::string&)> callback);
+        // A command topic's limit for a deadline ahead of this PC's clock (kTopicCommandMaxAheadNs by default).
+        void max_ahead_ns(std::int64_t ns);
+        std::int64_t max_ahead_ns() const;
         // The receiver of a subscription with a cuda_device, else null.
         std::shared_ptr<ros_cuda::Receiver> receiver() const;
         // Why the subscription stopped (a strict reader's different hash, a sample of another hash that its callback
@@ -698,6 +715,7 @@ namespace xblick::ros
     private:
         struct State;
         void declare(zenoh::Session& session, Ros& ros, const NodeName& node, Reads reads);
+        void watch_publishers(zenoh::Session& session);  // a command topic: its publishers' tokens (spec 9.10.4)
         Entity entity_;
         std::weak_ptr<Ros> ros_;
         std::uint64_t enrolled_ = 0;
@@ -706,7 +724,59 @@ namespace xblick::ros
         std::optional<zenoh::Subscriber<void>> history_;  // transient local: the publishers' cache tokens
         std::optional<zenoh::Subscriber<void>> buffer_;     // cuda_device: K*/_buf/<gid>
         std::optional<zenoh::Subscriber<void>> publishers_;  // cuda_device: the topic's publisher tokens
+        std::optional<zenoh::Subscriber<void>> command_publishers_;  // a command topic: its publishers' tokens
         // (the liveliness token is the State's: with a cuda_device it is announced again from Zenoh's threads)
+    };
+
+    // ------------------------------------------------------------------ the sending side of a command topic
+
+    inline constexpr std::chrono::milliseconds kClockFresh{2000};   // a reader's clock from a status at most this old
+    inline constexpr std::chrono::milliseconds kUnsentLine{5000};  // the line about unsent commands at most this often
+
+    // The status topic whose clock a sender of `command_topic` follows (spec 9.10.7): /<X>/command -> /<X>/status;
+    // RosError for a command topic without one.
+    std::string status_topic_of(const std::string& command_topic);
+    // The two values that a command reader's program puts into its controller's status (spec 9.10.7): "zid", the
+    // command reader's session (session.get_zid().to_string()), and "clock_ns", this PC's command_clock_ns() now.
+    std::vector<std::pair<std::string, std::string>> clock_values(const std::string& zid);
+
+    // The sending side of a command topic (spec 9.10), Python's ros.CommandSender: a publisher of the newest value
+    // that drops when the network is full (kStreamQos, as 0.5), whose every sample carries the command object, meant
+    // for the reader whose clock it follows on the status topic (status_topic_of), with a deadline `lead` ahead on
+    // that reader's clock and the next count. `target`: that reader's session when several readers' clocks come.
+    // put() puts nothing, and counts it in unsent() with one warning line at most every kUnsentLine, while no
+    // subscriber is matched or no reader's clock is known; one warning line names the readers' nodes when more than one
+    // announces a subscription. It never throws for these: a high-rate stream goes on. put() from one thread.
+    class CommandSender
+    {
+    public:
+        // RosError for a lead that is not above 0 and at most kTopicCommandMaxAheadNs.
+        CommandSender(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
+                      const std::string& type_name, std::chrono::nanoseconds lead,
+                      std::optional<std::string> target = std::nullopt);
+        ~CommandSender();
+        CommandSender(const CommandSender&) = delete;
+        CommandSender& operator=(const CommandSender&) = delete;
+
+        // One command: true when it went out (to the network: whether a reader took it, only its status says).
+        bool put(std::span<const std::uint8_t> payload, const std::string& source = "");
+        bool matched() const;                  // a subscriber of the command topic (Zenoh's matching status)
+        std::vector<std::string> readers() const;  // the nodes that announce a subscription, sorted
+        // The reader of the next command: (its session, the offset of its clock), or why there is none.
+        std::variant<std::pair<std::string, std::int64_t>, std::string> target() const;
+        std::uint64_t sent() const;
+        std::uint64_t unsent() const;
+        std::string last_unsent() const;
+        std::int64_t count() const;            // the last count sent
+        const Publisher& publisher() const { return *publisher_; }
+
+    private:
+        struct State;
+        bool not_sent(const std::string& reason);
+        std::shared_ptr<State> state_;
+        std::unique_ptr<Publisher> publisher_;     // first: its token before the first command
+        std::optional<zenoh::Subscriber<void>> readers_;
+        std::unique_ptr<Subscriber> status_;
     };
 
     // A ROS service: a queryable on its exact key (rule 12.9), declared complete (ROS clients ask with target
