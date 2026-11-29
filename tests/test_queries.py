@@ -850,7 +850,9 @@ def test_a_command_reaches_every_queryable_of_its_key():
         "cpp/tests/test_ros.cpp": {"options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // as ROS clients ask": 2,
                                    '// complete, as xblick/<domain>/<name>/control is; a querier with Z_QUERY_TARGET_ALL_COMPLETE would never match it': 1, 'options.complete = false;': 1,
                                    # and an_error_beside_a_success() a second set_parameters service (I6)
-                                   "qoptions.complete = true;  // a ROS service (ros::data_key), as ros::Service": 2},
+                                   "qoptions.complete = true;  // a ROS service (ros::data_key), as ros::Service": 2,
+                                   # an_error_beside_an_open_query(): two set_parameters servers and a list (N7)
+                                   "options.complete = true;  // a ROS service (ros::data_key), as ros::Service": 1},
         # C++ replies() with ROS's attachment (camera.hpp): a ROS service's request, as ros.RosClient's
         "cpp/src/camera.cpp": {
             "options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // a ROS service call (rule 9.5): every complete queryable":
