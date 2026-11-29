@@ -29,29 +29,31 @@ The recorder finds streams in the same way as `xblick rerun`, and it looks again
 
 | Data | Form in the file |
 | --- | --- |
-| Image streams | the compressed form as the publisher sends it: JPEG for colour, lossless RVL or PNG for depth, PNG for label images. With the `camera_info`. |
+| Image streams | the compressed form as the publisher sends it: JPEG for colour on `image_raw/compressed`, lossless RVL on `image_raw/compressedDepth` or PNG for depth, PNG for label images. With the `camera_info`. |
 | Detections | as sent |
 | Point clouds | only with `--points`. They are large, and a point cloud node can compute them again from depth. |
-| Robot state | `joint_states`, `tf`, `odom`, `wrench/*`, found by key pattern |
-| Per camera | `tf`, `tf_static`, `imu`, `diagnostics`, bodies, and the `tf` and `odom` of a node |
+| Robot state | `joint_states`, `odom`, `wrench/*`, the commands and a controller's topics, found by name pattern below each namespace |
+| Global topics | `/tf`, `/tf_static` and `/diagnostics` |
+| Per camera | `imu`, bodies, and the `odom` of a node |
+| A simulation | its `clock` and the events on its own key |
 
-The recorder leaves out streams without a compressed form, such as float disparity and feature maps. It asks for
-`tf_static` at the start of every file.
+The recorder leaves out streams without a compressed form, such as float disparity and feature maps.
 
-**ROS's `/tf_static`.** Each camera's `tf_static` also goes into the file on ROS's global topic `/tf_static`. Each
-message there holds the static transforms of every camera so far, as tf2's static broadcaster sends them. The
-channel is transient local, as `ros2 bag record` writes it. `ros2 bag play` therefore feeds tf2 from a recording,
-also a tf2 listener that starts later. `xblick play` leaves this copy out, because each camera's `tf_static` reaches
-`/tf_static` by itself.
+**`/tf_static`.** The recorder reads `/tf_static` with a transient-local reader, so it gets the fixed transforms of
+publishers that started before it. Each message in the file holds the static transforms of every camera so far, as
+tf2's static broadcaster sends them. The channel is transient local, as `ros2 bag record` writes it. `ros2 bag play`
+therefore feeds tf2 from a recording, also a tf2 listener that starts later. Each new file starts with the last such
+message.
 
 **ROS cameras.** A camera that exists only as ROS topics goes into the file under its ROS topic names, as `ros2 bag
 record` writes them: of an image topic its compressed form where one is published, else its compressedDepth form,
 else the image topic, and its camera_info. `xblick play` plays these channels as a rosbag2's ([ROS
 cameras](../integrations/ros2.md#show-and-record-a-ros-camera)).
 
-It stores each message as it arrived. ROS messages are CDR with the definition of their type, and bodies are JSON.
-Each channel keeps its Zenoh key, its encoding and the info record of its publisher. `play` can therefore serve the
-channel in the same way as the original publisher.
+It stores each message as it arrived. A ROS message goes into a channel named by its topic, with the definition
+of its type as the schema and its type hash, as `ros2 bag record` writes it. A JSON sample, such as bodies or
+events, keeps its own key in the channel's metadata. A channel of a stream or of detections also keeps the info
+record of its publisher. `play` can therefore serve the channel in the same way as the original publisher.
 
 **Where it runs.** The recorder reads only what travels over the network. It never reads a ring. It can therefore
 run on any PC that reaches the routers. While it does not record, it subscribes to nothing, so no publisher encodes
@@ -64,12 +66,13 @@ file every 10 minutes (`--split-minutes`), so a crash loses little. On SIGTERM o
 
 ## Control over Zenoh
 
-The node has the name `recorder` by default (`--name`).
+The node has the name `recorder` by default (`--name`). Its control and its status have no message type, so they
+are own keys of JSON or text. Its parameters are those of the ROS node `/xblick/<name>`.
 
-| Key | Role |
+| Own key | Role |
 | --- | --- |
-| `xblick/<name>/control` | accepts the commands `record`, `stop`, `play`, `pause`, `resume` and `step` |
-| `xblick/<name>/status` | publishes the state every second and answers queries. States: idle, starting, recording, playing, paused. |
+| `xblick/<domain>/<name>/control` | accepts the commands `record`, `stop`, `play`, `pause`, `resume` and `step` |
+| `xblick/<domain>/<name>/status` | publishes the state every second and answers queries. States: idle, starting, recording, playing, paused. |
 
 `play` is a JSON command such as `{"command": "play", "files": [...]}`. The files are relative to `--dir`.
 Optional fields are `rate`, `loop`, `prefix`, `keys` and `cuda_device`.
@@ -81,22 +84,24 @@ recorder <command>` and `recording.request(...)` in Python use this. A command s
 no late answer: a best-effort check of two nodes of one name. The command names the node that answered and carries a
 deadline. The node refuses a command meant for another node when it arrives. It refuses a command whose deadline
 has passed just before the command acts, inside its locks. A `play` builds its new playback after that check, which
-can take longer than the deadline ([Node and deadline](../reference/python-api.md#node-and-deadline)). A put on the control key, as
-before 0.5.2, is still taken, but nothing checks it, and a put from a session just opened can be lost.
+can take longer than the deadline ([Node and deadline](../reference/python-api.md#node-and-deadline)). A put on the control key is
+still taken, but nothing checks it, and a put from a session just opened can be lost.
 
 The node does not record while it plays, because it would record its own playback. It refuses such a command and
 states the reason in its status. `--paused` starts the node idle, so that it waits for a command.
 
-## Record exactly these keys
+## Record exactly these topics
 
 By default the recorder records what it finds. With `--key` (or `keys` in a command) it subscribes to the given [key
-expressions](https://zenoh.io/docs/manual/abstractions/#key-expression) and nothing else.
+expressions](https://zenoh.io/docs/manual/abstractions/#key-expression) and nothing else. Write a key expression of
+topic names without the leading `/`. The recorder records the ROS topics that match it and the own keys of ours
+below `xblick/<domain>/` that match it.
 
 ```bash
 xblick recorder record --key 'sim/*' --key robot/joint_states --blocking --log-time header --file ep.mcap
 ```
 
-The recorder looks for the publishers of the keys and answers "ready" once it is subscribed to all of them. It
+The recorder looks for the publishers of the topics and answers "ready" once it is subscribed to all of them. It
 waits up to `ready_timeout` (2 s) while a literal key has no publisher. The answer contains:
 
 | Field | Content |
@@ -163,8 +168,8 @@ recorder drops them, and the blocking key in the same recording is complete.
 - With `--cuda-device`, `play` also offers a CUDA ring.
 - `raw` subscribers receive the pixels.
 
-`play` sends the recorded `camera_info`, answers `<stream>/info` for streams and detections, and answers
-`tf_static` queries. `--rate` changes the pace, and `--key KEY_EXPR` selects topics by a key expression.
+`play` sends the recorded `camera_info`, answers the info records of streams and detections, and keeps
+`/tf_static` for readers that start later. `--rate` changes the pace, and `--key KEY_EXPR` selects topics by a key expression.
 
 **Loops.** With `--loop`, each pass moves every stamp forward by the length of the recording plus one period of
 its slowest channel. This covers headers, transforms and `stamp_ns` of JSON samples, and it leaves `tf_static`
@@ -175,8 +180,8 @@ unchanged. Time therefore goes on as with a camera, and nodes that accept only n
 
 `play` also plays rosbag2 files in the MCAP storage, which `ros2 bag record` uses by default. Give the bag's
 directory, which holds `metadata.yaml`, or its `.mcap` files. Of a directory `play` plays the files in the order
-`relative_file_paths` of `metadata.yaml` gives, which is the order they were recorded in. `play` maps each ROS topic
-to a key by the rule of live reading: the topic `/a/b` becomes the key `a/b`.
+`relative_file_paths` of `metadata.yaml` gives, which is the order they were recorded in. `play` publishes each ROS
+topic as it is.
 
 | Topics in the bag | What `play` publishes |
 | --- | --- |
@@ -184,11 +189,10 @@ to a key by the rule of live reading: the topic `/a/b` becomes the key `a/b`.
 | `/<base>/image_raw/compressed` without `image_raw` | the stream `<base>` from the recorded JPEG or PNG |
 | `/<base>/image_raw/compressedDepth` alone | the stream `<base>` from the decoded depth, compressed again as a camera does |
 | `/<base>/cloud` (`sensor_msgs/PointCloud2`) | the point cloud stream `<base>`, raw, with its info record |
-| any other topic, such as `/tf`, `/tf_static` or `/resize/image` | the key without the leading `/`, as recorded |
+| any other topic, such as `/tf`, `/tf_static` or `/resize/image` | the topic as recorded |
 
 A bag with both `image_raw` and `image_raw/compressed` of one stream plays `image_raw`. `play` says so in one line.
-In ROS 2 the playback offers its streams to ROS as every publisher does, so `/tf` and `/tf_static` reach ROS's
-global topics again. rosbag2's sqlite3 storage (`.db3` files) is refused with a message, and so is a bag that
+The playback is a ROS node as every program is, so ROS nodes read its topics. rosbag2's sqlite3 storage (`.db3` files) is refused with a message, and so is a bag that
 rosbag2 compressed (`ros2 bag record --compression-mode file` or `message`). Convert such a bag to uncompressed MCAP:
 
 ```yaml
@@ -238,6 +242,14 @@ The play node also offers its controls as [parameters](../reference/parameters.m
 | `duration_s`, `file` | read-only |
 
 The terminal interface shows them as fields in its Parameters tab. The [video guide](video.md) has the full table.
+
+### Recordings of Durchblick 0.5
+
+`play` also plays the files that `xblick record` of 0.5 wrote. Each channel of such a file keeps its Zenoh key of
+0.5, and `play` publishes it on the topic of 0.6. A camera's `tf` and `tf_static` go to `/tf` and `/tf_static`, its
+`diagnostics` to `/diagnostics` with the camera in `hardware_id`, and an RVL stream to `image_raw/compressedDepth`.
+A channel whose key is no ROS name is not played, and `play` writes one line for it.
+[Upgrade to 0.6](upgrade-to-0.6.md#recordings) lists the mapping.
 
 ## Recordings in Rerun
 
