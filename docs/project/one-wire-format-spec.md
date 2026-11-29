@@ -198,6 +198,10 @@ With `K` the key of a topic:
    else the bytes (probe of 2026-11-29).
 5. Its token's 14th part is `backends:cpu:;xblick:<PC id>`, with the PC id escaped by rule 4.8. A probe of
    2026-11-29 confirmed that stock readers accept this part.
+6. It writes a ring and puts a ring note only while its ring address has a subscriber (rule 2). This is the rule of
+   0.5 for the ring keys.
+7. A reader whose token has no 14th part (13 parts, as Jazzy's) gets no data of a buffer type from our publishers,
+   because they never put on `K`. **Decided by David.**
 
 ### 6.2 Rules for a reader of ours
 
@@ -212,14 +216,10 @@ With `K` the key of a topic:
 5. Every other reader of a buffer type has the 14th part exactly `backends:cpu:`, whatever form it selected. A ring
    reader has no part of its own. A reader token of ours never names `xblick`: a stock publisher with NVIDIA's
    `cuda_buffer_backend` 0.1.2 sends a CUDA descriptor to every reader whose backends are not exactly `cpu` (probe of
-   2026-11-29). A stock publisher then sends it bytes on `K/_buf_cpu`
+   2026-11-29). A stock publisher sends a ring reader bytes on `K/_buf_cpu`
    (`rmw_publisher_data.cpp:786`, `:834-836`), which it does not read. This costs nothing on the network.
 6. A reader of a type that is no buffer type has no 14th part and subscribes to `K*` only.
 7. A ring reader drops a note whose `host` is not its own PC id ([section 7](#7-ring-notes)).
-7. A reader whose token has no 14th part (13 parts, as Jazzy's) gets no data of a buffer type from our publishers,
-   because they never put on `K`. **Decided by David.**
-6. It writes a ring and puts a ring note only while its ring address has a subscriber (rule 2). This is the rule of
-   0.5 for the ring keys.
 
 ### 6.3 What a stock publisher does
 
