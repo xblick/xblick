@@ -583,9 +583,9 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
 2. The checks of 0.5 on a command stay as they are. A command service reads node and deadline from our object after
    the 33 bytes (rule 5.2.4) and replies with the reply object (rule 5.2.5).
 3. A command sample or request without our object after the 33 bytes, as a stock node or `ros2 topic pub` sends it,
-   is refused with one line. For a service, the refusal is an error reply. TODO (David): this refusal holds until
-   David decides otherwise. One function decides it in each language (`ros.accepts_plain_command` in Python), so that
-   a later decision changes one place.
+   is refused with one line. For a service, the refusal is an error reply. **Decided 2026-11-29.** An option to
+   accept such commands is [issue #52](https://github.com/xblick/xblick/issues/52). One function decides it in each
+   language (`ros.accepts_plain_command` in Python).
 4. JSON keys without a message type, such as statuses and the control of playback, stay on our own keys
    (section 11).
 
