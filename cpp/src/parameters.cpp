@@ -1503,6 +1503,9 @@ namespace xblick
                     // refused before the parameters are decoded: only their count is read (one refusal each), bounded
                     // by the smallest wire size of a Parameter (48 bytes), so a forged count allocates nothing large
                     const SetParametersResult off{false, kRosSetsOff};
+                    std::fprintf(stderr, "xblick: %s/%s: a set of a stock ROS client refused (spec 9.9.3; "
+                                         "--ros-params-writable takes them)\n",
+                                 ros_name_.c_str(), std::string(service).c_str());
                     if (service == p::kSetParameters)
                     {
                         std::size_t n = 0;

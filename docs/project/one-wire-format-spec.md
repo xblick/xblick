@@ -589,15 +589,18 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
 (`test_command_keys_never_go_to_ros`) ends. These are `/<ctl>/command`, `/<robot>/command/joints`,
 `/<robot>/command/tf`, the service `/<ctl>/torque_step` and the services `/<robot>/controller_manager/<service>`.
 
-1. A reader of a command topic is always strict on the type hash (rule 12.8).
+1. A reader of a command topic refuses the samples of a publisher with another type hash (rule 12.8).
 2. The checks of 0.5 on a command stay as they are. A command service reads node and deadline from our object after
    the 33 bytes (rule 5.2.4) and replies with the reply object (rule 5.2.5).
 3. A command sample or request without our object after the 33 bytes, as a stock node or `ros2 topic pub` sends it,
    is refused with one line. **Decided 2026-11-29:** the object of a sample of a command topic is the object of rule
    5.2.2, with `v` 1. A sample's rest that has only the command field is no object of a topic (rule 5.3.5), so a
-   command sample with it is refused too. For a service, the refusal is an error reply. **Decided 2026-11-29.** An option to
-   accept such commands is [issue #52](https://github.com/xblick/xblick/issues/52). One function decides it in each
-   language (`ros.accepts_plain_command` in Python).
+   command sample with it is refused too. For a command service (`CommandQuery` with `command=True`: torque step,
+   controller manager), the refusal is an error reply. **Decided 2026-11-29.** A parameter set of a stock client is
+   refused as ROS's parameter services refuse a set: a reply whose results are all unsuccessful with the reason
+   `ROS_SETS_OFF`, so that `ros2 param set` shows it; the server writes one line. An option to accept such commands
+   is [issue #52](https://github.com/xblick/xblick/issues/52). One function decides it in each language
+   (`ros.accepts_plain_command` in Python, `ros::accepts_plain_command` in C++).
 4. JSON keys without a message type, such as statuses and the control of playback, stay on our own keys
    (section 11).
 

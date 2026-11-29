@@ -106,10 +106,11 @@ def test_parameters_through_ros_services():
         net.close()
 
 
-def test_ros_sets_are_refused_by_default():
+def test_ros_sets_are_refused_by_default(caplog):
     """Without --ros-params-writable a stock ROS client reads, its describe shows every parameter read-only, and its
-    sets are refused with the reason; nothing changes. Our client's reads get the real flags and its sets, commands
-    with our object, are executed (spec 5.2.4)."""
+    sets are refused with the reason and one line on the server (spec 9.9.3); nothing changes. Our client's reads get
+    the real flags and its sets, commands with our object, are executed (spec 5.2.4)."""
+    caplog.set_level("WARNING", logger="xblick")
     net = Network()
     params = Parameters(net.a, "boxer", "rostest/cam")
     params.declare("threshold", 0.5, range=(0.0, 1.0))
@@ -126,6 +127,8 @@ def test_ros_sets_are_refused_by_default():
         (atomic,) = stock_call(net.b, node, "set_parameters_atomically", SetParametersAtomicallyRequest(
             [Parameter("threshold", ParameterValue.of(0.7))]), SetParametersAtomicallyResponse)
         assert not atomic.result.successful and atomic.result.reason == ROS_SETS_OFF
+        refusals = [r.getMessage() for r in caplog.records if "a set of a stock ROS client refused" in r.getMessage()]
+        assert len(refusals) == 2 and "set_parameters_atomically" in refusals[1], refusals
         assert params["threshold"] == 0.5
         assert not client.describe(["threshold"])[0].read_only
         (result,) = client.set({"threshold": 0.7})

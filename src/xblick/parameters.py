@@ -553,6 +553,8 @@ class Parameters:
                 payload = query.payload
                 request = request_type.deserialize(payload.to_bytes()) if payload is not None else request_type()
                 if service in SETS and plain and not writable:
+                    log.warning(f"{self._ros_name}/{service}: a set of a stock ROS client refused (spec 9.9.3; "
+                                "--ros-params-writable takes them)")
                     response = self._ros_sets_off(service, request)
                 else:
                     response = self._respond(service, request,

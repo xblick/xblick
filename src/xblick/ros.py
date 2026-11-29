@@ -287,9 +287,12 @@ def domain_from(value) -> int:
         domain = int(value)
     except (TypeError, ValueError):
         raise RosError(f"{where}: a ROS domain id is an integer from 0") from None
-    if domain < 0:
-        raise RosError(f"{where}: a ROS domain id is an integer from 0")
+    if not 0 <= domain <= DOMAIN_MAX:
+        raise RosError(f"{where}: a ROS domain id is an integer from 0 to {DOMAIN_MAX}")
     return domain
+
+
+DOMAIN_MAX = 2**31 - 1  # as C++'s domain_from (an int)
 
 
 # ------------------------------------------------------------------------------------------------------ attachment
@@ -348,8 +351,12 @@ def frame_meta(attachment: Attachment) -> dict | None:
     object with ``v`` TAIL_VERSION, None for any other tail (the sample is kept, as 33 bytes; the caller says it)."""
     if not attachment.tail:
         return {}
+    if attachment.tail[:1] != b"{":  # as C++'s tail_is_frame: the object from the first byte on
+        return None
     value = attachment.tail_object()
-    return value if value is not None and value.get("v") == TAIL_VERSION else None
+    if value is None or type(value.get("v")) is not int:  # not True, not 1.0 (C++ reads an int64)
+        return None
+    return value if value["v"] == TAIL_VERSION else None
 
 
 def gid(token_key: str) -> bytes:

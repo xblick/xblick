@@ -424,3 +424,20 @@ def test_hash_of_every_installed_message_and_service():
         assert got == _ros_hash(path.with_suffix(".json")), name
         checked += 1
     assert checked > 200  # 252 types in a ROS 2 Jazzy install with demo_nodes_cpp and tf2_ros (2026-11-17)
+
+
+def test_a_tail_is_ours_only_as_cpp_reads_it():
+    """frame_meta takes a tail as C++'s tail_is_frame does: a JSON object from the first byte on with the integer v 1;
+    {"v":true}, {"v":1.0} and leading whitespace are no object of ours (a Python reader took them, a C++ one not)."""
+    def meta(tail):
+        return ros.frame_meta(ros.Attachment(1, 0, bytes(16), tail))
+
+    assert meta(b'{"v":1,"seq":3}') == {"v": 1, "seq": 3} and meta(b"") == {}
+    for tail in (b'{"v":true}', b'{"v":1.0}', b' {"v":1}', b'{"v":2}', b"[1]"):
+        assert meta(tail) is None, tail
+
+
+def test_a_domain_id_has_the_upper_bound_of_cpp():
+    assert ros.domain_from(2**31 - 1) == 2**31 - 1
+    with pytest.raises(ros.RosError, match="from 0 to 2147483647"):
+        ros.domain_from(2**31)
