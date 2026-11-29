@@ -455,24 +455,30 @@ def test_device_frames_published_complete_and_before_reuse(mode):
 # ------------------------------------------------------------------------ protocol versions, info, auto
 
 
-def test_descriptor_encodings_carry_their_version():
-    assert ShmImage.ENCODING == "application/cdr;xblick_msgs/msg/ShmImage@1"
-    assert CudaImageMsg.ENCODING == "application/cdr;xblick_msgs/msg/CudaImage@1"
+def test_descriptor_encodings_have_no_version():
+    """0.6: no version in the names; the type hash of the topic takes its place (spec 8.4)."""
+    assert ShmImage.ENCODING == "application/cdr;xblick_msgs/msg/ShmImage"
+    assert CudaImageMsg.ENCODING == "application/cdr;xblick_msgs/msg/CudaImage"
     assert xblick.Image.ENCODING == "application/cdr;sensor_msgs/msg/Image"  # ROS types: the plain ROS name
 
 
-def test_other_protocol_version_is_refused(sessions):
-    import zenoh
+def test_a_note_of_another_hash_that_does_not_decode_stops_the_reader(sessions):
+    """The place of 0.5's refused version (ShmImage@2): a ring note under another hash of image_raw's type that does
+    not decode stops the reader with ProtocolError naming both hashes (spec 12.5)."""
+    from xblick import ros
+
     a, b = sessions
     sub = ImageSubscriber(b, "t/v/color", "shm")
-    pub = a.declare_publisher(f"t/v/color/image_raw/shm/{_core.host_id()}",
-                              encoding=zenoh.Encoding("application/cdr;xblick_msgs/msg/ShmImage@2"))
+    foreign = "RIHS01_" + "cd" * 32
+    key = ros.shm_group_key(ros.data_key(ros.of(a).domain, "/t/v/color/image_raw", xblick.Image.TYPE, foreign))
+    pub = a.declare_publisher(key)
     end = time.monotonic() + 10
-    with pytest.raises(xblick.ProtocolError, match="ShmImage@2"):
+    with pytest.raises(xblick.ProtocolError, match=foreign):
         while time.monotonic() < end:
-            pub.put(b"\x00\x01\x00\x00")
+            pub.put(b"\x00\x01\x00\x00", attachment=ros.encode_attachment(1, time.time_ns(), bytes(16)))
             sub.latest(timeout=0.05)
     pub.undeclare()
+    sub.close()
 
 
 def test_info_record(sessions):

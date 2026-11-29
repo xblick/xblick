@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import xblick
-from xblick import _core
+from xblick import _core, ros
 from xblick.camera import CameraPublisher, ImageSubscriber
 from xblick.gpu import CudaImage
 from xblick.msg import CudaPointCloud2, PointField, ShmPointCloud2
@@ -95,7 +95,7 @@ def test_descriptor_round_trip_and_versions():
     cuda = CudaPointCloud2(height=2, width=3, fields=fields, point_step=16, row_step=48, host="h", endpoint="e",
                            device_uuid="ab" * 16, slot=2, seq=6)
     assert CudaPointCloud2.deserialize(cuda.serialize()) == cuda
-    assert ShmPointCloud2.ENCODING == "application/cdr;xblick_msgs/msg/ShmPointCloud2@1"
+    assert ShmPointCloud2.ENCODING == "application/cdr;xblick_msgs/msg/ShmPointCloud2"  # no version in 0.6
     assert xblick.PointCloud2.ENCODING == "application/cdr;sensor_msgs/msg/PointCloud2"
 
 
@@ -118,7 +118,9 @@ def test_cloud_is_exact(sessions, transport):
     got = publish_until(pub, cloud(3), sub, stamp_ns=123_456_789_000)
     same(got.points, cloud(3))
     assert got.header.frame_id == "depth" and got.stamp_ns == 123_456_789_000 and got.source == "test"
-    assert not got.is_dense and got.key == f"t/p1/points/{'cloud' if transport == 'raw' else 'cloud/shm/' + _core.host_id()}"
+    parts = ros.parse_key(got.key)  # the sample's key: the cloud topic's address (spec 9.2)
+    assert not got.is_dense and (parts.topic, parts.group) == (
+        "/t/p1/points/cloud", ros.CPU_GROUP if transport == "raw" else ros.SHM_GROUP)
     np.testing.assert_array_equal(unpack_rgb(got.points["rgb"])[..., 2], 3)
     pub.close()
     sub.close()
@@ -381,12 +383,13 @@ def test_compressed_transport_and_rays_that_change(sessions):
                               rays=camera_rays(), color_codec="png")
     sub = PointCloudSubscriber(b, "t/c1/points", "compressed")
     asked = []
-    counter = a.declare_subscriber("t/c1/points/cloud/compressed", asked.append)
+    counter = a.declare_subscriber(ros.address_pattern(a, "/t/c1/points/cloud/compressed",
+                                                       "xblick_msgs/msg/CompressedPointCloud2"), asked.append)
     try:
         assert "compressed" in pub.info_record()["transports"]
         got = publish_until(pub, camera_cloud(3), sub, stamp_ns=123_456_789_000)
         close_cloud(got.points, camera_cloud(3), 1e-6, 0)
-        assert got.key == "t/c1/points/cloud/compressed" and got.header.frame_id == "depth"
+        assert ros.parse_key(got.key).topic == "/t/c1/points/cloud/compressed" and got.header.frame_id == "depth"
         assert got.stamp_ns == 123_456_789_000 and got.source == "test" and got.seq == pub.seq and not got.is_dense
         size = len(asked[-1].payload.to_bytes())
         assert size < camera_cloud(3).nbytes / 4, size
@@ -413,13 +416,14 @@ def test_auto_takes_compressed_from_another_host_where_the_publisher_has_rays(se
     a, b = sessions
     with monkeypatch.context() as patched:
         patched.setattr(_core, "host_id", lambda: OTHER_HOST)
+        patched.setattr(ros.of(a), "pc_id", OTHER_HOST)  # the session's PC id (ros.Ros.pc_id)
         pub = PointCloudPublisher(a, "t/c2/points", fields=XYZRGB[0], point_step=16, frame_id="depth",
                                   rays=camera_rays() if rays else None)
     sub = PointCloudSubscriber(b, "t/c2/points")
     try:
         got = publish_until(pub, camera_cloud(1), sub)
         assert sub.transport == ("compressed" if rays else "raw"), sub.transport_reason
-        assert got.key == "t/c2/points/cloud" + ("/compressed" if rays else "")
+        assert ros.parse_key(got.key).topic == "/t/c2/points/cloud" + ("/compressed" if rays else "")
         if rays:
             close_cloud(got.points, camera_cloud(1), 1e-6, 3)  # JPEG of quality 95 by default
         else:
@@ -433,6 +437,7 @@ def test_auto_can_be_told_to_take_raw_from_another_host(sessions, monkeypatch):
     a, b = sessions
     with monkeypatch.context() as patched:
         patched.setattr(_core, "host_id", lambda: OTHER_HOST)
+        patched.setattr(ros.of(a), "pc_id", OTHER_HOST)  # the session's PC id (ros.Ros.pc_id)
         pub = PointCloudPublisher(a, "t/c3/points", fields=XYZRGB[0], point_step=16, frame_id="depth",
                                   rays=camera_rays())
     sub = PointCloudSubscriber(b, "t/c3/points", remote="raw")

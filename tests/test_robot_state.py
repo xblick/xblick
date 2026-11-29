@@ -135,24 +135,27 @@ def test_robot_state_over_zenoh(sessions):
     state.close()
 
 
-def test_subscriber_refuses_another_type(sessions):
+def test_a_reader_of_another_type_gets_nothing(sessions):
+    """0.5 refused a sample of another type by its encoding. In 0.6 the type is in the key (spec 3.1): a reader of
+    JointState on /robot/odom, which carries Odometry, gets nothing and has no error, as a stock ROS reader."""
     a, b = sessions
     got = []
-    reader = RobotStateSubscriber(b, topics.odom("robot"), JointState, got.append)  # odom carries Odometry
+    reader = RobotStateSubscriber(b, topics.odom("robot"), JointState, got.append)
     time.sleep(0.3)
     state = RobotStatePublisher(a, "robot")
-    state.odom(Odometry())
-    wait_until(lambda: reader._error is not None)
-    with pytest.raises(ProtocolError):
-        reader.check()
+    for _ in range(5):
+        state.odom(Odometry())
+        time.sleep(0.05)
+    time.sleep(0.5)
+    reader.check()
     assert not got
     reader.close()
     state.close()
 
 
 def test_topics():
-    assert topics.joint_states("robot") == "robot/joint_states"
-    assert topics.odom("/robot") == "robot/odom"
-    assert topics.wrench("robot", "left") == "robot/wrench/left"
+    assert topics.joint_states("robot") == "/robot/joint_states"  # ROS topics (spec 9.6)
+    assert topics.odom("/robot") == "/robot/odom"
+    assert topics.wrench("robot", "left") == "/robot/wrench/left"
     with pytest.raises(topics.TopicError):
         topics.wrench("robot", "FT L")

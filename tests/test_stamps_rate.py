@@ -11,11 +11,13 @@ import pytest
 from test_camera import pattern, sessions, wait_until  # noqa: F401 - sessions is a fixture
 
 from xblick import camera as camera_module
-from xblick import node, stamps
+from xblick import node, ros, stamps, topics
+from xblick.diagnostics import pattern as diagnostics_pattern
 from xblick.camera import CameraPublisher, ImageSubscriber, MaxRate
 from xblick.detections import DetectionPublisher
 from xblick.diagnostics import DiagnosticsPublisher
-from xblick.msg import (CameraInfo, DiagnosticArray, Detection2DArray, Header, ShmImage, Time)
+from xblick.msg import (CameraInfo, CompressedImage, DiagnosticArray, Detection2DArray, Header, Image, ShmImage,
+                        Time)
 from xblick.points import XYZRGB, PointCloudPublisher, PointCloudSubscriber, points_dtype
 from xblick.rgbd import CameraSpec, RGBDInputs
 
@@ -37,10 +39,12 @@ def publish_frames(pub, fps: float, seconds: float, stamp_of=time.time_ns, befor
 # ----------------------------------------------------------------------------------------------- age at send
 
 
-def _key(transport):
-    """The key of BASE's transport: a ring's names this host."""
-    topic = camera_module.TRANSPORTS[transport]
-    return topic(BASE, camera_module._core.host_id()) if transport == "shm" else topic(BASE)
+def _key(session, transport):
+    """The address of BASE's form (spec 9.1): the compressed topic's bytes, image_raw's bytes or its host ring notes."""
+    if transport == "compressed":
+        return ros.address_pattern(session, topics.compressed(BASE), CompressedImage.TYPE)
+    return ros.address_pattern(session, topics.image_raw(BASE), Image.TYPE,
+                               ros.SHM_GROUP if transport == "shm" else None)
 
 
 @pytest.mark.parametrize("transport", ["compressed", "raw", "shm"])
@@ -49,7 +53,7 @@ def test_age_at_send_on_every_transport(sessions, transport):  # noqa: F811
     pub = CameraPublisher(a, BASE, encoding="rgb8", frame_id="cam")
     sub = ImageSubscriber(b, BASE, transport=transport)
     samples = []
-    raw = b.declare_subscriber(_key(transport), samples.append)
+    raw = b.declare_subscriber(_key(b, transport), samples.append)
     wait_until(lambda: pub.subscribed)
     frame = None
     end = time.monotonic() + 5
@@ -77,15 +81,18 @@ def test_ring_descriptors_carry_the_stamp():
 def test_age_at_send_of_results_diagnostics_and_clouds(sessions):  # noqa: F811
     a, b = sessions
     got = {}
-    subs = [b.declare_subscriber(k, lambda s, k=k: got.setdefault(k, s))
-            for k in ("robot/x/node/boxes", "robot/x/diagnostics", f"{BASE}/plain")]
+    keys = {"robot/x/node/boxes": ros.address_pattern(b, "/robot/x/node/boxes", Detection2DArray.TYPE),
+            "robot/x/diagnostics": diagnostics_pattern(b),
+            f"{BASE}/plain": ros.address_pattern(b, f"/{BASE}/plain", DiagnosticArray.TYPE)}
+    subs = [b.declare_subscriber(pattern_, lambda s, k=k: got.setdefault(k, s)) for k, pattern_ in keys.items()]
     boxes = DetectionPublisher(a, "robot/x/node/boxes", Detection2DArray)
     diagnostics = DiagnosticsPublisher(a, "robot/x", "node")
     time.sleep(0.3)
     boxes.publish(Detection2DArray(header=Header(Time.from_ns(time.time_ns() - 40 * MS), "cam"), detections=[]))
     diagnostics.publish(DiagnosticsPublisher.OK, "fine", {})
-    a.put(f"{BASE}/plain", bytes(DiagnosticArray(Header(Time(1, 0), ""), []).serialize()),
-          encoding=camera_module.cdr_encoding(DiagnosticArray))  # no attachment: no age
+    a.put(ros.data_key(ros.of(a).domain, f"/{BASE}/plain", DiagnosticArray.TYPE, ros.hash_of(DiagnosticArray.TYPE)),
+          bytes(DiagnosticArray(Header(Time(1, 0), ""), []).serialize()),
+          attachment=ros.encode_attachment(1, time.time_ns(), bytes(16)))  # ROS's 33 bytes alone: no age
     wait_until(lambda: len(got) == 3)
     assert 40 * MS <= stamps.age_at_send_ns(got["robot/x/node/boxes"]) < 90 * MS
     assert 0 <= stamps.age_at_send_ns(got["robot/x/diagnostics"]) < 50 * MS
@@ -242,7 +249,7 @@ def test_reports_count_the_skips(sessions):  # noqa: F811
     report = node.Reporter(a, "robot/x", "node", "xblick-node", every=0.0)
     report.watch(inputs)
     got = []
-    sub = b.declare_subscriber("robot/x/diagnostics", lambda s: got.append(DiagnosticArray.deserialize(
+    sub = b.declare_subscriber(diagnostics_pattern(b), lambda s: got.append(DiagnosticArray.deserialize(
         s.payload.to_bytes())))
     time.sleep(0.3)
     report.publish(*node.state("5 frames/s"), {"frames/s": 5.0})
@@ -285,7 +292,7 @@ def test_reports_say_the_rate(sessions):  # noqa: F811
     """The effective rate in every report: given to the Reporter, or that of the subscriptions it watches."""
     a, b = sessions
     got = []
-    sub = b.declare_subscriber("robot/x/diagnostics", lambda s: got.append(DiagnosticArray.deserialize(
+    sub = b.declare_subscriber(diagnostics_pattern(b), lambda s: got.append(DiagnosticArray.deserialize(
         s.payload.to_bytes()).status[0]))
     given = node.Reporter(a, "robot/x", "given", "xblick-given", every=0.0, max_hz=None)
     limited = ImageSubscriber(a, BASE, transport="shm", max_hz=20)
@@ -309,7 +316,7 @@ def test_each_transport_has_its_own_publish_ns(sessions):  # noqa: F811
     a, b = sessions
     pub = CameraPublisher(a, BASE, encoding="rgb8", frame_id="cam")
     got = {}
-    subs = [b.declare_subscriber(_key(t), lambda s, t=t: got.setdefault(t, []).append(s))
+    subs = [b.declare_subscriber(_key(b, t), lambda s, t=t: got.setdefault(t, []).append(s))
             for t in ("raw", "compressed", "shm")]
     wait_until(lambda: pub.subscribed)
     time.sleep(0.3)

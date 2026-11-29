@@ -8,7 +8,7 @@ import time
 import numpy as np
 import pytest
 
-from xblick import _core, topics
+from xblick import _core, topics, ros
 from xblick import camera as camera_module
 from xblick.camera import CameraPublisher, ImageSubscriber
 from xblick.encodings import EncodingError
@@ -476,6 +476,7 @@ def _publisher_on_another_host(session, monkeypatch, **options):
     """A publisher as one on another PC is seen from here: its records and its rings' keys name another host."""
     with monkeypatch.context() as patched:
         patched.setattr(_core, "host_id", lambda: OTHER_HOST)
+        patched.setattr(ros.of(session), "pc_id", OTHER_HOST)  # the session's PC id (ros.Ros.pc_id)
         return CameraPublisher(session, BASE, encoding="rgb8", frame_id="cam", source="source", **options)
 
 
