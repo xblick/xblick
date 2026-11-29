@@ -190,13 +190,14 @@ With `K` the key of a topic:
    **Choice of the spec:** any Zenoh subscriber counts, also one on `**`, as on our keys of 0.5. The check of 0.5
    for a subscription token (`ros.Readers`) goes away.
 3. It puts bytes on `K/_buf_cpu`.
-4. It puts on `K/_buf/<gid>` only for a reader whose token has a 14th part other than exactly `backends:cpu:`, and
-   only when that part names `cuda`. It then follows the conditions of
-   [GPU frames for ROS readers](../integrations/ros2.md#gpu-frames-for-ros-readers): the CUDA descriptor when all of
-   them hold, else the bytes. A reader whose part names `xblick` gets nothing there in 0.6.
-5. Its token's 14th part is `backends:cpu:;xblick:<PC id>`, with the PC id escaped by rule 4.8.
-6. It writes a ring and puts a ring note only while its ring address has a subscriber (rule 2). This is the rule of
-   0.5 for the ring keys.
+4. A discovered reader whose token's 14th part is not exactly `backends:cpu:` listens only on `K` and on
+   `K/_buf/<its gid>`, never on `K/_buf_cpu`. An example is a stock reader with `acceptable_buffer_backends` set,
+   whose token says `backends:cuda:`. The publisher puts on `K/_buf/<gid>` for each such reader. It sends NVIDIA's
+   CUDA descriptor when every condition of
+   [GPU frames for ROS readers](../integrations/ros2.md#gpu-frames-for-ros-readers) holds (same PC, user and GPU),
+   else the bytes (probe of 2026-11-29).
+5. Its token's 14th part is `backends:cpu:;xblick:<PC id>`, with the PC id escaped by rule 4.8. A probe of
+   2026-11-29 confirmed that stock readers accept this part.
 
 ### 6.2 Rules for a reader of ours
 
@@ -208,11 +209,17 @@ With `K` the key of a topic:
 4. A reader that takes NVIDIA's CUDA descriptors from a stock publisher subscribes to `K*` and to
    `K*/_buf/<its own gid>`. Its token's 14th part is `backends:cuda:`. This is `ros.CUDA_BACKENDS` and
    `ros_cuda.GpuReceiver` of today.
-5. Every other reader of a buffer type has the 14th part `backends:cpu:`, whatever form it selected. **Choice of
-   the spec:** a ring reader has no part of its own in 0.6. A stock publisher then sends it bytes on `K/_buf_cpu`
+5. Every other reader of a buffer type has the 14th part exactly `backends:cpu:`, whatever form it selected. A ring
+   reader has no part of its own. A reader token of ours never names `xblick`: a stock publisher with NVIDIA's
+   `cuda_buffer_backend` 0.1.2 sends a CUDA descriptor to every reader whose backends are not exactly `cpu` (probe of
+   2026-11-29). A stock publisher then sends it bytes on `K/_buf_cpu`
    (`rmw_publisher_data.cpp:786`, `:834-836`), which it does not read. This costs nothing on the network.
 6. A reader of a type that is no buffer type has no 14th part and subscribes to `K*` only.
 7. A ring reader drops a note whose `host` is not its own PC id ([section 7](#7-ring-notes)).
+7. A reader whose token has no 14th part (13 parts, as Jazzy's) gets no data of a buffer type from our publishers,
+   because they never put on `K`. **Decided by David.**
+6. It writes a ring and puts a ring note only while its ring address has a subscriber (rule 2). This is the rule of
+   0.5 for the ring keys.
 
 ### 6.3 What a stock publisher does
 
@@ -226,6 +233,9 @@ These facts decide the rules above. They are not ours to change.
    (`rmw_publisher_data.cpp:500-512`). It counts matched subscribers by topic name and type name, with a QoS check
    (`graph_cache.cpp:867-898`).
 5. Its own token always names `cpu` (`rmw_publisher_data.cpp:116-119`).
+6. A plain Zenoh subscriber without a token therefore gets nothing from a stock publisher of a buffer type. From our
+   publishers it gets the bytes on `K/_buf_cpu`.
+7. Its sequence number counts its puts and starts at 1 at the first put (probe of 2026-11-29).
 
 6. **Decided 2026-11-29:** the ring addresses carry no PC id. They are `K/_buf_xblick_shm` and `K/_buf_xblick_cuda`
    for the readers of every PC. A ring reader drops a note whose `host` is another PC (rule 6.2.7). A reader on
@@ -587,7 +597,9 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
    `16UC1; compressedDepth rvl`.
 3. The `data` is the plugin's 12-byte ConfigHeader (int32 format 0, float32 depthParam 0 and 0), then uint32 width
    and height, then the RVL words (`cpp/include/xblick/rvl.hpp:6-12`).
-4. These are the bytes of 0.5. Only the topic changes.
+4. These are the bytes of 0.5. Only the topic changes. A probe of 2026-11-29 compared them with a stock
+   `compressedDepth rvl` message: the bytes after the header and the sizes are equal. Only `depthParam[0]` differs
+   (stock -1.104, ours 0), and a reader ignores it for `16UC1`.
 5. A stream with the codec PNG for 16-bit images stays on `/<base>/image_raw/compressed`.
 
 6. **Decided 2026-11-29:** the design note's size comparison does not take place. The RVL message of 0.5 is
