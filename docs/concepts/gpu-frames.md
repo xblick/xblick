@@ -119,7 +119,8 @@ exactly the frame's size in whole steps of 2 MiB.
 2. The publisher finds the reader in the backend's registry in `/dev/shm`. The registry tells whether the reader
    runs on this PC, as this user and on this GPU.
 3. For each frame, the publisher copies the slot into a free block on the GPU and waits for the copy. It then sends
-   a descriptor of the block to the reader in place of the pixels.
+   the backend's descriptor of the block in place of the pixels. This is NVIDIA's note. It goes to the reader's
+   private [address](addresses.md) `K/_buf/<its gid>`, on which no other reader listens.
 4. The reader receives the block's file descriptor over a Unix socket once, maps the block, and keeps the mapping.
    The socket accepts only processes of the publisher's user.
 5. The reader counts its hold in a small record in `/dev/shm` while it uses the message. The publisher rewrites a
@@ -148,8 +149,8 @@ subscribers that work on a GPU. [GPU frames from ROS publishers](../integrations
 lists what the publisher needs. In short, it runs as the same Linux user on the same PC and GPU, and it shares our
 program's `/dev/shm`, process ids and network.
 
-1. The subscriber announces the backend in its liveliness token and enters itself in the backend's registry before
-   that. The publisher decides from that entry, once, whether it sends CUDA buffers or the bytes.
+1. The subscriber announces the backend in its liveliness token (`backends:cuda:`) and enters itself in the
+   backend's registry before that. It reads the topic's key and its private address `K/_buf/<its gid>`. The publisher decides from that entry, once, whether it sends CUDA buffers or the bytes.
 2. When the subscriber takes a frame, it adds one to the count in the block's record and compares the block's uid
    with the descriptor's. Another uid means that the publisher has rewritten the block, and the frame is stale.
 3. The subscriber fetches the block's file descriptor from the publisher once and maps the block on its GPU.
@@ -184,7 +185,8 @@ The subscriber hands out its own copy, as from a CUDA ring, so the publisher's p
 
 ## Related pages
 
-- [Rings](rings.md): slots, counters and descriptors.
+- [Rings](rings.md): slots, counters and ring notes.
+- [Addresses](addresses.md): which reader gets a ring note, NVIDIA's note or the bytes.
 - [Making a node fast](../guides/making-a-node-fast.md): what else we learned about GPU work in nodes.
 - [Alternatives](../project/alternatives.md): other projects that share GPU memory between processes.
 - `cpp/include/xblick/cuda_ring.hpp`: the handshake and the slot events.
