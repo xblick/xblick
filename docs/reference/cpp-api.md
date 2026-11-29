@@ -9,7 +9,7 @@ GPU, and only the CUDA ring needs one.
 ## Use it in CMake
 
 ```cmake
-find_package(xblick 0.5 REQUIRED)        # finds zenohc and zenohcxx 1.10, JPEG and PNG itself
+find_package(xblick 0.6 REQUIRED)        # finds zenohc and zenohcxx 1.10, JPEG and PNG itself
 target_link_libraries(my_program PRIVATE xblick::xblick)
 ```
 
@@ -17,7 +17,7 @@ target_link_libraries(my_program PRIVATE xblick::xblick)
 | --- | --- |
 | `xblick::xblick` | the stream API |
 | `xblick::core` | the rings alone |
-| `xblick::points` | the point cloud node as a library. Needs `find_package(xblick 0.5 REQUIRED COMPONENTS points)` and a Durchblick built with `XBLICK_POINTS`. |
+| `xblick::points` | the point cloud node as a library. Needs `find_package(xblick 0.6 REQUIRED COMPONENTS points)` and a Durchblick built with `XBLICK_POINTS`. |
 
 ## Publish a camera stream
 
@@ -161,7 +161,7 @@ queryable (target ALL_COMPLETE), as a ROS client does. `xblick::ParameterClient`
 node this way. It sends a set only after a read had exactly one answer and ended before its timeout.
 This check is best effort. A second node that drops the read or starts after it still gets the set. So does a second
 node that a session just opened has not linked to yet. The set then names the node that answered the read and carries
-a deadline. A node on `xblick::Parameters` of 0.5.13 or later refuses a set meant for another node, or one past its
+a deadline. A node on `xblick::Parameters` refuses a set meant for another node, or one past its
 deadline ([Node and deadline](python-api.md#node-and-deadline)).
 
 | Exception (base) | Sent? | Meaning |

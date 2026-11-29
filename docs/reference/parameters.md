@@ -1,20 +1,21 @@
 # Parameters
 
 The settings of a node are parameters, for example the exposure of a camera or the threshold of a detector. You
-declare them in the node, set them at start, and read and change them at run time over Zenoh.
+declare them in the node, set them at start, and read and change them at run time over Zenoh, with Durchblick's
+tools or with ROS 2's.
 
 Durchblick uses the parameter model of ROS 2. A node describes each parameter with a
 `rcl_interfaces/msg/ParameterDescriptor`. It offers the six parameter services of ROS 2 and announces changes with
-`rcl_interfaces/msg/ParameterEvent`. The messages have the same bytes as in ROS 2. Only the keys follow Durchblick's
-naming, so a later ROS mode needs to map only the keys.
+`rcl_interfaces/msg/ParameterEvent`. The services are ROS services of the program's ROS node, so `ros2 param`
+works on them.
 
 The API is `xblick.parameters` in Python, also reachable as `node.Parameters`, and `xblick/parameters.hpp`
-in C++. Both have the same model, keys, checks and messages.
+in C++. Both have the same model, services, checks and messages.
 
 ## Read and change parameters
 
 ```bash
-xblick param --nodes                                  # the nodes that offer parameters
+xblick param --nodes                                  # the nodes of our programs that offer parameters
 xblick param --node cam/azurekinect            # names and values
 xblick param --node cam/azurekinect --describe     # with type, range, step, unit, choices, read-only
 xblick param --node cam/azurekinect --set color.exposure_time_us:=10000 --set color.gain:=20
@@ -31,7 +32,7 @@ In a program, use a client:
 
 | Language | API |
 | --- | --- |
-| Python | `parameters.ParameterClient(session, "<namespace>/<name>")` with `list`, `describe`, `get`, `types`, `set`, `set_atomically`, `all` and `on_event`. `parameters.find_nodes(session)` finds the nodes. |
+| Python | `parameters.ParameterClient(session, "<namespace>/<name>")` with `list`, `describe`, `get`, `types`, `set`, `set_atomically`, `all` and `on_event`. `parameters.find_nodes(session)` finds the nodes of our programs by the tokens of their `list_parameters` services. The name may also be any ROS node's, such as `/talker`. |
 | C++ | `xblick::ParameterClient` |
 
 A set is a command: the node may act on it. The client sends it once to each node of the name. Before it, a read of the
@@ -42,20 +43,20 @@ set. So does a second node that a session just opened has not linked to yet, bec
 serving sessions one after the other. A node whose read takes longer than the timeout gets no set ("not sent"); this fails safe.
 
 The set names the node that answered the read and carries a deadline: the moment at which the client stops waiting.
-A node on Durchblick's `Parameters` of 0.5.13 or later checks both. It refuses a set meant for another node when
+A node on Durchblick's `Parameters` checks both. It refuses a set meant for another node when
 the set arrives. It refuses a set whose deadline has passed just before its first writer runs, and its writers do
-not run. An older node, or a parameter server of other code, applies every set it gets, as before. The [Python reference](python-api.md#node-and-deadline) explains
+not run. A parameter server of other code, such as a stock ROS node, applies every set it gets. The [Python reference](python-api.md#node-and-deadline) explains
 the clocks and what the client may claim. `ParameterClient.last_checked` is true when the node of the last set
 confirmed the check.
 
-**A receiver replies and drops the query at once.** A node that serves a command or a parameter (its queryable's
+**A receiver replies and drops the query at once.** A node that serves a command or a parameter (its service's
 callback) replies and then ends the callback, without keeping the query object. Do long work outside the callback. Zenoh
 ends a query when every queryable that received it has dropped the query object. A node that keeps the query after its
 reply therefore keeps the query open. At the query's timeout, the caller's own session ends the query and adds an error
 reply with the text `Timeout`. The caller takes that reply for a second node: the read before a command gives "not
 sent", and a command gives `PartlyAnswered`. Durchblick's own parameter servers (Python `Parameters`, C++) and the
 record and play node follow this rule. Check a receiver outside this repository, such as a robot's bridge, for it before
-you command it with 0.5.2.
+you command it.
 
 A set raises `NotReached` (a `TimeoutError`) when it was not sent, `Expired` when the node refused it as past its
 deadline, `NoAnswer` when it was sent once and no answer came, `PartlyAnswered` (a `NoAnswer`) when one node answered
@@ -295,30 +296,31 @@ With `--params-read-only`, a node answers list, describe and get, and it refuses
 robot in operation, where nobody should change a camera over the network. In code it is `read_only_access=True`,
 and in C++ `ParameterStartup::read_only_access`.
 
-## Keys
+## Services
 
-A node with parameters is `<namespace>/<name>`, for example `test/camera`. Its full name in the notation of
-ROS is `/<namespace>/<name>`.
+A node with parameters is `<namespace>/<name>`, for example `test/camera`. It is the ROS node
+`/<namespace>/<name>`, and it serves the six ROS services below that name.
 
-| Key | Content |
+| Service or topic | Type |
 | --- | --- |
-| `<node>/list_parameters` | queryable: `ListParameters` |
-| `<node>/describe_parameters` | queryable: `DescribeParameters` |
-| `<node>/get_parameters` | queryable: `GetParameters` |
-| `<node>/get_parameter_types` | queryable: `GetParameterTypes` |
-| `<node>/set_parameters` | queryable: `SetParameters` |
-| `<node>/set_parameters_atomically` | queryable: `SetParametersAtomically` |
-| `parameter_events` | the `ParameterEvent` of every node on one key, as `/parameter_events` in ROS. The field `node` is the full name. |
-| `<node>/parameters` | a liveliness token while the node offers parameters. Tools find the nodes through it. |
+| `/<node>/list_parameters` | ROS service `rcl_interfaces/srv/ListParameters` |
+| `/<node>/describe_parameters` | ROS service `rcl_interfaces/srv/DescribeParameters` |
+| `/<node>/get_parameters` | ROS service `rcl_interfaces/srv/GetParameters` |
+| `/<node>/get_parameter_types` | ROS service `rcl_interfaces/srv/GetParameterTypes` |
+| `/<node>/set_parameters` | ROS service `rcl_interfaces/srv/SetParameters` |
+| `/<node>/set_parameters_atomically` | ROS service `rcl_interfaces/srv/SetParametersAtomically` |
+| `/parameter_events` | the `rcl_interfaces/msg/ParameterEvent` of every node. The field `node` is the full name. |
 
-The payload of a query is the request of the service in CDR (`rcl_interfaces/srv/<Service>_Request`). The payload
-of the reply is its response. The key names are constants in `protocol.hpp` (`kListParameters` to
-`kParameterEvents`, `kParametersToken`) and in Python (`_core.protocol.LIST_PARAMETERS` and so on).
+A request is the request of the service in CDR, and a reply is its response. The key of each service is a key of
+`rmw_zenoh`, with the service type's hash ([protocol](../concepts/protocol.md#ros-2-on-rmw_zenoh)). Each service has
+a liveliness token, and tools find the nodes through the tokens of `list_parameters`. The service names are constants
+in `protocol.hpp` (`kListParameters` to `kParameterEvents`) and in Python (`_core.protocol.LIST_PARAMETERS` and so
+on).
 
-A program in ROS 2 (the default) also serves the six services on the keys of `rmw_zenoh`, as the services of its
-ROS node, and sends the events on `/parameter_events` as well. The payloads stay as they are. Before its first
-parameters and after they are closed, the node serves the six services without parameters, so that `ros2 param list`
-answers at once. See [Durchblick and ROS 2](../integrations/ros2.md#one-node-per-program).
+Before its first parameters and after they are closed, the node serves the six services without parameters, so that
+`ros2 param list` answers at once. See [Durchblick and ROS 2](../integrations/ros2.md#one-node-per-program). A set of
+a stock ROS client is refused unless the program runs with `--ros-params-writable`
+([parameters and services](../integrations/ros2.md#parameters-and-services)).
 
 ## Messages
 

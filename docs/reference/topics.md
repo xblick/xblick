@@ -6,7 +6,7 @@ explains how the names are built.
 Every topic is a ROS 2 topic on `rmw_zenoh`'s keys: `<domain>/<topic>/<type>/<type hash>`
 ([wire specification](../project/one-wire-format-spec.md)). In the tables, `<base>` is the name of a stream, for
 example `test/camera/color`. "On request" means that the publisher sends only while a subscriber exists for this
-topic or address. Our own keys, marked "own key", are JSON without a message type and start with
+topic or [address](../concepts/addresses.md). Our own keys, marked "own key", are JSON without a message type and start with
 `xblick/<domain>/`.
 
 ## Camera stream
@@ -52,9 +52,10 @@ of every PC listens on the same ring address. A reader drops a note whose `host`
 | `/<camera>/<node>/<name>` | `vision_msgs/msg/Detection2DArray` | boxes in pixels | one message per processed image, with the stamp of the image |
 | | `vision_msgs/msg/Detection3DArray` | box poses in a frame of the camera's `tf_static` | the same |
 | | `Classification` | classes without a place, for example the actions in a clip | the same. A clip uses the stamp of its newest image. |
-| `<camera>/<node>/overlay` | an image stream, rgb8 | the colour frame with the node's results drawn on it, its size, stamp, frame id and camera_info | only when the node was started with `--overlay`, drawn only while somebody subscribes |
+| `/<camera>/<node>/overlay/image_raw` and the other topics of the stream `<camera>/<node>/overlay` | an image stream, rgb8 | the colour frame with the node's results drawn on it, its size, stamp, frame id and camera_info | only when the node was started with `--overlay`, drawn only while somebody subscribes |
 
-Example: `test/camera/boxer/boxes_3d`. Each node repository lists its topics in its README.
+Example: `/test/camera/boxer/boxes_3d`. Each node repository lists its topics in its README. The info record of a
+node's results is the own key `<camera>/<node>/<name>/info`.
 
 ## Parameters
 
@@ -91,7 +92,7 @@ Each link of the localisation chain is a transform of its own, so a consumer can
 own localisation. On a robot, a bridge from the robot's software publishes these topics.
 In a simulation, the simulator publishes them.
 
-A `<camera>/tf` that comes from a robot's state carries the stamp of the state. A reader interpolates the pose at
+A camera's transform on `/tf` that comes from a robot's state carries the stamp of the state. A reader interpolates the pose at
 the stamp of an image.
 
 ## Simulated world
@@ -111,16 +112,19 @@ does this. Every sample carries the simulated time.
 An event is a JSON object such as `{"v":1,"stamp_ns":…,"event":"phase","phase":"grasp"}`. We chose JSON over
 `std_msgs/String` because MCAP readers show a typed, versioned object directly.
 
-In a simulation, `<robot>/joint_states` also arrives at the control rate. `<robot>/tf` and `<robot>/odom` arrive
-with the state of the world. The `<robot>/command/*` topics record what a simulated robot was told, for recordings
-and datasets.
+In a simulation, `/<robot>/joint_states` also arrives at the control rate. The robot's transforms on `/tf` and
+`/<robot>/odom` arrive with the state of the world. The `/<robot>/command/*` topics record what a simulated robot was
+told, for recordings and datasets. They are command topics ([Controller](#controller)).
 
 ## Controller
 
-A client, such as a teleoperation or a policy, drives a controller of the robot on the controller's own key
-`<robot>/controller/<instance>`. The instance is the name of the controller by its role, for example `arms`.
+A client, such as a teleoperation or a policy, drives a controller of the robot on the controller's topics below
+`/<robot>/controller/<instance>`. The instance is the name of the controller by its role, for example `arms`.
 
-**Commands.** The client publishes one `moveit_msgs/msg/RobotState` per command on `…/command`.
+**Commands.** The client publishes one `moveit_msgs/msg/RobotState` per command on `…/command`. A command topic
+has a part `command`. Its readers stop at a sample of another type hash, and they refuse a sample without
+Durchblick's JSON object after ROS's 33 bytes of the attachment, as `ros2 topic pub` sends it
+([issue #52](https://github.com/xblick/xblick/issues/52)).
 
 | Field | Content |
 | --- | --- |
@@ -144,12 +148,20 @@ their own. The controller accepts or refuses a command as a whole. It refuses a 
 | `…/tf` | `tf2_msgs/msg/TFMessage` | per arm `<tcp>/measured`, `<tcp>/reference` and `<tcp>/target` in the root frame |
 | `…/wrench/<arm>` | `geometry_msgs/msg/WrenchStamped` | the wrench that it commands at the TCP of the arm |
 | `…/record` | `std_msgs/msg/Float64MultiArray` | every value of the recorded cycles, one batch per message. `layout.dim` is `record` × `value`. The parameter `record_fields` names the values. |
-| `…/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | its status, about once per second |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | its status, about once per second, with `<robot>/controller/<instance>` in `hardware_id` |
 | `…/hands/joint_states` | `sensor_msgs/msg/JointState` | the measured positions of the hands to which it relays targets, at 50 Hz |
 
-The controller is the parameter node `<robot>/controller/<instance>` with the parameters `level`,
+The controller is the parameter node `/<robot>/controller/<instance>` with the parameters `level`,
 `state_decimation` and `record_fields` (read-only).
 
-In Python, `topics.controller(robot, instance, name)` returns the keys. `xblick.controller` has both sides:
+| Service | Type | Content |
+| --- | --- | --- |
+| `…/torque_step` | `xblick_msgs/srv/TorqueStep` | a torque step on one joint, a command with node and deadline |
+| `/<robot>/controller_manager/list_controllers`, `switch_controller`, `unload_controller` | `controller_manager_msgs/srv/*` | the controller manager of ROS 2's model |
+| `/<robot>/controller_manager/create_controller`, `get_controller_config`, `get_config_file` | `xblick_msgs/srv/*` | create a controller from a type and a JSON config, read back its config, read a config file of the robot |
+
+The robot's software, or a bridge to it, serves these services.
+
+In Python, `topics.controller(robot, instance, name)` returns the topics. `xblick.controller` has both sides:
 `CommandPublisher` and `ControllerSubscriber` for a client, and `CommandSubscriber` and `ControllerPublisher` for a
 controller or a simulation. `CommandSubscriber` refuses stale commands.
