@@ -727,11 +727,12 @@ namespace xblick
 
     void MessagePublisher::put(const std::vector<std::uint8_t>& payload)
     {
+        const detail::FrameAttachment attachment = detail::frame_attachment(++seq_, "");
         if (clock_)
         {
-            clock_->put(std::span<const std::uint8_t>(payload));
+            clock_->put(std::span<const std::uint8_t>(payload), attachment.tail());
         }
-        publisher_->put(std::span<const std::uint8_t>(payload));
+        publisher_->put(std::span<const std::uint8_t>(payload), attachment.tail());
     }
 
     TransformPublisher::TransformPublisher(zenoh::Session& session, const std::string& camera)

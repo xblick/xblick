@@ -448,7 +448,8 @@ namespace xblick
     };
 
     // One ROS type on the ROS topic /<name> (name checked as a topic name): for a topic that has no publisher of its
-    // own here (e.g. a controller's records, protocol.hpp). The name of --ros-clock goes to ROS's /clock as well.
+    // own here (e.g. a controller's records, protocol.hpp), every sample with our object (seq, publish_ns). The name
+    // of --ros-clock goes to ROS's /clock as well.
     class MessagePublisher
     {
     public:
@@ -464,6 +465,7 @@ namespace xblick
     private:
         std::unique_ptr<ros::Publisher> publisher_;
         std::unique_ptr<ros::Publisher> clock_;  // --ros-clock: /clock
+        std::int64_t seq_ = 0;                   // our object's seq (rule 5.2.3; a command needs it: ros.hpp)
     };
 
     // A camera's moving transforms on ROS's /tf: its pose in the world (parent frame "world"), stamped as the image
