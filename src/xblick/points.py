@@ -390,7 +390,8 @@ class PointCloudSubscriber(Subscription):
     publisher offers it, that is where it has rays, else ``"raw"``), ``"compressed"`` or ``"raw"``.
     ``copy=False``: shm and cuda clouds are views into the ring (check ``PointCloudFrame.is_valid()``). A ``base``
     with a leading ``/`` is a ROS 2 PointCloud2 topic of any name (``/points``), read with ``auto`` or ``raw``
-    (Subscription); a stream that only stock publishers offer is read from ``/<base>/cloud``."""
+    (Subscription); a stream that only stock publishers offer is read from ``/<base>/cloud``. ``queue_depth``: the
+    newest so many clouds are kept and handed out oldest first, as ImageSubscriber's (spec 13.3.1)."""
 
     KIND = "points"
     TRANSPORTS = ("raw", "compressed", "shm", "cuda")
@@ -401,7 +402,7 @@ class PointCloudSubscriber(Subscription):
 
     def __init__(self, session, base: str, transport: str = AUTO, copy: bool = True,
                  local: str = "auto", max_hz: float | None = None, device=None, remote: str = "auto",
-                 strict_hash: bool | None = None):
+                 strict_hash: bool | None = None, queue_depth: int = 1):
         if remote not in ("auto",) + self.REMOTE:
             raise ValueError(f"remote {remote!r}: one of auto, {', '.join(self.REMOTE)}")
         if ros.is_topic(base) and transport == "compressed":
@@ -411,7 +412,7 @@ class PointCloudSubscriber(Subscription):
         self._rays_cond = threading.Condition()
         self._rays_reader = None
         super().__init__(session, base, transport, local, "raw" if self._remote_auto else remote, copy, max_hz,
-                         device, strict_hash)
+                         device, strict_hash, queue_depth)
 
     def form_of(self, transport: str) -> tuple[str, str, str]:
         cloud = self.base if self.ros_topic else topics.cloud(self.base)

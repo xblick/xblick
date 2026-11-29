@@ -611,8 +611,10 @@ class _Latest:
       window;
     * frames are lost when the new route is ahead of the old one (those the old one had still to bring)."""
 
-    def __init__(self, keep: int = 0, on_put=None):
+    def __init__(self, keep: int = 0, on_put=None, depth: int = 1):
         self._cond = threading.Condition()
+        # a reader's queue (spec 13.3.1): the newest ``depth`` samples, handed out oldest first; None for depth 1
+        self.queue = ros.SampleQueue(depth) if depth > 1 else None
         self._sample = None
         self._new = False
         self.received = 0
@@ -678,7 +680,11 @@ class _Latest:
                 # newer than the frames of the old route, or a restart: none of its later samples is one of them
                 self._compare_until = None
             self._newest_stamp = stamp
-            if self._new and self.recent is None:
+            if self.queue is not None:
+                dropped = self.queue.put(item)
+                if self.recent is None:  # with keep a pushed-out sample stays in recent (C++: keep == 0)
+                    self.overwritten += dropped
+            elif self._new and self.recent is None:
                 self.overwritten += 1
             self._sample, self._new = item, True
             self.received += 1
@@ -694,6 +700,10 @@ class _Latest:
                 self._cond.wait_for(lambda: self._new, timeout=timeout)
             if self._sample is None or (consume and not self._new):
                 return None
+            if consume and self.queue is not None:  # the oldest queued; latest(consume=False) is the newest
+                item = self.queue.take()
+                self._new = bool(self.queue)
+                return item
             if consume:
                 self._new = False
             return self._sample
@@ -987,8 +997,9 @@ class Subscription:
     STOCK_ORDER: tuple = ()  # the byte forms auto takes from stock publishers, in this order
 
     def __init__(self, session, base: str, transport: str, local: str, remote: str, copy: bool,
-                 max_hz: float | None = None, device=None, strict_hash: bool | None = None):
+                 max_hz: float | None = None, device=None, strict_hash: bool | None = None, queue_depth: int = 1):
         taking_part = ros.of(session)
+        self.queue_depth = ros.check_queue_depth(queue_depth, base)
         if transport in REMOVED_TRANSPORTS:
             raise ValueError(f"transport {transport!r}: removed in xblick 0.6, where every publisher is on ROS's "
                              f"keys; {REMOVED_TRANSPORTS[transport]} reads the same topic")
@@ -1035,7 +1046,7 @@ class Subscription:
         self._rings = {}  # transport -> (name, reader)
         self._gone: set[str] = set()  # rings of notes that could not be opened (their publisher stopped)
         self._other_pc_said = False
-        self._latest = _Latest()
+        self._latest = _Latest(depth=self.queue_depth)
         self._using: tuple[str, str] | None = None  # (transport, gpu of its CUDA ring) of the reader in use
         self._route = 0  # the readers declared so far (numbers the routes of _Latest)
         self._recheck = threading.Event()  # a publisher came or went: choose again
@@ -1127,7 +1138,8 @@ class Subscription:
 
             self._subscriber = self._ros.node.subscriber(
                 topic, type_name, offer,
-                cuda_device=self._ros_cuda_device(type_name, form), form=form, strict_hash=self.strict_hash)
+                qos=ros.stream_qos(self.queue_depth), cuda_device=self._ros_cuda_device(type_name, form), form=form,
+                strict_hash=self.strict_hash)
             self.transport, self._using = transport, (transport, gpu)
             self._chosen.set()
         self._used(transport)
@@ -1540,7 +1552,9 @@ class ImageSubscriber(Subscription):
     ``Frame.is_valid()`` after using one. With ``camera_info=True`` the stream's CameraInfo is received as well
     (``camera_info``: the newest one); a ROS topic (``/cam/info``) as ``camera_info`` reads that one. ``max_hz``: at
     most so many frames a second, the newest (Subscription). ``strict_hash``: stop at a sample of another type hash
-    (spec 12; default: the session's ``--strict-hash``)."""
+    (spec 12; default: the session's ``--strict-hash``). ``queue_depth``: the newest so many frames are kept and
+    ``latest`` hands them out oldest first, those pushed out counted in ``overwritten``; its token states the depth
+    (spec 13.3.1). The default 1 keeps the newest frame only."""
 
     KIND = "image"
     TRANSPORTS = TRANSPORTS
@@ -1550,14 +1564,14 @@ class ImageSubscriber(Subscription):
 
     def __init__(self, session, base: str, transport: str = "compressed",
                  camera_info: bool | str = False, copy: bool = True, remote: str = "compressed", local: str = "auto",
-                 max_hz: float | None = None, device=None, strict_hash: bool | None = None):
+                 max_hz: float | None = None, device=None, strict_hash: bool | None = None, queue_depth: int = 1):
         if isinstance(camera_info, str):
             ros.check_ros_name(camera_info, "camera_info topic")
         self._info_latest = _Latest() if camera_info else None
         self._info_named = camera_info if isinstance(camera_info, str) else None
         self._info_subscriber = None
         self._info_hinted = False
-        super().__init__(session, base, transport, local, remote, copy, max_hz, device, strict_hash)
+        super().__init__(session, base, transport, local, remote, copy, max_hz, device, strict_hash, queue_depth)
         if camera_info:
             latest = self._info_latest
             self._info_subscriber = self._ros.node.subscriber(

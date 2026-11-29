@@ -480,6 +480,37 @@ def _publisher_on_another_host(session, monkeypatch, **options):
         return CameraPublisher(session, BASE, encoding="rgb8", frame_id="cam", source="source", **options)
 
 
+@pytest.mark.parametrize("transport", ["raw", "shm"])
+def test_a_queue_depth_hands_out_the_newest_frames_oldest_first(sessions, transport):  # noqa: F811
+    """Spec 13.3.1: a reader with queue_depth 3 keeps the newest three frames and hands them out oldest first, the
+    pushed-out ones counted in ``overwritten``; its token states the depth. The default 1 keeps the newest only, as
+    before."""
+    a, b = sessions
+    publisher = CameraPublisher(a, BASE, encoding="rgb8", frame_id="cam", codec=None)
+    queued = ImageSubscriber(b, BASE, transport=transport, queue_depth=3)
+    newest = ImageSubscriber(b, BASE, transport=transport)
+    wait_until(lambda: publisher.subscribed and publisher._raw.matched == (transport == "raw"))
+    time.sleep(0.3)  # both readers matched
+    for i in range(1, 6):
+        publisher.publish(pattern(i), stamp_ns=i)
+    wait_until(lambda: queued.received == 5 and newest.received == 5)
+    assert [queued.latest().stamp_ns for _ in range(3)] == [3, 4, 5] and queued.latest() is None
+    assert queued.overwritten == 2
+    assert newest.latest().stamp_ns == 5 and newest.latest() is None and newest.overwritten == 4
+    publisher.publish(pattern(6), stamp_ns=6)
+    frame = queued.latest(timeout=5.0)
+    assert frame is not None and frame.stamp_ns == 6
+    np.testing.assert_array_equal(frame.image, pattern(6))
+    image_raw = ros.mangle(topics.image_raw(BASE))
+    tokens = [str(r.ok.key_expr) for r in replies(a, "@ros2_lv/**", 1.0, liveliness=True) if r.ok is not None]
+    readers = [t for t in tokens if "/MS/" in t and f"/{image_raw}/" in t]
+    assert sum("/::,3:,:,:,," in t for t in readers) == 1 and sum("/::,1:,:,:,," in t for t in readers) == 1, readers
+    with pytest.raises(ros.RosError, match="queue_depth"):
+        ImageSubscriber(b, BASE, transport=transport, queue_depth=0)
+    for p in (queued, newest, publisher):
+        p.close()
+
+
 def test_ring_keys_name_their_host(sessions, monkeypatch):  # noqa: F811
     """A ring's descriptors go to the readers of its host only: a publisher on another host and one here offer the
     host ring of one stream side by side, and a reader here gets only the frames of the ring here."""
