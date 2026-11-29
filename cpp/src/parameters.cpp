@@ -1658,6 +1658,7 @@ namespace xblick
             std::size_t others = 0;
             bool unanswered = false;
             bool confirmed = false;
+            std::vector<std::string> plain_errors;
             for (const auto& reply : ask_once(session_, selector, timeout, request, to, attach(service)))
             {
                 if (not reply.is_ok())
@@ -1676,12 +1677,24 @@ namespace xblick
                     }
                     else
                     {
-                        throw ParameterError(reply.get_err().get_payload().as_string());
+                        plain_errors.push_back(reply.get_err().get_payload().as_string());
                     }
                     continue;
                 }
                 confirmed = checked(reply, to);
                 ok.push_back(reply.get_ok().get_payload().as_vector());
+            }
+            // the successes first: an error of another node must not hide that one executed it (a caller would retry)
+            if (not plain_errors.empty() and not ok.empty())
+            {
+                throw SeveralExecuted(key + ": sent, and " + std::to_string(ok.size() + plain_errors.size()) +
+                                      " nodes answered: " + std::to_string(ok.size()) + " executed it, " +
+                                      std::to_string(plain_errors.size()) + " answered with an error (" +
+                                      plain_errors.front() + "); not sent again (one key, one node)");
+            }
+            if (not plain_errors.empty())
+            {
+                throw ParameterError(plain_errors.front());
             }
             const std::string ms = std::to_string(timeout_ms_);
             const std::string refused_by_others =

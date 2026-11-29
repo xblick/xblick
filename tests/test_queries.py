@@ -845,11 +845,18 @@ def test_a_command_reaches_every_queryable_of_its_key():
         "cpp/src/parameters.cpp": {
             "options.complete = true;  // as ros::Service: ROS clients query with target ALL_COMPLETE": 1},
         # C++ test_ros.cpp: listed() asks list_parameters as a ROS client does, on a key of ros::data_key
-        "cpp/tests/test_ros.cpp": {"options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // as ROS clients ask": 1},
+        # and command_service_refuses_plain_requests() serves and asks a ROS service (torque_step) the same way
+        # command_on_our_key(): a queryable that is not complete on a key of ours, as a recorder's control
+        "cpp/tests/test_ros.cpp": {"options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // as ROS clients ask": 2,
+                                   '// complete, as xblick/<domain>/<name>/control is; a querier with Z_QUERY_TARGET_ALL_COMPLETE would never match it': 1, 'options.complete = false;': 1,
+                                   "qoptions.complete = true;  // a ROS service (ros::data_key), as ros::Service": 1},
         # C++ replies() with ROS's attachment (camera.hpp): a ROS service's request, as ros.RosClient's
         "cpp/src/camera.cpp": {
             "options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // a ROS service call (rule 9.5): every complete queryable":
-            1}}
+            1,
+            # wait_reached: the match with the target the call is sent with (a command on a key of ours: the default)
+            "options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // the match of a ROS service call, as it is sent": 1,
+            '// (rule 9.5), which reaches complete queryables only (Z_QUERY_TARGET_ALL_COMPLETE); a key of ours (a command': 1}}
     found, allowed = [], {}
     for f in files:
         name = str(f.relative_to(root))
@@ -1584,6 +1591,26 @@ def test_a_command_service_refuses_a_request_without_our_object(network, attachm
         assert robot.executed == [] and robot.refused == [zs.INVALID_COMMAND]
     finally:
         robot.close()
+
+
+def test_an_error_beside_a_success_does_not_hide_that_a_node_executed(network):
+    """Two nodes on one key: one executes, the other answers with an error. The caller learns that a node executed
+    it (SeveralExecuted, not sent again); a plain RuntimeError made it look refused, and a caller would retry."""
+    key = f"xblick/{DOMAIN}/twice/control"
+    second = network.second_server()
+    queryables = [network.server.declare_queryable(key, lambda q: q.reply(key, b"done")),
+                  second.declare_queryable(key, lambda q: q.reply_err("it broke"))]
+    # declared last on each session: a session that reaches both knows their control queryables too
+    for server, name in ((network.server, "twice known"), (second, "second twice known")):
+        network.serve("t/twice_known", server=server, name=name)
+    try:
+        with network.new_node() as s:
+            knows_all(s, "t/twice_known", 2)
+            with pytest.raises(SeveralExecuted, match="1 executed it, 1 answered with an error \\(it broke\\)"):
+                command(s, key, 2.0)
+    finally:
+        for q in queryables:
+            q.undeclare()
 
 
 def test_the_declarations_thread_ends_before_its_queryable_goes(network):

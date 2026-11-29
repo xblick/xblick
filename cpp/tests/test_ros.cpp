@@ -287,7 +287,7 @@ namespace
         const std::string key = ros::data_key(kDomain, "/plain_cmd/torque_step", type, ros::hash_of(type));
         std::atomic<int> executed{0};
         zenoh::Session::QueryableOptions qoptions;
-        qoptions.complete = true;
+        qoptions.complete = true;  // a ROS service (ros::data_key), as ros::Service
         auto queryable = session.declare_queryable(
             zenoh::KeyExpr(key),
             [&](const zenoh::Query& query) {
@@ -308,7 +308,7 @@ namespace
         {
             auto answers = std::make_shared<Answers<std::string>>();
             zenoh::Session::GetOptions options;
-            options.target = Z_QUERY_TARGET_ALL_COMPLETE;
+            options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // as ROS clients ask
             options.consolidation = zenoh::QueryConsolidation(Z_CONSOLIDATION_MODE_NONE);
             if (with_head)
             {

@@ -900,14 +900,18 @@ def ask_once(session: zenoh.Session, selector: str, timeout: float, to: CommandT
         raise ValueError("a command to a target carries its own attachment (its node and deadline)")
     end = time.monotonic() + timeout
     name = ros_client.topic if ros_client is not None else selector
-    querier = session.declare_querier(selector)
+    # the match is looked for with the target the query is sent with: a ROS service's request reaches complete
+    # queryables only (the client's own querier, as C++'s wait_reached), a command on a key of ours any queryable
+    querier = session.declare_querier(selector) if ros_client is None else None
+    reached = (lambda: ros_client.matched) if ros_client is not None else lambda: querier.matching_status.matching
     try:
-        while not querier.matching_status.matching:
+        while not reached():
             if time.monotonic() >= end:
                 raise NotReached(f"not sent: no node serves {name} (none became known within {timeout:g} s)")
             time.sleep(0.01)
     finally:
-        querier.undeclare()
+        if querier is not None:
+            querier.undeclare()
     tail = None
     if to is not None:  # taken last: the deadline is never later than the time Zenoh ends the query
         tail = json.dumps({COMMAND_FIELD: COMMAND_VERSION, "node": to.node, "deadline_ns": to.deadline_ns(timeout)},
@@ -949,6 +953,10 @@ def command(session: zenoh.Session, selector: str, timeout: float, to: CommandTa
     selector = ros_client.topic if ros_client is not None else selector  # what the messages name
     errors = [r for r in answers if r.err is not None and not timed_out(r)]
     plain = [r.err.payload.to_string() for r in errors if _schema(r) not in (EXPIRED, NOT_TARGET)]
+    executed = sum(1 for r in answers if r.ok is not None)
+    if plain and executed:  # a node executed it: an error of another must not hide that (the caller would retry)
+        raise SeveralExecuted(f"{selector}: sent, and {executed + len(plain)} nodes answered: {executed} executed it, "
+                              f"{len(plain)} answered with an error ({plain[0]}); not sent again (one key, one node)")
     if plain:
         raise RuntimeError(plain[0])
     expired = [r.err.payload.to_string() for r in errors if _schema(r) == EXPIRED]

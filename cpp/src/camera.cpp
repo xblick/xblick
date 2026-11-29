@@ -1312,7 +1312,7 @@ namespace xblick
             zenoh::Session::QuerierOptions options;
             if (ros_service)
             {
-                options.target = Z_QUERY_TARGET_ALL_COMPLETE;
+                options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // the match of a ROS service call, as it is sent
             }
             zenoh::Querier querier = session.declare_querier(zenoh::KeyExpr(selector), std::move(options));
             while (not querier.get_matching_status().matching)
