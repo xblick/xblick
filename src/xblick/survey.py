@@ -560,6 +560,36 @@ def _admin_key(key: str, kind: str) -> tuple[str, str]:
     return zid, declared
 
 
+class LivelinessTokens:
+    """The keys of every liveliness token alive, followed as they come and go: two liveliness subscribers with
+    history (``**`` and ``@ros2_lv/**``, as ``liveliness_tokens``), as ros.Graph follows ROS's graph. For a caller that
+    asks again and again (the terminal interface's discovery): a fixed wait for the replies of a query can end before
+    they arrive on a loaded PC, and the tokens then were missing from that round."""
+
+    def __init__(self, session: zenoh.Session):
+        self._lock = threading.Lock()
+        self._keys: set[str] = set()
+        self._subscribers = [session.liveliness().declare_subscriber(expr, self._on_token, history=True)
+                             for expr in ("**", f"{ros.ADMIN_SPACE}/**")]
+
+    def _on_token(self, sample: zenoh.Sample):
+        key = str(sample.key_expr)
+        with self._lock:
+            if sample.kind == zenoh.SampleKind.PUT:
+                self._keys.add(key)
+            else:
+                self._keys.discard(key)
+
+    def keys(self) -> list[str]:
+        with self._lock:
+            return sorted(self._keys)
+
+    def close(self):
+        subscribers, self._subscribers = self._subscribers, []
+        for subscriber in subscribers:
+            subscriber.undeclare()
+
+
 def liveliness_tokens(session: zenoh.Session, timeout: float = 1.0) -> list[str]:
     """The keys of every liveliness token alive (Zenoh's liveliness; sorted): ours and ROS's (``@ros2_lv/...``,
     which ``**`` does not match: a chunk that starts with ``@`` is matched only by name)."""

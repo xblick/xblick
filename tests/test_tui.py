@@ -283,6 +283,27 @@ def kinect_network() -> tuple[list, survey.Network]:
     return streams, network
 
 
+def test_the_discovery_follows_the_liveliness_tokens():
+    """survey.LivelinessTokens: the tokens alive, ours and ROS's (@ros2_lv), those there before it and those that come
+    later, followed by liveliness subscribers with history (the discovery's rounds missed tokens whose replies came
+    after a fixed 0.5 s query on a loaded PC); a token that goes is gone from it."""
+    port = free_port()
+    with open_session(listen=[f"tcp/127.0.0.1:{port}"]) as a, open_session(connect=[f"tcp/127.0.0.1:{port}"]) as b:
+        early = a.liveliness().declare_token("xblick/0/t/tokens/early")
+        time.sleep(0.3)
+        tokens = survey.LivelinessTokens(b)
+        try:
+            wait_until(lambda: "xblick/0/t/tokens/early" in tokens.keys())
+            late = a.liveliness().declare_token("xblick/0/t/tokens/late")
+            wait_until(lambda: "xblick/0/t/tokens/late" in tokens.keys())
+            assert any(k.startswith("@ros2_lv/") and str(a.info.zid()) in k for k in tokens.keys())  # a's node
+            early.undeclare()
+            wait_until(lambda: "xblick/0/t/tokens/early" not in tokens.keys())
+            late.undeclare()
+        finally:
+            tokens.close()
+
+
 def test_a_camera_has_the_entry_of_its_own_path():
     """Every camera with something its transforms place has a "tf (path)" entry, ``<camera>/tf``: its poses in the
     world from ROS's /tf, which the bridge reads for that camera only (rerun_bridge.camera_path); as an argument of

@@ -1050,36 +1050,44 @@ class XblickApp(App):
         worker = get_current_worker()
         missing_since: dict[str, float] = {}  # peers the admin space shows and this peer has no link to, since when
         listed: dict[tuple[str, str], bool] = {}  # (node, its session) -> whether it has parameters (asked once)
-        while not worker.is_cancelled:
-            started = time.monotonic()
-            try:
-                found = Discovery(survey.query_network(session, 1.0), find_streams(session, "", 1.0),
-                                  survey.liveliness_tokens(session, 0.5), statuses(session, 0.5))
-                found.network.programs, found.program_errors = declaration.query(session, 0.5)
-                found.origins = sorted(str(z) for z in session.info.routers_zid())
-                found.unreachable = self._unreachable(session, found.network, missing_since)
-                found.drawn_over = self._rerun_drawn_over(session)
-                found.served = self._with_parameters(session, served_nodes(session, found.tokens), listed)
-                if getattr(session, "ros", None) is not None:  # its graph made at the first look, filled after
-                    graph = session.ros.graph
-                    found.ros_cameras = ros.camera_streams(graph)
-                    found.ros_publishers = [t for t in graph.publishers() if t.type_name in ros.CAMERA_TYPES
-                                            and not graph.by_xblick(t.zid)]
-                found.took_s = time.monotonic() - started
-            except Exception as error:  # noqa: BLE001 - shown; discovery goes on
+        # followed as they come and go: a query of 0.5 s each round missed tokens on a loaded PC
+        tokens = survey.LivelinessTokens(session)
+        try:
+            while not worker.is_cancelled:
+                started = time.monotonic()
+                try:
+                    found = Discovery(survey.query_network(session, 1.0), find_streams(session, "", 1.0),
+                                      tokens.keys(), statuses(session, 0.5))
+                    found.network.programs, found.program_errors = declaration.query(session, 0.5)
+                    found.origins = sorted(str(z) for z in session.info.routers_zid())
+                    found.unreachable = self._unreachable(session, found.network, missing_since)
+                    found.drawn_over = self._rerun_drawn_over(session)
+                    found.served = self._with_parameters(session, served_nodes(session, found.tokens), listed)
+                    if getattr(session, "ros", None) is not None:  # its graph made at the first look, filled after
+                        graph = session.ros.graph
+                        found.ros_cameras = ros.camera_streams(graph)
+                        found.ros_publishers = [t for t in graph.publishers() if t.type_name in ros.CAMERA_TYPES
+                                                and not graph.by_xblick(t.zid)]
+                    found.took_s = time.monotonic() - started
+                except Exception as error:  # noqa: BLE001 - shown; discovery goes on
+                    if worker.is_cancelled:
+                        return
+                    found = Discovery(error=f"{type(error).__name__}: {error}")
                 if worker.is_cancelled:
                     return
-                found = Discovery(error=f"{type(error).__name__}: {error}")
-            if worker.is_cancelled:
-                return
+                try:
+                    self.call_from_thread(self._discovered, generation, found)
+                except RuntimeError:  # the app has ended
+                    return
+                while (not worker.is_cancelled and time.monotonic() - started < self.discover_every
+                       and not self._discover_now.is_set()):
+                    time.sleep(0.05)
+                self._discover_now.clear()
+        finally:
             try:
-                self.call_from_thread(self._discovered, generation, found)
-            except RuntimeError:  # the app has ended
-                return
-            while (not worker.is_cancelled and time.monotonic() - started < self.discover_every
-                   and not self._discover_now.is_set()):
-                time.sleep(0.05)
-            self._discover_now.clear()
+                tokens.close()
+            except zenoh.ZError:  # the session closed with the app
+                pass
 
     @staticmethod
     def _with_parameters(session: zenoh.Session, served: dict[str, str], listed: dict) -> set[str]:
