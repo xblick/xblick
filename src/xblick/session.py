@@ -833,8 +833,8 @@ def ask_once(session: zenoh.Session, selector: str, timeout: float, to: CommandT
 
     Once per queryable: two queryables on the key (two nodes, two bridges) both get it and both may execute it. This
     holds because Zenoh's default query target (BestMatching) reaches every matching queryable while none is declared
-    complete, and no Durchblick queryable on our keys is (tests/test_queries.py pins both). The ROS 2 services of a
-    session with ``--ros`` (ros.py) are complete, as rmw_zenoh's, and a ROS request goes with target ALL_COMPLETE; their
+    complete, and no Durchblick queryable on our keys is (tests/test_queries.py pins both). The ROS 2 services
+    (ros.py) are complete, as rmw_zenoh's, and a ROS request goes with target ALL_COMPLETE; their
     keys start with the ROS domain id and never match one of ours. The
     callers check first, as far as the protocol lets them, that one node serves the key (``count``): a best-effort
     check that catches two nodes that both answer a read, not a guarantee.
