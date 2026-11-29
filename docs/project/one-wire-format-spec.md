@@ -537,8 +537,8 @@ This is `RosService` and `RosClient` of today. Our caller counts the nodes of a 
 | `<world>/tf` | `/tf` | `tf2_msgs/msg/TFMessage` |
 | `<world>/clock` | `/<world>/clock` | `rosgraph_msgs/msg/Clock` |
 | `<world>/events` | own key `<world>/events` | JSON |
-| `<robot>/command/joints` | unchanged, a command key of 0.5 (section 9.9) | `sensor_msgs/msg/JointState` |
-| `<robot>/command/tf` | unchanged, a command key of 0.5 (section 9.9) | `tf2_msgs/msg/TFMessage` |
+| `<robot>/command/joints` | `/<robot>/command/joints`, strict (section 9.9) | `sensor_msgs/msg/JointState` |
+| `<robot>/command/tf` | `/<robot>/command/tf`, strict (section 9.9) | `tf2_msgs/msg/TFMessage` |
 
 **Decided 2026-11-29:** the clock stays a topic per world, `/<world>/clock`. `--ros-clock KEY` stays. A program
 with `--ros-clock <world>/clock` also sends that clock on ROS's global `/clock`, with the same payload and its own
@@ -548,7 +548,7 @@ publisher entity.
 
 | Key of 0.5 | Topic or service of 0.6 | Type |
 | --- | --- | --- |
-| `<ctl>/command` | unchanged, a command key of 0.5 (section 9.9) | `moveit_msgs/msg/RobotState` |
+| `<ctl>/command` | `/<ctl>/command`, strict (section 9.9) | `moveit_msgs/msg/RobotState` |
 | `<ctl>/status` | `/<ctl>/status` | `diagnostic_msgs/msg/DiagnosticArray` |
 | `<ctl>/joint_states` | `/<ctl>/joint_states` | `sensor_msgs/msg/JointState` |
 | `<ctl>/tf` | `/<ctl>/tf` | `tf2_msgs/msg/TFMessage` |
@@ -556,35 +556,28 @@ publisher entity.
 | `<ctl>/record` | `/<ctl>/record` | `std_msgs/msg/Float64MultiArray` |
 | `<ctl>/diagnostics` | `/diagnostics`, `hardware_id` = `<ctl>` | `diagnostic_msgs/msg/DiagnosticArray` |
 | `<ctl>/hands/joint_states` | `/<ctl>/hands/joint_states` | `sensor_msgs/msg/JointState` |
-| `<ctl>/torque_step`, queryable | unchanged, a control key of 0.5 (section 9.9) | `xblick_msgs/srv/TorqueStep` |
-| `<robot>/controller_manager/<service>`, queryables | unchanged, control keys of 0.5 (section 9.9) | `controller_manager_msgs/srv/*`, `xblick_msgs/srv/*` |
+| `<ctl>/torque_step`, queryable | `/<ctl>/torque_step`, a ROS service (section 9.9) | `xblick_msgs/srv/TorqueStep` |
+| `<robot>/controller_manager/<service>`, queryables | `/<robot>/controller_manager/<service>`, ROS services (section 9.9) | `controller_manager_msgs/srv/*`, `xblick_msgs/srv/*` |
 
 **Choice of the spec:** `<ctl>/tf` stays a topic of its own. Its frames `<tcp>/measured`, `<tcp>/reference` and
 `<tcp>/target` describe one control cycle, and on `/tf` they would clash with the robot's frames.
 
-### 9.9 Command and control keys
+### 9.9 Command and control topics
 
-TODO (David): this question is open. 0.5 never sends a key with a part `command` to ROS (`ros.commanding`,
-`test_command_keys_never_go_to_ros`). With one wire format these topics would be on ROS's keys, and any node of the
-domain could publish on them. The strict hash check (section 12) does not keep a stock node with the right type
-from sending commands.
+**Decided 2026-11-29:** command and control topics and services that have a message type are ROS topics and
+services in the format of section 3, as every other topic. The rule of 0.5 that a command key never goes to ROS
+(`test_command_keys_never_go_to_ros`) ends. These are `/<ctl>/command`, `/<robot>/command/joints`,
+`/<robot>/command/tf`, the service `/<ctl>/torque_step` and the services `/<robot>/controller_manager/<service>`.
 
-Until David answers, these rules hold:
-
-1. Every command and control key stays where 0.5 has it, with the payload, the Zenoh encoding and the JSON
-   attachment of 0.5. It is a key of ours, never a ROS key, and it has no domain. These are `<ctl>/command`,
-   `<robot>/command/joints`, `<robot>/command/tf`, `<ctl>/torque_step` and the queryables
-   `<robot>/controller_manager/<service>`.
-2. No ROS token announces them, and no publication goes to a ROS key for them.
-3. One function decides it in each language (`ros.commanding` in Python), so that a later answer changes one place.
-
-### 9.8 Other keys
-
-| Key of 0.5 | Place in 0.6 |
-| --- | --- |
-| `<key>/sent`, queryable of a blocking publisher | own key `xblick/<domain>/<topic without the leading />/sent` |
-| `xblick/sessions/<zid>/program`, token and queryable | own key `xblick/<domain>/sessions/<zid>/program` |
-| `xblick/<name>/control`, `xblick/<name>/status` of the record and play node | own keys `xblick/<domain>/<name>/control` and `xblick/<domain>/<name>/status` |
+1. A reader of a command topic is always strict on the type hash (rule 12.8).
+2. The checks of 0.5 on a command stay as they are. A command service reads node and deadline from our object after
+   the 33 bytes (rule 5.2.4) and replies with the reply object (rule 5.2.5).
+3. A command sample or request without our object after the 33 bytes, as a stock node or `ros2 topic pub` sends it,
+   is refused with one line. For a service, the refusal is an error reply. TODO (David): this refusal holds until
+   David decides otherwise. One function decides it in each language (`ros.accepts_plain_command` in Python), so that
+   a later decision changes one place.
+4. JSON keys without a message type, such as statuses and the control of playback, stay on our own keys
+   (section 11).
 
 ## 10. RVL depth
 
@@ -606,7 +599,7 @@ Until David answers, these rules hold:
    on two ROS domains then do not see each other's records and statuses. A key of 0.5 that starts with `xblick/`
    takes `xblick/<domain>/` in place of `xblick/`. Every other key of ours of 0.5 takes `xblick/<domain>/` before it.
 2. Our own keys have no type hash. A program reads and writes them as in 0.5, the prefix aside.
-3. The command and control keys of section 9.9 are no keys of this section. They stay as in 0.5, without a prefix.
+3. JSON keys without a message type, such as statuses and the control of playback, are keys of this section.
 
 | Key | Kind | Content |
 | --- | --- | --- |
@@ -642,10 +635,11 @@ The rings keep their names of 0.5 (`random_name` in `cpp/src/ring.cpp`). A host 
 7. The strict option: `strict_hash=True` on every subscriber in Python, `SubscriberOptions::strict_hash` in C++,
    and `--strict-hash` on the command line, which sets it for every reader of the program. **Choice of the spec:**
    the names are proposals.
-8. A reader of a command topic is always strict. A command topic has a part `command` (`ros.commanding`). While
-   section 9.9 keeps the command keys of 0.5, no command topic exists on ROS's keys, and the rule applies to none.
+8. A reader of a command topic is always strict. A command topic has a part `command` (`ros.commanding`):
+   `/<ctl>/command`, `/<robot>/command/joints` and `/<robot>/command/tf` (section 9.9).
 9. Services and clients use the exact key. A different hash reaches nothing. This holds for every service,
-   among them the commands `set_parameters` and `set_parameters_atomically`.
+   among them the commands `set_parameters`, `set_parameters_atomically`, `torque_step`, `switch_controller`,
+   `unload_controller` and `create_controller`.
 10. A stock subscriber subscribes to the exact key. It gets nothing from a publisher with another hash.
 
 ## 13. QoS
@@ -746,12 +740,11 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
 | `<camera>/diagnostics`, `<ctl>/diagnostics` | `/diagnostics`, `hardware_id` set to `<camera>` or `<ctl>` where it is empty | `diagnostic_msgs/msg/DiagnosticArray` |
 | `<world>/clock` | `/<world>/clock` | `rosgraph_msgs/msg/Clock` |
 | `<world>/events`, JSON | own key `<world>/events` | JSON |
-| a command key of section 9.9 | the same key, as in 0.5 | its encoding of 0.5 |
 | any other key `X` with encoding `application/cdr;<type>` | `/X` | `<type>` |
 | a channel without a Zenoh key (a ROS camera, `ros2 bag record`) | its topic as it is | its schema |
 
 1. A channel whose key is no ROS name (rule 2.1) is not played. `xblick play` writes one warning line for it.
-2. A channel of a command key plays only with `--keys` naming it, as in 0.5. It goes to its key of 0.5 (section 9.9).
+2. A channel of a command topic plays only with `--keys` naming it, as in 0.5.
 3. The player answers `<base>/info` from the channel's info record and sets `v` to 5.
 4. **Choice of the spec:** a recording of 0.6 names each typed channel by its topic, with its schema and no Zenoh
    key in the metadata. A JSON channel keeps its Zenoh key. `xblick play` tells the two versions apart by the
@@ -835,6 +828,5 @@ liveliness tokens, and the other side reads them. Both directions are tests of t
 - The three tests that the design note's section 4 names are still open. The source of 0.10.8 answers the third
   one: a stock buffer-type publisher with no subscriber token puts nothing (section 6.3).
 - The relay and the bridge to a robot's software are not part of this page.
-- The command and control keys wait for David's answer (section 9.9).
 - A container that shares the kernel shares the PC id. A reader in such a container takes the ring, and it needs
   the publisher's `/dev/shm`, as in 0.5.
