@@ -127,6 +127,9 @@ class ParametersPane(Vertical):
         self.descriptors: list[ParameterDescriptor] = []
         self.values: dict[str, ParameterValue] = {}
         self._updating = False  # a value shown from an event: no change to send
+        # field -> the value last shown from the node (a Checkbox's bool, a Select's text): a Changed message of
+        # that value is the widget's echo of _show, never the user's, whenever Textual delivers it
+        self._shown: dict[int, object] = {}
         self._generation = 0
         self._open_timer = None  # a highlighted node opens after a moment (moving through the list opens none)
         self._build_lock = asyncio.Lock()
@@ -246,6 +249,7 @@ class ParametersPane(Vertical):
             if generation != self._generation:
                 return
             self.descriptors = descriptors
+            self._shown = {}  # the fields of another node
             self.values = {d.name: v for d, v in zip(descriptors, values)}
             await self._mount_form(form, descriptors, values)
 
@@ -342,12 +346,13 @@ class ParametersPane(Vertical):
 
     def on_checkbox_changed(self, event: Checkbox.Changed):
         i = self._index(event.checkbox)
-        if i is not None and not self._updating:
+        if i is not None and not self._updating and event.value != self._shown.get(i):
             self._submit(i, event.value)
 
     def on_select_changed(self, event: Select.Changed):
         i = self._index(event.select)
-        if i is not None and not self._updating and event.value is not Select.BLANK:
+        if i is not None and not self._updating and event.value is not Select.BLANK and \
+                event.value != self._shown.get(i):
             self._submit(i, event.value)
 
     def _submit(self, i: int, given):
@@ -407,9 +412,9 @@ class ParametersPane(Vertical):
         self._updating = True
         try:
             if isinstance(widget, Checkbox):
-                widget.value = bool(value.value())
+                widget.value = self._shown[i] = bool(value.value())
             elif isinstance(widget, Select):
-                widget.value = parameters.text(value.value())
+                widget.value = self._shown[i] = parameters.text(value.value())
             else:
                 widget.value = value.value() if value.type == T.STRING else parameters.text(value.value())
         finally:

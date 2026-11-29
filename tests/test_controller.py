@@ -127,12 +127,32 @@ def test_stale_and_frameless_commands_are_refused(sessions):
         p.close()
 
 
-def put_command(session, robot, controller, payload: bytes, type_hash: str, gid: bytes = bytes(16)):
-    """A command sample put by hand on the controller's topic, with ROS's 33 bytes and our object."""
+def put_command(session, robot, controller, payload: bytes, type_hash: str, gid: bytes = bytes(16),
+                tail: dict | bytes | None = None):
+    """A command sample put by hand on the controller's topic, with ROS's 33 bytes and ``tail`` (our object)."""
     from xblick import ros
     from xblick.msg import RobotState
     key = ros.data_key(session.ros.domain, topics.controller_command(robot, controller), RobotState.TYPE, type_hash)
-    ros._raw(session).put(key, payload, attachment=ros.encode_attachment(1, time.time_ns(), gid, {"v": 1}))
+    ros._raw(session).put(key, payload, attachment=ros.encode_attachment(1, time.time_ns(), gid,
+                                                                         {"v": 1} if tail is None else tail))
+
+
+@pytest.mark.parametrize("tail", [b"", b'{"x":1}', b'{"v":true}'], ids=["ros only", "another object", "v true"])
+def test_a_command_without_our_object_is_refused(sessions, tail):
+    """A command sample with ROS's 33 bytes only (a stock node, ros2 topic pub), or with a rest that is no object of
+    ours, is refused (spec 9.9.3): on_refused and refused, nothing taken."""
+    from xblick import ros
+    from xblick.controller import command_message
+    from xblick.msg import RobotState
+    a, b = sessions
+    got, refusals = [], []
+    reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
+    time.sleep(0.3)
+    payload = bytes(command_message(Command(time.time_ns(), ROOT, {}, {"j": 0.1})).serialize())
+    put_command(a, "robot", "arms", payload, ros.hash_of(RobotState.TYPE), tail=tail)
+    wait_until(lambda: refusals)
+    assert "without xblick's part of the attachment" in refusals[0] and got == [] and reader.refused == 1
+    reader.close()
 
 
 def test_a_command_publisher_of_another_type_hash_is_refused_and_the_others_taken(sessions):
