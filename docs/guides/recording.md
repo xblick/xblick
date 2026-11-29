@@ -214,8 +214,8 @@ controller follows, so it is a command channel too: `<ctl>/target/joint_states`,
   command channels is refused.
 - `xblick play` binds its answer. Its control key takes a checked `play` request that asks for command channels only
   when the program was started with `--commands` or its question was answered yes. Otherwise the request is refused.
-- The confirmation holds for the whole playback, as with `ros2 bag play`: for the `xblick play` process, or for the
-  `play` request, also across a seek, a loop and a new start after the end.
+- The confirmation holds for the whole playback: for the `xblick play` process, or for the `play` request. It also
+  holds across a seek, a loop and a new start after the end.
 
 Every channel plays as it was recorded, command channels included: the recorded payload at the recorded pace.
 `--rate`, `--loop`, `--key`, the pace and seeks apply to all channels alike. A command channel goes out as a plain
