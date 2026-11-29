@@ -58,7 +58,7 @@ private:
         catch (const rclcpp::exceptions::RCLError& e)  // shut down meanwhile
         {
             // SIGINT's shutdown runs in rclcpp's signal thread: the publish can fail ("error not set") a moment before
-            // ok() turns false (seen once in four runs of 2026-11-29); a failure that is no shutdown still throws
+            // ok() turns false (seen once in four passes of the test on 2026-11-29); a failure that is no shutdown still throws
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             if (rclcpp::ok())
             {
