@@ -16,7 +16,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from xblick import _core
+from xblick import _core, ros
+from xblick.diagnostics import pattern as diagnostics_pattern
 from xblick.camera import CameraPublisher, StaticTransformPublisher
 from xblick.msg import (CameraInfo, DiagnosticArray, Header, Quaternion, Transform, TransformStamped,
                         Vector3)
@@ -43,6 +44,11 @@ ANGLE = np.radians(6.0)
 COLOR_POSE = TransformStamped(Header(frame_id="Depth"), "Color",
                               Transform(Vector3(-0.032, 0.002, 0.004),
                                         Quaternion(np.sin(ANGLE / 2), 0.0, 0.0, np.cos(ANGLE / 2))))
+
+
+def k_statuses(sample) -> list:
+    """The statuses of camera t/k in a sample of ROS's /diagnostics (spec 9.3: the camera in hardware_id)."""
+    return [st for st in DiagnosticArray.deserialize(sample.payload.to_bytes()).status if st.hardware_id == "t/k"]
 
 
 def free_port():
@@ -189,8 +195,8 @@ def test_coloured_cloud(node, cuda_inputs):
     camera = Camera(session, cuda=cuda_inputs)
     proc = node(port, "--color", "t/k/color")
     statuses = []
-    session.declare_subscriber("t/k/diagnostics", lambda s: statuses.extend(
-        DiagnosticArray.deserialize(s.payload.to_bytes()).status))
+    session.declare_subscriber(diagnostics_pattern(session), lambda s: statuses.extend(
+        k_statuses(s)))
     try:
         cuda_sub = PointCloudSubscriber(session, "t/k/points", local="cuda")
         got = first_cloud(cuda_sub)
@@ -223,7 +229,9 @@ def test_the_node_offers_its_cloud_compressed(node):
     camera = Camera(session, cuda=False)
     node(port, "--color", "t/k/color")
     sizes = []
-    session.declare_subscriber("t/k/points/cloud/compressed", lambda s: sizes.append(len(s.payload.to_bytes())))
+    session.declare_subscriber(ros.address_pattern(session, "/t/k/points/cloud/compressed",
+                                                   "xblick_msgs/msg/CompressedPointCloud2"),
+                               lambda s: sizes.append(len(s.payload.to_bytes())))
     try:
         compressed = PointCloudSubscriber(session, "t/k/points", "compressed")
         whole = PointCloudSubscriber(session, "t/k/points", "shm")
@@ -308,8 +316,8 @@ def test_colour_of_another_time_is_not_taken(node):
     camera = Camera(session, cuda=False, color_offset_ns=50_000_000)
     node(port, "--color", "t/k/color", "--max-offset-ms", "10")
     statuses = []
-    session.declare_subscriber("t/k/diagnostics", lambda s: statuses.extend(
-        DiagnosticArray.deserialize(s.payload.to_bytes()).status))
+    session.declare_subscriber(diagnostics_pattern(session), lambda s: statuses.extend(
+        k_statuses(s)))
     try:
         sub = PointCloudSubscriber(session, "t/k/points", "shm")
         end = time.monotonic() + 15
@@ -368,8 +376,8 @@ def test_max_hz(node):
     camera = Camera(session, cuda=False)
     node(port, "--color", "t/k/color", "--max-hz", "5")
     statuses = []
-    session.declare_subscriber("t/k/diagnostics", lambda s: statuses.extend(
-        DiagnosticArray.deserialize(s.payload.to_bytes()).status))
+    session.declare_subscriber(diagnostics_pattern(session), lambda s: statuses.extend(
+        k_statuses(s)))
     try:
         sub = PointCloudSubscriber(session, "t/k/points", "shm")
         first_cloud(sub)
@@ -400,8 +408,8 @@ def test_every_frame_by_default_and_with_none(node):
         camera = Camera(session, cuda=False)
         node(port, *extra)
         statuses = []
-        session.declare_subscriber("t/k/diagnostics", lambda s: statuses.extend(
-            DiagnosticArray.deserialize(s.payload.to_bytes()).status))
+        session.declare_subscriber(diagnostics_pattern(session), lambda s: statuses.extend(
+            k_statuses(s)))
         try:
             first_cloud(PointCloudSubscriber(session, "t/k/points", "shm"))
             end = time.monotonic() + 5
@@ -425,8 +433,8 @@ def test_max_hz_limits_the_pair(node, max_hz, offset_ms):
     camera = Camera(session, cuda=False, color_offset_ns=offset_ms * 1_000_000 or 1)
     node(port, "--color", "t/k/color", "--max-hz", str(max_hz), "--max-offset-ms", "20")
     statuses = []
-    session.declare_subscriber("t/k/diagnostics", lambda s: statuses.extend(
-        s for s in DiagnosticArray.deserialize(s.payload.to_bytes()).status if s.name == "point_cloud"))
+    session.declare_subscriber(diagnostics_pattern(session), lambda s: statuses.extend(
+        st for st in k_statuses(s) if st.name == "point_cloud"))
     try:
         sub = PointCloudSubscriber(session, "t/k/points", "shm")
         first_cloud(sub)
@@ -456,7 +464,7 @@ def test_the_cloud_through_ros(node):
     node(port, "--color", "t/k/color", "--ros", "--ros-domain", "94")
     reader = open_session(connect=[f"127.0.0.1:{port}"], ros_options=RosOptions(94, "py_points"))
     try:
-        sub = PointCloudSubscriber(reader, "t/k/points", "ros")
+        sub = PointCloudSubscriber(reader, "t/k/points", "raw")
         got = first_cloud(sub)
         assert got.seq is None and got.header.frame_id == "Depth" and got.stamp_ns in camera.stamps
         points = got.numpy()
