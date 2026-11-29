@@ -202,8 +202,10 @@ namespace xblick
     // (command_clock_ns() once it returned); empty when the reply has no attachment of a receiver of 0.5.13 (an older
     // one, or one that does not take part: nothing new is sent or checked). The deadline converted with it comes out
     // early by at most the read's round trip, late only by the clocks' rate difference (deadline_ns).
-    // std::runtime_error ("not sent: ...") for an attachment it cannot read.
-    std::optional<CommandTarget> target_of(const zenoh::Reply& reply, std::int64_t answered_ns);
+    // std::runtime_error ("not sent: ...") for an attachment it cannot read. `ros_head`: a ROS service's reply, our
+    // object after ROS's 33 bytes; false on a key of ours, where the attachment is our object alone (Python's
+    // ros_head).
+    std::optional<CommandTarget> target_of(const zenoh::Reply& reply, std::int64_t answered_ns, bool ros_head = true);
 
     // ask_once, the query naming `to` and its deadline, `timeout` from the moment it is sent, on to's clock. A
     // receiver that checks (CommandQuery) and is not that node does not execute it, nor does that node after the
@@ -232,8 +234,8 @@ namespace xblick
     bool not_target(const zenoh::Reply& reply);
 
     // True when a successful reply to a command sent to `to` says that its node checked node and deadline before
-    // executing it; false otherwise (Python's session.checked).
-    bool checked(const zenoh::Reply& reply, const std::optional<CommandTarget>& to);
+    // executing it; false otherwise (Python's session.checked). `ros_head` as target_of's.
+    bool checked(const zenoh::Reply& reply, const std::optional<CommandTarget>& to, bool ros_head = true);
 
     // What a receiver's replies carry (to a command and to the read before it): its session's Zenoh id `zid`
     // (session.get_zid().to_string()), its clock now and what it checked ("node", "deadline"; none for a read).
