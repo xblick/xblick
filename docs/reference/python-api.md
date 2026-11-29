@@ -127,14 +127,14 @@ clouds = db.PointCloudSubscriber(session, "/velodyne_points")
 ```
 
 A name with a leading `/` is a ROS 2 topic as `ros2 topic list` prints it. The subscriber reads it from ROS
-publishers, so the session must take part in ROS 2. The topic can have any name, such as `/image_raw` or
-`/resize/image`. The frames of a ROS topic carry no `seq`, `source` or publish time.
+publishers. The topic can have any name, such as `/image_raw` or `/resize/image`. The frames of a ROS topic carry no `seq`, `source` or publish time.
 
 | `transport` with a ROS topic | Image topic `/T` | Point cloud topic `/T` |
 | --- | --- | --- |
-| `auto` | `/T`. When the publishers offer only `/T/compressed`, that topic. | `/T` |
-| `ros` or `raw` | `/T` (`sensor_msgs/Image`) | `/T` (`sensor_msgs/PointCloud2`) |
+| `auto` | `/T`, else `/T/compressed`, else `/T/compressedDepth`: the first that the publishers offer | `/T` |
+| `raw` | `/T` (`sensor_msgs/Image`) | `/T` (`sensor_msgs/PointCloud2`) |
 | `compressed` | `/T/compressed` (`sensor_msgs/CompressedImage`, image_transport's name) | refused |
+| `compressed_depth` | `/T/compressedDepth` (`sensor_msgs/CompressedImage`, PNG or RVL depth) | refused |
 | `shm` or `cuda` | refused | refused |
 
 With `camera_info=True` the subscriber reads `camera_info` in the namespace of the image topic. This is ROS's
@@ -217,9 +217,14 @@ actions.publish(db.Classification(db.Header(db.Time.from_ns(frame.stamp_ns), "Az
 
 ## Command a robot controller
 
-A robot's controller listens on `<robot>/controller/<instance>/command` and reports below
-`<robot>/controller/<instance>`. A simulation can take the controller's place with the same keys, so a client needs
-no special case. The [topic reference](topics.md#controller) lists the keys and the messages.
+A robot's controller listens on the topic `/<robot>/controller/<instance>/command` and reports below
+`/<robot>/controller/<instance>`. A simulation can take the controller's place with the same topics, so a client
+needs no special case. The [topic reference](topics.md#controller) lists the topics and the messages.
+
+A reader of a command topic stops at a sample of another type hash. It refuses a sample without Durchblick's JSON
+object after ROS's 33 bytes of the attachment, as a stock ROS node or `ros2 topic pub` sends it. `CommandPublisher`
+always writes that object. An option to accept such commands is
+[issue #52](https://github.com/xblick/xblick/issues/52).
 
 **Send commands.** One `moveit_msgs/RobotState` per command, with pose targets of the controlled frames (for example
 a TCP) and joint targets (an arm's posture, a hand's closure):
@@ -256,8 +261,9 @@ controller = ControllerSubscriber(session, "robot", "arms", on_records, on_statu
 The subscriber reads the fields when the controller answers, and raises `ConnectionError` if it does not. A batch of
 another width, after a controller of the same name was created again, raises at `check()`.
 
-**Manage controllers.** `ControllerManager` follows ROS 2's controller manager. The robot's software, or a bridge
-to it, serves it.
+**Manage controllers.** `ControllerManager` follows ROS 2's controller manager. It calls the ROS services
+`/<robot>/controller_manager/<service>` of the types `controller_manager_msgs/srv/*`, and `xblick_msgs/srv/*` for
+the services that ROS lacks. The robot's software, or a bridge to it, serves them.
 
 ```python
 from xblick.controller_manager import ControllerManager
@@ -274,17 +280,16 @@ manager.unload("teleop_arms")
 
 A read (`list`, `states`, `config`, `config_file`) raises `TimeoutError` when nobody answers and `RuntimeError` when
 several managers answer. A command (`create`, `switch`, `unload`, and `torque_step` of a controller) goes out once
-to each queryable of its key. Zenoh's default query target delivers a query to every queryable of its key, as long
-as none of them is declared complete. No Durchblick queryable is declared complete. Before the command, a read of the
-same manager or controller must have exactly one answer and must end before its timeout, else the command is not
-sent.
+as a ROS service request. The client queries with the target `ALL_COMPLETE`, which reaches every server of the
+service. Before the command, a read of the same manager or controller must have exactly one answer and must end
+before its timeout, else the command is not sent.
 
 This check is best effort. It catches two managers that both answer the read, and one that has not finished the read at
 its timeout. A second manager that drops the read, that starts between the read and the command, or that serves a broad
 key expression still gets the command. A session that was just opened links to the serving sessions one after the other.
 For a short time its read can miss a second manager, which may then get the command too, or reach only a busy one and
 refuse with "no node answered in time". For `torque_step` the read counts the controller's parameter servers, not its
-torque-step servers. The check can also stop a command that worked before 0.5.2: a manager whose read takes longer than
+torque-step servers. The check can also stop a command: a manager whose read takes longer than
 the timeout gets nothing ("not sent"). This fails safe. A second node that gets the command refuses it when it checks
 the command's node ([Node and deadline](#node-and-deadline)).
 
@@ -308,7 +313,7 @@ reply therefore keeps the query open. At the query's timeout, the caller's own s
 reply with the text `Timeout`. The caller takes that reply for a second node: the read before a command gives "not
 sent", and a command gives `PartlyAnswered`. Durchblick's own parameter servers (Python `Parameters`, C++) and the
 record and play node follow this rule. Check a receiver outside this repository, such as a robot's bridge, for it before
-you command it with 0.5.2.
+you command it.
 
 ### Node and deadline
 
