@@ -7,7 +7,7 @@ each cloud once for all readers and publishes it as a point cloud stream at `<ca
 xblick-points --depth test/camera/depth --color test/camera/color
 ```
 
-The node works with any camera. It needs the `camera_info` of the streams and the camera's `tf_static`, which
+The node works with any camera. It needs the `camera_info` of the streams and the camera's fixed transforms on `/tf_static`, which
 places the colour camera relative to the depth camera. It does not need `tf_static` when depth and colour share one
 frame. C++ programs can use the node as a class from `xblick/point_cloud_node.hpp`.
 
@@ -71,7 +71,7 @@ host, without a copy through the CPU.
 A reader with `auto` on another host takes the compressed cloud. The node passes the rays of the depth camera to
 its publisher, so the reader gets the same points: `z` in steps of `--range-step`, and the colours through JPEG.
 With depth in millimetres and the default step of 1 mm the coordinates are the same but for the rounding of a
-float. A reader older than Durchblick 0.3.63 (Python) or 0.3.64 (C++) takes the whole cloud.
+float.
 
 A point beyond 65535 steps (65.5 m at 1 mm) stops the node with an error while a reader takes the compressed
 cloud. Set `--max-depth` or a larger `--range-step` for such a camera.

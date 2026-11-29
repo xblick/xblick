@@ -95,8 +95,8 @@ if score >= params["threshold"]:                          # a live parameter, re
 - Read a live parameter in the thread that applies it, or set the component's attribute at the top of your loop.
   Zenoh's thread calls a `write` function, so use one only to check a value, for example that an object's mesh
   exists.
-- A node that has a key for changes at run time (`<node>/objects`) sets the parameter after each change there, so
-  that both say the same.
+- A node that has a key for changes at run time (the own key `xblick/<domain>/<node>/objects`) sets the parameter
+  after each change there, so that both say the same.
 
 [Parameters](../reference/parameters.md#a-nodes-options-as-parameters) has the rules, and its C++ section shows
 `xblick::Options`.
@@ -108,6 +108,22 @@ session then adds an error reply `Timeout`. A caller takes that reply for a seco
 `node.Parameters` does this right. A node whose queryable executes commands checks each command with
 `xblick.session.CommandQuery`: the node when the command arrives, the deadline just before the effect
 ([Node and deadline](../reference/python-api.md#node-and-deadline)).
+
+## Names of topics and keys
+
+Every publisher and every subscriber of the API is a ROS 2 entity on ROS's keys. Build their names with
+`xblick.topics`, never by hand.
+
+- A name must be a ROS name. Each part has letters, digits and `_` only and does not start with a digit.
+  `topics.ros_topic(*parts)` makes such a name from values, such as `/track/t_3f9a/mask` for a track id. The C++
+  counterpart is `xblick::topics::ros_topic`.
+- A publisher or a subscriber can be created and closed at any time. Each holds a liveliness token, so a temporary
+  topic leaves nothing behind when the node closes it or ends.
+- A key of your own without a message type, such as a JSON status or a command queryable, goes below
+  `topics.own(domain, name)`. That is `xblick/<domain>/<name>`, and `topics.domain_of(session)` gives the domain.
+- A data type that has a ROS message uses that message. Sending CDR on a key of your own makes it invisible to ROS.
+- A plain Zenoh subscriber that reads an image or a cloud of ours listens on `<key>/_buf_cpu` or `<key>/**`
+  ([Addresses](../concepts/addresses.md)).
 
 ## Restarts and changing cameras
 
