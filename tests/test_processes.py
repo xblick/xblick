@@ -124,9 +124,10 @@ def test_view_serves_frames_through_the_router(camera):
     env = {k: v for k, v in ENV.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}  # headless: no player
     view = start("view", "test/camera/color", "--http", f"127.0.0.1:{port}", "--connect", camera, env=env)
     try:
-        lines = [view.stdout.readline() for _ in range(6)]
-        assert lines[0].startswith(f"xblick view: serving 1 stream(s) on http://127.0.0.1:{port}/"), "".join(lines)
-        assert lines[4].startswith("xblick view: this system has no display"), "".join(lines)
+        lines = [view.stdout.readline() for _ in range(7)]
+        assert lines[0] == "xblick view: ROS 2 node /xblick_view on domain 0\n", "".join(lines)  # every program's
+        assert lines[1].startswith(f"xblick view: serving 1 stream(s) on http://127.0.0.1:{port}/"), "".join(lines)
+        assert lines[5].startswith("xblick view: this system has no display"), "".join(lines)
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as response:
             assert '<img src="/test/camera/color.mjpg"' in response.read().decode()
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/test/camera/color.mjpg", timeout=10) as response:
@@ -314,7 +315,7 @@ elif kind == "overlay":  # its thread draws and publishes
 elif kind == "commands":  # its thread runs the callback, which publishes
     from xblick.controller import CommandPublisher, CommandSubscriber
 
-    echo = CountedPublisher(s, "exit/echo", zenoh.Encoding.APPLICATION_OCTET_STREAM)
+    echo = CountedPublisher(s, "exit/echo", "std_msgs/msg/Float64MultiArray")  # a type, as every topic has
     commands = CommandSubscriber(s, "exit", "arms", lambda command: [echo.put(b"x" * 1000) for _ in range(20)])
     sender = CommandPublisher(s, "exit", "arms", "base")
     for i in range(300):
@@ -330,8 +331,8 @@ elif kind == "ros":  # the node's threads, ROS's graph, the /tf and /tf_static r
     from xblick.parameters import Parameters
 
     graph = s.ros.graph
-    tf = TransformSubscriber(s, "", lambda message: None, ros=True)
-    static = StaticTransformSubscriber(s, "", lambda message: None, ros=True)
+    tf = TransformSubscriber(s, "", lambda message: None)
+    static = StaticTransformSubscriber(s, "", lambda message: None)
     # its first message on ROS's /tf_static starts the program's own /tf_static reader (a daemon thread)
     sender = StaticTransformPublisher(s, "exit/camera", poses.fixed_camera_transforms(
         "exit_body", poses.pose_from(0, 0, 1, 0, 0, 0), time.time_ns()))
@@ -343,7 +344,7 @@ elif kind == "gpu link":  # the GPU link's thread of a CameraPublisher on a GPU
     publisher = CameraPublisher(s, "exit/gpu/color", encoding="rgb8", frame_id="exit_gpu", cuda_device=0)
     assert publisher._ros_gpu is not None
 elif kind == "gpu receiver":  # the GPU receiver's thread of a ROS topic read on a GPU
-    reader = ImageSubscriber(s, "/exit/gpu/image_raw", transport="ros", device=0)
+    reader = ImageSubscriber(s, "/exit/gpu/image_raw", transport="raw", device=0)
 time.sleep(0.3)
 print("xblick-test-left-open: ends", flush=True)
 """
@@ -632,6 +633,7 @@ def test_sigterm_ends_xblick_hz_by_sigterm(camera):
     """xblick hz measuring a stream (past its start: its first frame came) ends by SIGTERM, without a traceback."""
     hz = start("hz", "test/camera/color", "--seconds", "60", "--connect", camera)
     try:
+        assert hz.stdout.readline() == "xblick hz: ROS 2 node /xblick_hz on domain 0\n"  # every program's first line
         line = hz.stdout.readline()  # its first frame came
         assert line.startswith("transport: "), line + (hz.stdout.read() if hz.poll() is not None else "")
     finally:

@@ -153,10 +153,12 @@ class ParametersPane(Vertical):
         self.nodes = nodes
         widget = self.query_one("#param-nodes", OptionList)
         highlighted = widget.highlighted
+        before = widget.get_option_at_index(highlighted).id if highlighted is not None else None
         widget.clear_options()
         widget.add_options([Option(Text(key), id=key) for key in nodes])
         if nodes:
-            widget.highlighted = min(highlighted or 0, len(nodes) - 1)
+            # the same node stays highlighted when others come or go (by its index, another one opened)
+            widget.highlighted = nodes.index(before) if before in nodes else min(highlighted or 0, len(nodes) - 1)
         if not nodes:
             self.query_one("#param-status", Static).update(Text("no node offers parameters", style="yellow"))
 
@@ -166,10 +168,13 @@ class ParametersPane(Vertical):
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted):
         """A highlighted node opens after 0.3 s, unless another is highlighted meanwhile."""
-        if event.option_list.id != "param-nodes" or event.option.id == self.key:
+        if event.option_list.id != "param-nodes":
             return
-        if self._open_timer is not None:
+        if self._open_timer is not None:  # also when the open node is highlighted again (show_nodes): it stays
             self._open_timer.stop()
+            self._open_timer = None
+        if event.option.id == self.key:
+            return
         key = event.option.id
         self._open_timer = self.set_timer(0.3, lambda: self.open(key) if key != self.key else None)
 

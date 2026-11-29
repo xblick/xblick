@@ -82,6 +82,7 @@ TRANSFORMS = "transforms"
 PLACED_KINDS = ("bases", "clouds", "detections", "segmentations", "bodies")  # rerun_bridge.PLACED_KINDS
 ENTRY_ORDER = {"bases": 0, "clouds": 1, TRANSFORMS: 2, "imu": 3, "diagnostics": 4, "segmentations": 5,
                "detections": 6, "bodies": 7, "trajectories": 8}  # within a branch of the tree
+SERVED_ROUNDS = 2  # discovery rounds without a node's list_parameters token before the Parameters tab drops it
 ROS_MARK = " (ROS)"  # after the branch of a ROS camera (its topics' namespace) and a ROS node's name in the Graph
 
 
@@ -789,6 +790,7 @@ class XblickApp(App):
         # (camera, name) -> (received ns, status, the sender's zid or None before 0.3.29)
         self._reports: dict[tuple[str, str], tuple[int, object, str | None]] = {}
         self._reports_lock = threading.Lock()
+        self._served_missing: dict[str, int] = {}  # parameter node -> rounds its token was missing (SERVED_ROUNDS)
         self._report_errors: list[str] = []
         self._diagnostics_subscriber = None
         self._programs_subscriber = None  # the declarations' tokens: a program came or went, look again at once
@@ -983,6 +985,7 @@ class XblickApp(App):
             return
         self.session = session
         self.discovery = Discovery()
+        self._served_missing = {}
         with self._reports_lock:
             self._reports.clear()
         self._diagnostics_subscriber = session.declare_subscriber(diagnostics.pattern(session), self._on_diagnostics)
@@ -1100,7 +1103,12 @@ class XblickApp(App):
                 continue
             if token.kind == ros.SERVICE and token.topic.endswith(suffix):
                 served.add(token.topic[:-len(suffix)].lstrip("/"))
-        self.query_one(ParametersPane).show_nodes(sorted(served), self.session)
+        # a node is gone once its token is missing from SERVED_ROUNDS rounds in a row: a round's liveliness query
+        # can miss tokens on a loaded PC, and the pane then opened another node
+        self._served_missing = {key: 0 if key in served else self._served_missing.get(key, 0) + 1
+                                for key in served | set(self._served_missing)}
+        self._served_missing = {k: n for k, n in self._served_missing.items() if n < SERVED_ROUNDS}
+        self.query_one(ParametersPane).show_nodes(sorted(self._served_missing), self.session)
         if self._measure_after_open and self.session is not None and self.meter is None:
             self._measure_after_open = False
             self.action_measure()

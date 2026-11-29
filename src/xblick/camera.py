@@ -174,19 +174,32 @@ def blocking_qos(depth: int = 1) -> ros.Qos:
 
 
 class SentCount:
-    """A blocking publisher's count of one of its topics or keys, answered on our key ``<name>/sent`` (spec 11):
-    the samples put and our seq of the last one. A recording is checked against it (recording.py). ``name``: the
-    topic without its leading ``/``, or a key of ours without ``xblick/<domain>/``; ``wanted``: whether a reader is
-    known."""
+    """A blocking publisher's count of one of its topics or keys (spec 11): the samples put and our seq of the last
+    one, answered on our key ``<topic>/sent/<gid>`` for a topic's publisher entity (one count per publisher, as
+    several share a topic such as ``/tf``) and ``<key>/sent`` for a key of ours (no gid). A recording is checked
+    against it (recording.py). ``name``: the topic without its leading ``/``, or a key of ours without
+    ``xblick/<domain>/``; ``wanted``: whether a reader is known; ``gid``: the entity's gid (16 bytes) now, read at each
+    answer, since a rename of the node (RosNode.rename) gives its entities new gids."""
 
-    def __init__(self, session, name: str, wanted):
+    def __init__(self, session, name: str, wanted, gid=None):
         self.key = name.strip("/")  # the name of 0.5: the topic without its leading /
+        self._gid = gid
         self._wanted = wanted
         self._lock = threading.Lock()  # sent and seq change together
         self.sent = 0
         self.seq = 0
-        self._key = topics.sent(topics.domain_of(session), self.key)
-        self._queryable = session.declare_queryable(self._key, self._answer)
+        self._base = topics.sent(topics.domain_of(session), self.key)
+        # a topic's: one queryable below <topic>/sent, answering with the gid of the moment
+        self._queryable = session.declare_queryable(self._base + ("/*" if gid is not None else ""), self._answer)
+
+    @property
+    def gid(self) -> str:
+        """The publisher's gid as 32 hex digits, "" on a key of ours."""
+        return self._gid().hex() if self._gid is not None else ""
+
+    @property
+    def _key(self) -> str:
+        return self._base + (f"/{self.gid}" if self._gid is not None else "")
 
     def count(self, seq: int):
         """One more sample put, with our seq ``seq``."""
@@ -196,11 +209,15 @@ class SentCount:
 
     def record(self) -> dict:
         with self._lock:
-            return {"v": SENT_VERSION, "key": self.key, "sent": self.sent, "seq": self.seq,
-                    "matched": bool(self._wanted())}
+            gid = self.gid
+            return {"v": SENT_VERSION, "key": self.key, **({"gid": gid} if gid else {}), "sent": self.sent,
+                    "seq": self.seq, "matched": bool(self._wanted())}
 
     def _answer(self, query: zenoh.Query):
-        query.reply(self._key, json.dumps(self.record(), separators=(",", ":")),
+        key = self._key
+        if not zenoh.KeyExpr(key).intersects(query.key_expr):
+            return  # a query for another gid below the topic
+        query.reply(key, json.dumps(self.record(), separators=(",", ":")),
                     encoding=zenoh.Encoding.APPLICATION_JSON)
 
     def close(self):
@@ -266,7 +283,8 @@ class CountedPublisher:
         self._publisher = taking_part.node.publisher(self.topic, self.type_name, qos)
         if ros_tf:
             self._publisher.check = lambda payload: taking_part.check_tf(payload, False)
-        self._sent = SentCount(session, self.topic, lambda: self._publisher.wanted) if blocking else None
+        self._sent = (SentCount(session, self.topic, lambda: self._publisher.wanted, lambda: self._publisher.gid)
+                      if blocking else None)
 
     @property
     def matched(self) -> bool:
@@ -346,7 +364,7 @@ class CameraPublisher:
                             if codec is not None else None)
         self._info = node.publisher(topics.camera_info(self.base), CameraInfo.TYPE, qos)
         # topic -> its count (blocking only)
-        self._sent = ({p.topic: SentCount(session, p.topic, lambda p=p: p.wanted)
+        self._sent = ({p.topic: SentCount(session, p.topic, lambda p=p: p.wanted, lambda p=p: p.gid)
                        for p in (self._raw, self._compressed, self._info) if p is not None} if blocking else {})
         self._ros_gpu: ros_cuda.GpuLink | None = None
         if cuda_device is not None and ros_cuda.enabled_by_environment():

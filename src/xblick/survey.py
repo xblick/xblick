@@ -560,5 +560,9 @@ def _admin_key(key: str, kind: str) -> tuple[str, str]:
 
 
 def liveliness_tokens(session: zenoh.Session, timeout: float = 1.0) -> list[str]:
-    """The keys of every liveliness token alive (Zenoh's liveliness; sorted)."""
-    return sorted({str(r.ok.key_expr) for r in replies(session, "**", timeout, liveliness=True) if r.ok is not None})
+    """The keys of every liveliness token alive (Zenoh's liveliness; sorted): ours and ROS's (``@ros2_lv/...``,
+    which ``**`` does not match: a chunk that starts with ``@`` is matched only by name)."""
+    keys = set()
+    for expr in ("**", f"{ros.ADMIN_SPACE}/**"):
+        keys |= {str(r.ok.key_expr) for r in replies(session, expr, timeout, liveliness=True) if r.ok is not None}
+    return sorted(keys)
