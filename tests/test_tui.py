@@ -267,7 +267,8 @@ def test_pose_topics_for_trajectories():
 
 def kinect_network() -> tuple[list, survey.Network]:
     """What the Rerun tab is given for an Azure Kinect with body tracking, a segmenter and a camera of the test: info
-    records of the streams and the label image, the admin space's publishers and queryables."""
+    records of the streams and the label image, the admin space's publishers (named as survey.key_name names them:
+    the bodies, JSON, on a key of ours; the transforms and diagnostics on ROS's global topics)."""
     cam, test = "cam/azurekinect", "test/camera"
     streams = [(f"{cam}/color", {"kind": "image", "encoding": "rgb8", "frame_id": "color", "transports": ["compressed"]}),
                (f"{cam}/depth_to_color", {"kind": "image", "encoding": "16UC1", "frame_id": "color",
@@ -278,28 +279,31 @@ def kinect_network() -> tuple[list, survey.Network]:
                (f"{test}/color", {"kind": "image", "encoding": "rgb8", "frame_id": "t", "transports": ["compressed"]})]
     network = survey.Network()
     network.nodes["k" * 32] = survey.Node("k" * 32, "peer", publishes={f"{cam}/k4abt/bodies", f"{cam}/imu",
-                                                                     f"{cam}/diagnostics", f"{cam}/tf"},
-                                          queryables={f"{cam}/tf_static"})
+                                                                     "diagnostics", "tf", "tf_static"})
     return streams, network
 
 
 def test_rerun_entries_tree_and_marks():
     """Everything the bridge can show as an entry of its own, by camera and node, with a note; the transforms marked
-    with the first entry of their camera and unmarked with its last, unmarked alone into --no-transforms."""
+    with the first entry of their camera and unmarked with its last, unmarked alone into --no-transforms. The
+    diagnostics of the cameras whose statuses came on /diagnostics (their hardware_id)."""
     streams, network = kinect_network()
-    entries = tui.rerun_entries(streams, network)
+    entries = tui.rerun_entries(streams, network, reporting={"cam/azurekinect"})
     groups = tui.rerun_groups(entries)
     assert list(groups) == ["cam/azurekinect", "test/camera"]
     kinect = {node: [(e.label, e.note) for e in es] for node, es in groups["cam/azurekinect"].items()}
     assert kinect == {"": [("color", ""), ("depth_to_color", ""), ("tf, tf_static", "places the camera in 3D"),
-                           ("imu", "time series"), ("diagnostics", "a text log and time series"),
-                           ("tf (path)", "poses as a path in the world")],
+                           ("imu", "time series"), ("diagnostics", "a text log and time series")],
                       "boxer": [("boxes", "boxes over the image of their frame")],
                       "k4abt": [("bodies", "skeletons in 3D and over the images")],
                       "sam3": [("instances", "drawn over color")]}
     assert [(e.label, e.note) for e in groups["test/camera"][""]] == [
-        ("color", ""), ("tf, tf_static", "places the camera in 3D, none published now")]
-    assert tui.rerun_counts(entries) == "3 streams, 3 results, 5 more"
+        ("color", ""), ("tf, tf_static", "places the camera in 3D")]
+    assert tui.rerun_counts(entries) == "3 streams, 3 results, 4 more"
+    # nobody publishes on /tf or /tf_static
+    network.nodes["k" * 32].publishes -= {"tf", "tf_static"}
+    assert [e.note for e in tui.rerun_entries(streams, network) if e.kind == tui.TRANSFORMS] == [
+        "places the camera in 3D, none published now"] * 2
     by = {e.id: e for e in entries}
     marks = tui.toggle_mark(set(), by["bodies\tcam/azurekinect/k4abt/bodies"], entries)
     assert marks == {"bodies\tcam/azurekinect/k4abt/bodies", "transforms\tcam/azurekinect"}
@@ -392,19 +396,21 @@ def test_app_shows_topics_nodes_reports_and_graph(fake, tmp_path):
         # a tree: the camera's prefix once (the tracker publishes below it too: no publisher on it), the stream's
         # prefix with its publisher, which its keys do not repeat
         rows = cells(app, "#topic-table")
-        assert rows[0].startswith(f"▾ {CAMERA}/ |  |  |"), rows[0]
+        # ROS's global /diagnostics first, which both publish; then the camera's prefix
+        assert rows[0].startswith(f"{topics.DIAGNOSTICS} |  | {CAMERA}, tracker |"), rows[0]
+        assert rows[1].startswith(f"▾ {CAMERA}/ |  |  |"), rows[1]
         stream = next(r for r in rows if "▾ color/" in r)
         assert f"| {CAMERA} |" in stream, stream  # the camera session, by the name it declared
         assert topic_row(app, f"{BASE}/camera_info").split(" | ")[2] == ""
         await until(pilot, lambda: any("tracker" in row and "WARN" in row for row in cells(app, "#report-table")))
         assert any("fakecam" in row and "OK" in row for row in cells(app, "#report-table"))
         # each report names its session (the diagnostics attachment's zid)
-        await until(pilot, lambda: any(r.startswith(f"{CAMERA}/diagnostics | tracker |") and f"| {CAMERA}/tracker ("
+        await until(pilot, lambda: any(r.startswith(f"{CAMERA} | tracker |") and f"| {CAMERA}/tracker ("
                                        in r for r in cells(app, "#report-table")))
         app._selected_node = "node\t" + str(fake.node_session.info.zid())
         app._show_node_detail()
         node_detail = text_of(app, "#node-detail")
-        assert f"{CAMERA}/diagnostics tracker WARN: waiting: frames" in node_detail and "fakecam OK" not in node_detail
+        assert f"{CAMERA} tracker WARN: waiting: frames" in node_detail and "fakecam OK" not in node_detail
         assert "program fake-tracker" in node_detail and "command: " in node_detail
         # one group: the router's lines, the column names, the nodes; every row a node with its name and program
         await until(pilot, lambda: sum("| fake-" in r for r in cells(app, "#node-table")) == 2)

@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import ClassVar
 
@@ -494,8 +495,9 @@ def topic_tree(keys, collapsed: set[str] = frozenset(), cells: dict | None = Non
 
 
 def pose_topics(network: survey.Network | None) -> list[str]:
-    """The keys for ``xblick rerun --trajectory``: a camera's ``<camera>/tf`` and a node's ``<camera>/<node>/tf``.
-    Not ``<robot>/tf``: its frames form a tree below the world, and the bridge takes poses in the world only."""
+    """The keys for ``xblick rerun --trajectory``: a node's ``<camera>/<node>/tf``. Not ROS's global ``/tf``, where
+    the cameras' poses of 0.5's ``<camera>/tf`` and the robots' frames are (spec 9.3): its frames form a tree below
+    the world, and the bridge takes poses in the world only."""
     if network is None:
         return []
     return sorted(k for k in network.publishers() if k.endswith("/" + topics.TF) and k.count("/") >= 2)
@@ -543,12 +545,15 @@ def placed(kind: str, key: str) -> bool:
 
 
 def rerun_entries(streams: list[tuple[str, dict]], network: survey.Network | None,
-                  ros_cameras: dict[str, list[str]] | None = None) -> list[RerunEntry]:
+                  ros_cameras: dict[str, list[str]] | None = None,
+                  reporting: Iterable[str] = ()) -> list[RerunEntry]:
     """Everything ``xblick rerun`` can show of what was found: from the info records (``streams``: image and point
     cloud streams, label images, detections) and from the routers' admin space (``network``: bodies, IMU, diagnostics,
     poses, the cameras' transforms); a camera's transforms for every camera with something they place; the cameras
-    that exist only as ROS topics (``ros_cameras``, ros.camera_streams: their image and PointCloud2 topics). A note
-    says what the viewer makes of each, as far as the records tell (an image's frame, a detection's type)."""
+    that exist only as ROS topics (``ros_cameras``, ros.camera_streams: their image and PointCloud2 topics); the
+    diagnostics ``<camera>/diagnostics`` of the cameras whose statuses came on ROS's ``/diagnostics`` (``reporting``,
+    their ``hardware_id``: the admin space shows one topic for all). A note says what the viewer makes of each, as far
+    as the records tell (an image's frame, a detection's type)."""
     from .cli import _bridged
 
     by_base = dict(streams)
@@ -583,8 +588,8 @@ def rerun_entries(streams: list[tuple[str, dict]], network: survey.Network | Non
             entries.append(rerun_entry("bodies", key, "skeletons in 3D and over the images"))
         elif last == topics.IMU:
             entries.append(rerun_entry("imu", key, "time series"))
-        elif last == topics.DIAGNOSTICS:
-            entries.append(rerun_entry("diagnostics", key, "a text log and time series"))
+    entries += [rerun_entry("diagnostics", f"{c}/{topics.DIAGNOSTICS}", "a text log and time series")
+                for c in sorted(set(reporting)) if c.count("/") >= 1 and not ros.is_topic(c)]
     entries += [rerun_entry("trajectories", k, "poses as a path in the world") for k in pose_topics(network)]
     ros_cameras = ros_cameras or {}
     entries += [rerun_entry("bases", t, "a ROS topic, no transforms") for t in ros_cameras.get("images", [])]
@@ -592,7 +597,8 @@ def rerun_entries(streams: list[tuple[str, dict]], network: survey.Network | Non
                 for t in ros_cameras.get("clouds", [])]
     cameras = sorted({e.camera for e in entries if placed(e.kind, e.key)})
     for camera in cameras:
-        with_any = {topics.tf_static(camera), topics.tf(camera)} & (published | answered)
+        # ROS's global /tf and /tf_static (spec 9.3): the admin space does not tell whose transforms they carry
+        with_any = {topics.TF_STATIC, topics.TF} & (published | answered)
         entries.append(rerun_entry(TRANSFORMS, camera, "places the camera in 3D" + (
             "" if with_any or network is None else ", none published now")))
     return entries
@@ -884,7 +890,7 @@ class XblickApp(App):
         for key in tui_nodes.COLUMNS:
             nodes.add_column(key, key=key)
         reports = self.query_one("#report-table", DataTable)
-        for label, key in (("topic", "topic"), ("name", "name"), ("level", "level"), ("message", "message"),
+        for label, key in (("hardware_id", "topic"), ("name", "name"), ("level", "level"), ("message", "message"),
                            ("age s", "age"), ("session", "session")):
             reports.add_column(label, key=key)
         self._load_presets()
@@ -1389,7 +1395,8 @@ class XblickApp(App):
         for (camera, name), (received, status, sender) in reports.items():
             level = diagnostics.level_name(status.level)
             style = {"OK": "green", "WARN": "yellow", "ERROR": "bold red", "STALE": "dim"}.get(level, "")
-            rows[f"{camera}\t{name}"] = (Text(topics.diagnostics(camera)), Text(name), Text(level, style=style),
+            # every report is on ROS's /diagnostics; the camera or controller is its hardware_id (spec 9.3)
+            rows[f"{camera}\t{name}"] = (Text(camera), Text(name), Text(level, style=style),
                                          Text(status.message), f"{(now - received) / 1e9:.1f}",
                                          Text(_sender(sender, labels)))
         for key, status in self.discovery.statuses.items():
@@ -1431,7 +1438,7 @@ class XblickApp(App):
             text.append("reports:\n", style="bold")
             for camera, name, status in own:
                 values = ", ".join(f"{kv.key} {kv.value}" for kv in status.values)
-                text.append(f"  {topics.diagnostics(camera)} {name} {diagnostics.level_name(status.level)}: "
+                text.append(f"  {camera} {name} {diagnostics.level_name(status.level)}: "
                             f"{status.message}" + (f"  [{values}]" if values else "") + "\n")
         cameras = {k[: -len(topics.DIAGNOSTICS) - 1] for k in node.publishes if k.endswith("/" + topics.DIAGNOSTICS)}
         unknown = sorted(f"{topics.diagnostics(c)} {n}" for (c, n), (_, _, sender) in reports.items()
@@ -1507,14 +1514,16 @@ class XblickApp(App):
             program = network.program(n.zid)
             name = names[n.zid]
             lines = [program.program if program is not None else "program –"] if name != tui_nodes.DASH else []
+            shown_ros = []
             if name == tui_nodes.DASH and program is None and n.zid in ros_topics:  # a ROS node: its camera topics
                 shown_ros = ros_topics[n.zid]
                 lines += [f"▷ {t}" for t in shown_ros[:4]] + ([f"▷ {len(shown_ros) - 4} more ROS topics"]
                                                              if len(shown_ros) > 4 else [])
             taken = {topic for (pub, _sub, topic) in topics_of if pub == n.zid}
+            # the admin space names a ROS node's topics too (survey.key_name): those shown above are not repeated
             unread = [k for k in sorted(n.publishes) if not declaration.zid_of(k)
                       and k.rsplit("/", 1)[-1] not in tui_nodes.LEFT_OUT
-                      and _topic_name(k, name) not in taken]
+                      and "/" + k not in shown_ros and _topic_name(k, name) not in taken]
             by_topic: dict[str, list[str]] = {}
             for k in unread:
                 by_topic.setdefault(_topic_name(k, name), []).append(k)
@@ -1600,7 +1609,7 @@ class XblickApp(App):
             reports = dict(self._reports)
         for (camera, name), (_, status, sender) in sorted(reports.items()):
             if sender == zid:  # its own rate, one per node: in the detail, not on its topics' lines
-                text.append(f"  reports {name} on {topics.diagnostics(camera)}: {diagnostics.level_name(status.level)} "
+                text.append(f"  reports {name} for {camera}: {diagnostics.level_name(status.level)} "
                             f"{status.message}\n")
         for (pub, sub), pairs in sorted(keys.items()):
             if pub == zid:
@@ -1617,7 +1626,9 @@ class XblickApp(App):
     def _show_rerun_streams(self):
         """The tree of what was found, and the marked entries that were not (gone, or a preset's not running); kept
         as it is (cursor, folds) while nothing in it changed."""
-        found = rerun_entries(self.discovery.streams, self.discovery.network, self.discovery.ros_cameras)
+        with self._reports_lock:
+            reporting = {camera for camera, _ in self._reports}
+        found = rerun_entries(self.discovery.streams, self.discovery.network, self.discovery.ros_cameras, reporting)
         now = time.time()
         for e in found:
             self._rerun_seen[e.id] = now

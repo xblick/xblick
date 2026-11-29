@@ -33,8 +33,8 @@ except ImportError:
     LAVFI = False
 
 XBLICK = [sys.executable, "-m", "xblick.cli"]
-# XBLICK_ROS=0: these check the programs' own lines and keys; their part in ROS 2 is tests/test_ros_session.py's
-ENV = {**os.environ, "PYTHONUNBUFFERED": "1", "XBLICK_ROS": "0"}
+# every program is a ROS 2 node in 0.6 (XBLICK_ROS is removed: set, it ends the program)
+ENV = {k: v for k, v in os.environ.items() if k != "XBLICK_ROS"} | {"PYTHONUNBUFFERED": "1"}
 
 
 def start(*args, env=ENV) -> subprocess.Popen:
@@ -324,7 +324,7 @@ elif kind == "recorder":  # its writer, discovery and status threads, its parame
 
     recorder = Recorder(s, os.environ["XBLICK_TEST_DIR"], look_every=0.2)
     recorder.record()
-elif kind == "ros":  # XBLICK_ROS=1: the node's threads, ROS's graph, the /tf and /tf_static readers, parameters
+elif kind == "ros":  # the node's threads, ROS's graph, the /tf and /tf_static readers, parameters
     from xblick import poses
     from xblick.camera import StaticTransformPublisher, TransformSubscriber
     from xblick.parameters import Parameters
@@ -337,12 +337,12 @@ elif kind == "ros":  # XBLICK_ROS=1: the node's threads, ROS's graph, the /tf an
         "exit_body", poses.pose_from(0, 0, 1, 0, 0, 0), time.time_ns()))
     parameters = Parameters(s, "exit", "xblick_test")  # at the end its close gives the node its services back
     parameters.declare("value", 1.0)
-elif kind == "gpu link":  # XBLICK_ROS=1: the GPU link's thread of a CameraPublisher on a GPU
+elif kind == "gpu link":  # the GPU link's thread of a CameraPublisher on a GPU
     from xblick.camera import CameraPublisher
 
     publisher = CameraPublisher(s, "exit/gpu/color", encoding="rgb8", frame_id="exit_gpu", cuda_device=0)
     assert publisher._ros_gpu is not None
-elif kind == "gpu receiver":  # XBLICK_ROS=1: the GPU receiver's thread of a ROS topic read on a GPU
+elif kind == "gpu receiver":  # the GPU receiver's thread of a ROS topic read on a GPU
     reader = ImageSubscriber(s, "/exit/gpu/image_raw", transport="ros", device=0)
 time.sleep(0.3)
 print("xblick-test-left-open: ends", flush=True)
@@ -371,7 +371,7 @@ def test_threads_of_what_a_script_left_open_end_before_python_finalises(camera, 
     the program's part in ROS 2 and of the GPU link and receiver, whose sockets and registry go to ``tmp_path``."""
     failed = []
     for kind in LEFT_OPEN_KINDS:
-        ros_env = ({"XBLICK_ROS": "1", "XBLICK_ROS_CUDA_SOCKETS": str(tmp_path), "XBLICK_ROS_CUDA_SHM": str(tmp_path)}
+        ros_env = ({"XBLICK_ROS_CUDA_SOCKETS": str(tmp_path), "XBLICK_ROS_CUDA_SHM": str(tmp_path)}
                    if kind in ROS_KINDS else {})
         done = subprocess.run([sys.executable, "-c", LEFT_OPEN, kind, camera], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=60, check=False,
