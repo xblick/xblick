@@ -44,6 +44,8 @@ from collections.abc import Callable
 
 import zenoh
 
+from ._core import protocol as _protocol  # the names both languages use (protocol.hpp)
+
 log = logging.getLogger("xblick")
 
 RMW_ZENOH = "0.10.8"           # the rmw_zenoh_cpp version this module follows (ROS 2 Lyrical; 0.10.6 or newer)
@@ -64,10 +66,10 @@ KEEP_LAST, KEEP_ALL = 1, 2
 
 # the addresses below a buffer type's key K (spec 6)
 KEY = ""                        # K itself: a full message; our publishers never put there
-CPU_GROUP = "_buf_cpu"          # K/_buf_cpu: the bytes, for every byte reader
-SHM_GROUP = "_buf_xblick_shm"   # K/_buf_xblick_shm: our host ring notes, for our host ring readers of every PC
-CUDA_GROUP = "_buf_xblick_cuda"  # K/_buf_xblick_cuda: our GPU ring notes
-BUFFER_GROUP = "_buf"           # K/_buf/<gid>: one stock reader with a backend
+CPU_GROUP = _protocol.BUF_CPU       # K/_buf_cpu: the bytes, for every byte reader
+SHM_GROUP = _protocol.BUF_SHM       # K/_buf_xblick_shm: our host ring notes, for our host ring readers of every PC
+CUDA_GROUP = _protocol.BUF_CUDA     # K/_buf_xblick_cuda: our GPU ring notes
+BUFFER_GROUP = _protocol.BUF        # K/_buf/<gid>: one stock reader with a backend
 ADDRESSES = (KEY, CPU_GROUP, SHM_GROUP, CUDA_GROUP)
 
 BACKENDS = "backends:"          # the start of a token's 14th part

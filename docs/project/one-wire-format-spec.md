@@ -135,7 +135,10 @@ What the fields hold:
    topic of a `CountedPublisher` and every sample of `xblick play` (source `play`). Other samples carry the 33
    bytes only: `/tf_static`, the rays and `/parameter_events`.
 4. On a service request, the object is the query attachment of a command of 0.5:
-   `{"xblick_command":1,"node":"<zid>","deadline_ns":<ns>}`. A request without a command carries the 33 bytes only.
+   `{"xblick_command":1,"node":"<zid>","deadline_ns":<ns>}`. **Decided 2026-11-29:** a read of our client, such
+   as `list_parameters` or `describe_parameters`, carries `{"xblick_command":1}`, without node and deadline. A
+   server then knows that the reader is ours and answers `describe_parameters` with the real read-only flags. A
+   request without the bytes `"xblick_command"` after the 33 bytes is a stock client's (rule 5.3.6).
 5. On a reply, the object is the reply attachment of 0.5:
    `{"xblick_command":1,"zid":"<zid>","clock_ns":<ns>,"checked":[...]}`. Every rule of
    [the protocol](../concepts/protocol.md#a-commands-node-and-deadline) on these objects applies to the bytes
@@ -532,6 +535,10 @@ depth and colour) reads the global `/tf` and `/tf_static` and keeps every transf
 | `parameter_events` | `/parameter_events` | `rcl_interfaces/msg/ParameterEvent` |
 | `<node>/parameters`, token | removed: the `SS` tokens of the six services | |
 
+A client of ours addresses a node by its fully qualified ROS name, `ParameterClient(session, "test/camera/yolox")`
+the node `/test/camera/yolox`. A program whose node was given another name with `--ros-node` serves its parameters
+under that name only. **Decided 2026-11-29.**
+
 A service is a queryable declared complete on the service's key. A client queries with the target `ALL_COMPLETE`.
 This is `RosService` and `RosClient` of today. Our caller counts the nodes of a name by the replies to
 `list_parameters`, as in 0.5.
@@ -583,7 +590,9 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
 2. The checks of 0.5 on a command stay as they are. A command service reads node and deadline from our object after
    the 33 bytes (rule 5.2.4) and replies with the reply object (rule 5.2.5).
 3. A command sample or request without our object after the 33 bytes, as a stock node or `ros2 topic pub` sends it,
-   is refused with one line. For a service, the refusal is an error reply. **Decided 2026-11-29.** An option to
+   is refused with one line. **Decided 2026-11-29:** the object of a sample of a command topic is the object of rule
+   5.2.2, with `v` 1. A sample's rest that has only the command field is no object of a topic (rule 5.3.5), so a
+   command sample with it is refused too. For a service, the refusal is an error reply. **Decided 2026-11-29.** An option to
    accept such commands is [issue #52](https://github.com/xblick/xblick/issues/52). One function decides it in each
    language (`ros.accepts_plain_command` in Python).
 4. JSON keys without a message type, such as statuses and the control of playback, stay on our own keys

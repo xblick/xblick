@@ -51,7 +51,7 @@ FIND_PERIOD = ASK_PERIOD  # find_streams asks again this often: publishers becom
 DEFAULT_SLOTS = 32  # a reader has DEFAULT_SLOTS - 1 frame periods to read a frame (about a second at 30 Hz)
 
 ATTACHMENT_VERSION = ros.TAIL_VERSION  # "v" of our part of the attachment (spec 5.2)
-INFO_VERSION = 5  # a stream's info record (spec 9.1: compressed_depth among its transports); C++: kInfoVersion
+INFO_VERSION = _core.protocol.INFO_VERSION  # a stream's info record, 5 (spec 9.1: compressed_depth among its transports)
 
 
 def ring_gpu(base: str, cuda_device: int | None) -> str | None:

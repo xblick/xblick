@@ -127,7 +127,7 @@ Every reader reads ROS's keys. A stock ROS publisher of a topic is read as one o
 | C++: `ImageSubscriber` and `PointCloudSubscriber` with the same base, transport and camera_info, `xblick-cpp-probe --base /T` | as in Python, by the rows above. `SubscriberOptions::camera_info_topic` names another camera_info topic. |
 | `DetectionSubscriber(..., ros_type=Detection3DArray)` | `/<key>` of that type |
 | `TransformBuffer`, `TransformSubscriber`, `StaticTransformSubscriber` | `/tf` and `/tf_static`, every transform, as a tf buffer keeps them |
-| `ParameterClient(session, "talker")`, `xblick param --node talker` | the parameter services of the ROS node `/talker` |
+| `ParameterClient(session, "talker")`, `xblick param --node talker` | the parameter services of the ROS node `/talker`. A program renamed with `--ros-node` is reached under that name only. |
 
 A stock ROS sample carries no object of ours after the 33 bytes. Its frames therefore have no `seq`, `source` or
 publish time.

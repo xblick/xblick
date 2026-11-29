@@ -390,6 +390,25 @@ namespace xblick::ros
         }
     }
 
+    bool tail_is_frame(std::string_view tail)
+    {
+        // rule 5.3.4: a topic's sample, commands included: one JSON object with "v" 1 (Python's ros.frame_meta)
+        const std::size_t last = tail.find_last_not_of(" \t\r\n");
+        if (tail.empty() or tail.front() != '{' or last == std::string_view::npos or tail[last] != '}')
+        {
+            return false;
+        }
+        try
+        {
+            const json::Object o = json::parse(std::string(tail));
+            return json::get<std::int64_t>(o, "v") == static_cast<std::int64_t>(protocol::kAttachmentVersion);
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------------- QoS
 
     std::string Qos::key() const
@@ -2264,7 +2283,7 @@ namespace xblick::ros
                         say_other_hash(r.hash, gid, false);
                     }
                 }
-                if (not r.attachment.tail.empty() and not tail_is_ours(r.attachment.tail))
+                if (not r.attachment.tail.empty() and not tail_is_frame(r.attachment.tail))
                 {
                     if (first(said_tail, gid))
                     {

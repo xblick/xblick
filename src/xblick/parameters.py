@@ -48,7 +48,7 @@ from .msg import (DescribeParametersRequest, DescribeParametersResponse, Floatin
                   SetParametersRequest, SetParametersResponse, SetParametersResult, Time)
 from .paths import expand_path
 from .ros import check_ros_name
-from .session import (ASK_PERIOD, COMMAND_FIELD, CommandQuery, CommandRefused, answer_attachment, checked,
+from .session import (ASK_PERIOD, COMMAND_FIELD, READ_OBJECT, CommandQuery, CommandRefused, answer_attachment, checked,
                       close_at_exit, command, command_clock_ns, count, forget_at_exit, log, node_id, refuse, replies,
                       target_of, timed_out)
 
@@ -529,7 +529,8 @@ class Parameters:
         attachment (sequence number, client gid) and, from our callers, our command object after it. A set with our
         object (a command) is checked twice (session.CommandQuery): the node it is meant for on receipt, before
         anything else, so that a node it is not meant for never answers in its own name; the deadline just before
-        its first change (``_set``). A set without it (a stock ROS client) is refused, every parameter with
+        its first change (``_set``). A read with our object (``session.READ_OBJECT``) is our client's and gets the
+        real read-only flags. A set without it (a stock ROS client) is refused, every parameter with
         ROS_SETS_OFF, unless the session was started with ``--ros-params-writable``; then it is executed without a
         node check and without a deadline, and uncounted. Read-only access and each parameter's checks apply as
         always. Every reply carries the request's sequence number and client gid, and our answer object (this node
@@ -707,7 +708,7 @@ class ParameterClient:
         end = time.monotonic() + self.timeout
         while True:
             answers = replies(self._session, client.key, max(end - time.monotonic(), 0.01),
-                              **client.request_options(request.serialize()))
+                              **client.request_options(request.serialize(), READ_OBJECT))
             if answers or time.monotonic() >= end:
                 return answers
             time.sleep(min(ASK_PERIOD, max(0.0, end - time.monotonic())))

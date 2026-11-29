@@ -484,7 +484,11 @@ def query_network(session: zenoh.Session, timeout: float = 1.0) -> Network:
     for kind in ADMIN_KINDS:
         for key, payload in _admin(session, f"@/*/router/{kind}/**", timeout):
             router_zid, declared = _admin_key(key, kind)
-            if ros_key(declared):
+            # keys by their names (key_name: topics, ring notes, our keys); ROS's tokens as they are
+            named = key_name(declared)
+            if named is not None:
+                declared = named[0]
+            elif ros_key(declared) and not declared.startswith("@ros2_lv/"):
                 continue
             record = json.loads(payload)
             zids = set(record.get("peers") or []) | set(record.get("clients") or [])

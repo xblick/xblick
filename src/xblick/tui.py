@@ -1084,9 +1084,17 @@ class XblickApp(App):
         self._show_nodes()
         self._show_graph()
         self._show_rerun_streams()
-        suffix = "/" + parameters.P.PARAMETERS_TOKEN  # the nodes offering parameters: their liveliness tokens
-        self.query_one(ParametersPane).show_nodes(sorted(t[:-len(suffix)] for t in found.tokens if t.endswith(suffix)),
-                                                  self.session)
+        # the nodes offering parameters: their list_parameters services' tokens (spec 9.5)
+        suffix = "/" + parameters.P.LIST_PARAMETERS
+        served = set()
+        for key in found.tokens:
+            try:
+                token = ros.parse_token(key)
+            except ros.RosError:
+                continue
+            if token.kind == ros.SERVICE and token.topic.endswith(suffix):
+                served.add(token.topic[:-len(suffix)].lstrip("/"))
+        self.query_one(ParametersPane).show_nodes(sorted(served), self.session)
         if self._measure_after_open and self.session is not None and self.meter is None:
             self._measure_after_open = False
             self.action_measure()

@@ -1277,7 +1277,9 @@ namespace xblick
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - clock::now());
             std::vector<zenoh::Reply> answers =
                 replies_with(session, selector, std::max(left, std::chrono::milliseconds(10)), payload,
-                             attach ? std::optional<std::vector<std::uint8_t>>(attach("")) : std::nullopt);
+                             // a read of ours carries our read object (spec 5.2.4, Python's session.READ_OBJECT)
+                             attach ? std::optional<std::vector<std::uint8_t>>(attach(R"({"xblick_command":1})"))
+                                    : std::nullopt);
             if (not answers.empty() or clock::now() >= end)
             {
                 return answers;
@@ -1575,7 +1577,7 @@ namespace xblick
     FrameMeta parse_frame_attachment(const std::string& attachment)
     {
         detail::Item item;
-        if (ros::tail_is_ours(attachment))
+        if (ros::tail_is_frame(attachment))
         {
             item.tail = attachment;
         }

@@ -168,6 +168,8 @@ namespace xblick::ros
     // A sample's rest as our JSON object of rule 5.2.2 (an object with "v" 1, nothing after it): true; else the rest
     // is not ours and is left out (rule 5.3.5).
     bool tail_is_ours(std::string_view tail);
+    // a topic sample's tail: one JSON object with "v" 1 (rule 5.3.4)
+    bool tail_is_frame(std::string_view tail);
 
     // ------------------------------------------------------------------------------------------------------ QoS
 

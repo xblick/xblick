@@ -67,7 +67,7 @@ from .msg import (
     UnloadControllerRequest,
     UnloadControllerResponse,
 )
-from .session import ASK_PERIOD, CommandTarget, checked, command, command_clock_ns, count, replies, target_of, timed_out
+from .session import ASK_PERIOD, READ_OBJECT, CommandTarget, checked, command, command_clock_ns, count, replies, target_of, timed_out
 
 P = _core.protocol
 
@@ -93,7 +93,7 @@ def _ask(session, client: ros.RosClient, request, timeout: float) -> list:
     end = time.monotonic() + timeout
     while True:
         answers = replies(session, client.key, max(end - time.monotonic(), 0.01),
-                          **client.request_options(request.serialize()))
+                          **client.request_options(request.serialize(), READ_OBJECT))
         if answers or time.monotonic() >= end:
             return answers
         time.sleep(min(ASK_PERIOD, max(0.0, end - time.monotonic())))

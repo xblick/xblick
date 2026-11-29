@@ -550,6 +550,11 @@ _INT64 = (-2**63, 2**63 - 1)
 _CLOCK_BOOTTIME = 7  # Linux's CLOCK_BOOTTIME (time.CLOCK_BOOTTIME is missing from some Python builds; Linux only)
 
 
+# our object on a read of our clients (spec 5.2.4): no node and no deadline, so that a server of ours knows the reader
+# is ours (a parameter server answers describe with the real read-only flags while stock sets are off)
+READ_OBJECT = b'{"xblick_command":1}'
+
+
 def command_clock_ns() -> int:
     """The clock of a command's deadline: CLOCK_BOOTTIME, ns since the PC started, also counting a suspend, never set,
     only slewed by NTP (C++ ``xblick::command_clock_ns``). Each PC has its own: a sender converts its deadline into

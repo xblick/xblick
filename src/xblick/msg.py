@@ -94,8 +94,8 @@ class Header:
 
 
 class Message:
-    """A message type. ``TYPE`` is its name; ``SCHEMA`` and ``ENCODING`` (``application/cdr;<schema>``) come from the
-    C++ core's protocol table, where Durchblick's own types carry their version (``name@version``)."""
+    """A message type. ``TYPE`` is its name, which the C++ core's protocol table must hold; ``SCHEMA`` the same
+    (MCAP's schema name), ``ENCODING`` ``application/cdr;<type>`` (how 0.5's recordings and the tools name it)."""
 
     TYPE: str = ""
 
@@ -104,7 +104,9 @@ class Message:
         if cls.TYPE:
             if cls.TYPE not in _protocol.TYPES:
                 raise TypeError(f"{cls.TYPE} is not in the protocol table (cpp/include/xblick/protocol.hpp)")
-            cls.SCHEMA, cls.ENCODING = _protocol.TYPES[cls.TYPE]
+            # the type in the key (spec 3); ENCODING only names the type as 0.5's Zenoh encoding did
+            cls.SCHEMA = cls.TYPE
+            cls.ENCODING = "application/cdr;" + cls.TYPE
 
     def write(self, w: Writer):
         raise NotImplementedError
