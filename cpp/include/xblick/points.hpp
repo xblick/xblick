@@ -148,6 +148,7 @@ namespace xblick
         bool copy = true;  // false: shm/cuda clouds are views into the ring (check is_valid)
         double max_hz = 0.0;  // at most so many clouds a second, the newest (SubscriberOptions::max_hz); 0: all
         std::optional<bool> strict_hash{};  // as SubscriberOptions::strict_hash
+        std::size_t queue_depth = 1;        // as SubscriberOptions::queue_depth
     };
 
     struct Cloud

@@ -619,7 +619,7 @@ namespace xblick
               subscription(session, "points", std::move(setup), o.local,
                            o.remote == Transport::Raw ? Transport::Raw : Transport::Compressed, o.cuda_device,
                            o.remote == Transport::Auto ? std::optional<Transport>(Transport::Raw) : std::nullopt,
-                           o.strict_hash),
+                           o.strict_hash, o.queue_depth),
               session(session)
         {
         }

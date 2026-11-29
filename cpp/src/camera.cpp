@@ -1621,7 +1621,7 @@ namespace xblick
               session(session_),
               info_latest(o.camera_info ? std::make_shared<detail::Latest>() : nullptr),
               subscription(session_, "image", std::move(setup), o.local, o.remote, o.cuda_device, std::nullopt,
-                           o.strict_hash)
+                           o.strict_hash, o.queue_depth)
         {
         }
 

@@ -4,6 +4,7 @@
 //   xblick-cpp-probe --connect host:7447 --base test/camera/color --transport auto|raw|compressed|compressed_depth|shm|cuda
 //                        [--view] [--frames 10] [--timeout 10] [--camera-info] [--camera-info-topic TOPIC]
 //                        [--points [--local cuda]] [--max-hz 5] [--cuda-device N] [--check-pattern]
+//                        [--queue-depth N]
 //   xblick-cpp-probe --connect host:7447 --params <namespace>/<name> [--set NAME:=VALUE]
 //   xblick-cpp-probe --connect host:7447 --tf-static <camera> [--timeout 10]
 //   xblick-cpp-probe --capture FILE --connect host:7447 [--seconds 5]   (the interop tests: what ** sees)
@@ -17,6 +18,8 @@
 // CameraInfo of a ROS form from that topic (SubscriberOptions::camera_info_topic). --cuda-device: the subscriber works
 // on that GPU (SubscriberOptions::cuda_device; a ROS publisher's CUDA buffers come there, their counters on stderr at
 // the end); --check-pattern: each frame's mismatches against the tests' pattern (frame_id "xb:<seed>").
+// --queue-depth: the reader's queue depth (SubscriberOptions::queue_depth: its token states it, its frames come
+// oldest first).
 // --connect, --listen, --zenoh-mode peer|client: the Zenoh session (SessionOptions); none of them: the PC's router.
 #include <chrono>
 #include <csignal>
@@ -61,6 +64,7 @@ namespace
         options.local = args.get("local", "shm") == "cuda" ? Transport::Cuda : Transport::Shm;
         options.copy = copy;
         options.max_hz = std::stod(args.get("max-hz", "0"));
+        options.queue_depth = std::stoul(args.get("queue-depth", "1"));
         PointCloudSubscriber clouds(session, args.get("base", "test/camera/points"), options);
         const int wanted = std::stoi(args.get("frames", "10"));
         const auto deadline = std::chrono::steady_clock::now() +
@@ -752,6 +756,7 @@ int main(int argc, char** argv)
         options.camera_info = args.flag("camera-info");
         options.camera_info_topic = args.get("camera-info-topic", "");
         options.max_hz = std::stod(args.get("max-hz", "0"));
+        options.queue_depth = std::stoul(args.get("queue-depth", "1"));
         if (args.flag("cuda-device"))
         {
             options.cuda_device = std::stoi(args.get("cuda-device", "0"));

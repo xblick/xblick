@@ -543,6 +543,10 @@ namespace xblick
         // Keep the last so many samples as they came, not decoded, for at(): a partner stream (the depth of a colour
         // frame) read at the stamps of the primary one, so that only the partner frames that are paired are decoded.
         std::size_t keep_recent = 0;
+        // The queue depth of the reader (the spec's rule 13.3.1): its token states it, and it keeps the newest so many
+        // frames not taken yet. Above 1, latest(consume = true) hands them out oldest first, each once; a frame that
+        // leaves the queue untaken counts in overwritten(). latest(consume = false) is the newest one. At least 1.
+        std::size_t queue_depth = 1;
         // A publisher of another type hash stops the reader at once (latest() throws ProtocolError naming both
         // hashes) instead of one warning line and its samples decoded (the spec's section 12); none: the program's
         // --strict-hash.
