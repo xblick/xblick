@@ -1095,13 +1095,15 @@ class XblickApp(App):
         self._show_rerun_streams()
         # the nodes offering parameters: their list_parameters services' tokens (spec 9.5)
         suffix = "/" + parameters.P.LIST_PARAMETERS
+        own_zid = str(self.session.info.zid()) if self.session is not None else ""
         served = set()
         for key in found.tokens:
             try:
                 token = ros.parse_token(key)
             except ros.RosError:
                 continue
-            if token.kind == ros.SERVICE and token.topic.endswith(suffix):
+            # not this interface's own node (every session is a ROS node with the services)
+            if token.kind == ros.SERVICE and token.topic.endswith(suffix) and token.zid != own_zid:
                 served.add(token.topic[:-len(suffix)].lstrip("/"))
         # a node is gone once its token is missing from SERVED_ROUNDS rounds in a row: a round's liveliness query
         # can miss tokens on a loaded PC, and the pane then opened another node

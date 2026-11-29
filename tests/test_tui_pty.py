@@ -180,8 +180,8 @@ def test_parameters_in_a_real_terminal(fake, terminal, tmp_path, size):  # noqa:
         terminal.connect(fake.endpoint)
         terminal.press("5")
         terminal.wait(f"{CAMERA}/tracker")
-        # every program is a ROS node with parameter services: the list is fake_camera, the tracker, and later this
-        # interface's own node xblick (sorted, so the tracker stays second); the highlight follows its node
+        # every program is a ROS node with parameter services: the list is fake_camera, then the tracker (sorted;
+        # the interface's own node is left out)
         terminal.wait("fake_camera")
         terminal.press("Home", "ArrowDown", "Enter")
         terminal.wait("max_boxes")

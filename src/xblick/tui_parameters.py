@@ -24,7 +24,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Checkbox, Input, Label, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
-from . import parameters
+from . import parameters, ros
 from .msg import ParameterDescriptor, ParameterType, ParameterValue
 from .paths import expand_path
 
@@ -179,23 +179,32 @@ class ParametersPane(Vertical):
         if event.option.id == self.key:
             return
         key = event.option.id
-        self._open_timer = self.set_timer(0.3, lambda: self.open(key) if key != self.key else None)
+        # opened only if still highlighted then: a rebuilt list (show_nodes) highlights others for a moment
+        self._open_timer = self.set_timer(0.3, lambda: self.open(key) if key != self.key
+                                          and self._highlighted() == key else None)
+
+    def _highlighted(self) -> str | None:
+        """The node highlighted in the list now."""
+        widget = self.query_one("#param-nodes", OptionList)
+        return widget.get_option_at_index(widget.highlighted).id if widget.highlighted is not None else None
 
     def _close_client(self):
         if self.client is not None:
             self.client.close()
         self.client, self.key = None, None
+        self._generation += 1  # a fetch of the closed client builds nothing
 
     def open(self, key: str):
-        """The node's descriptors and values (in a thread), then its form."""
-        if self.session is None:
+        """The node's descriptors and values (in a thread), then its form; nothing once the app connected anew
+        (a highlight of the old session's list, the new list not shown yet)."""
+        if self.session is None or self.session is not self.app.session:
             return
         self._close_client()
         self._generation += 1
         generation = self._generation
         self.key = key
         self.client = parameters.ParameterClient(self.session, key)
-        client = self.client
+        client, session = self.client, self.session
         self._status(f"asking {key} for its parameters...")
 
         def fetch():
@@ -204,8 +213,15 @@ class ParametersPane(Vertical):
             except (TimeoutError, RuntimeError) as error:
                 self.app.call_from_thread(self._status, f"{key}: {error}", "bold red")
                 return
+            if generation != self._generation:  # another node opened, or the client closed (connected anew)
+                return
             self.app.call_from_thread(self._build, generation, descriptors, values)
-            client.on_event(lambda e: self._from_thread(self._event, generation, e))
+            try:
+                client.on_event(lambda e: self._from_thread(self._event, generation, e))
+            except ros.RosError:
+                if generation == self._generation and session is self.app.session:
+                    raise
+                # the session closed meanwhile (connected anew): nothing of it is shown any more
 
         threading.Thread(target=fetch, name=f"parameters {key}", daemon=True).start()
 
