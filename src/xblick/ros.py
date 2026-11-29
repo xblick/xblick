@@ -1614,6 +1614,11 @@ class RosPublisher(_Entity):
         return self.matches(self.bytes_group)
 
     @property
+    def matching_status(self):
+        """Zenoh's matching status of the bytes' address (as a zenoh.Publisher's)."""
+        return self._outs[self.bytes_group].matching_status
+
+    @property
     def wanted(self) -> bool:
         """``matched``, or a reader on a private address (``private``): the bytes have somebody to go to."""
         return self.matched or bool(self._private)
