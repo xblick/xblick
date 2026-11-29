@@ -37,7 +37,7 @@ import uuid
 import numpy as np
 import pytest
 
-from xblick import _core, ros_cuda, session
+from xblick import _core, ros, ros_cuda, session
 from xblick.camera import CameraPublisher, ImageSubscriber
 from xblick.gpu import CudaImage
 from xblick.msg import CameraInfo
@@ -361,7 +361,7 @@ def test_isaac_resize_reads_our_gpu_frames(tmp, monkeypatch, device):
                                   ros_options=session.RosOptions(DOMAIN, "xblick_gpu_test")) as s:
             camera = CameraPublisher(s, "xbisaac/cam/color", encoding="rgb8", frame_id="xb", camera_info=info,
                                      cuda_device=0)
-            reader = ImageSubscriber(s, "xbisaac/out", transport="ros", device=device)
+            reader = ImageSubscriber(s, "/xbisaac/out/image_raw", transport="raw", device=device)
             buffer = _core.make_device_buffer(0, h * w * 3)
             sent, got = {}, []
             end = time.monotonic() + 60
@@ -653,6 +653,46 @@ def test_a_stock_reader_on_another_gpu_gets_our_frames_as_bytes(tmp, monkeypatch
         assert "IPC import failed" not in box.log("check_a.log")
         assert stats["sent"] == 0 and stats["blocks"] == 0, stats
         assert "gets the CPU form: it uses GPU /dev/nvidia" in caplog.text, caplog.text[-2000:]
+    finally:
+        if camera is not None:
+            camera.close()
+        box.close()
+
+
+@needs_image
+def test_a_stock_reader_without_a_registry_entry_gets_our_frames_as_bytes(tmp, monkeypatch):
+    """A stock CUDA reader (its token says backends:cuda:, so it reads only the key and its private address) whose
+    registry entry the publisher does not find (the publisher looks in an empty directory): the bytes on its private
+    address K/_buf/<gid> (spec 6.1.4), all right, no block made, and nothing on K."""
+    box = box_with_router(IMAGE, tmp, monkeypatch)
+    empty = tmp / "no-registry"
+    empty.mkdir()
+    monkeypatch.setenv(ros_cuda.SHM_ENV, str(empty))
+    camera = None
+    try:
+        install = build_check(box, "")
+        with ros_session(box) as s:
+            topic = "/xbnoreg/cam/color/image_raw"
+            key = ros.data_key(DOMAIN, topic, "sensor_msgs/msg/Image", ros.hash_of("sensor_msgs/msg/Image"))
+            seen = {"key": 0, "private": 0}
+
+            def count(sample):
+                seen["private" if "/_buf/" in str(sample.key_expr) else "key"] += 1
+
+            taps = [s.declare_subscriber(key, count), s.declare_subscriber(f"{key}/_buf/*", count)]
+            camera = CameraPublisher(s, "xbnoreg/cam/color", encoding="rgb8", frame_id="xb:0", cuda_device=0)
+            start_checks(box, install, topic, ["a"])
+            enough = lambda: len(checks(box.log("check_a.log"))) >= 40
+            publish_pattern(camera, 480, 640, 40, until=enough)
+            stats = camera._ros_gpu.stats()
+            camera.close()
+            camera = None
+            for tap in taps:
+                tap.undeclare()
+        lines = checks(box.log("check_a.log"))
+        assert len(lines) >= 40 and all(c["ok"] and c.get("backend") == "cpu" for c in lines), lines[-3:]
+        assert stats["sent"] == 0 and stats["blocks"] == 0, stats
+        assert seen["private"] >= 40 and seen["key"] == 0, seen
     finally:
         if camera is not None:
             camera.close()

@@ -404,12 +404,13 @@ def test_backends_part():
 @needs_cuda
 def test_camera_routes_gpu_frames_to_a_cuda_reader(tmp_path, ros_session, monkeypatch):
     """A stand-in for a Lyrical reader that accepts CUDA buffers (its token, its registry entry with this process as
-    its pid, which maps the registry and has this GPU open), a Lyrical CPU reader and a Jazzy one: the descriptor goes
-    to the first, the CPU form to _buf_cpu, nothing on the key; with the Jazzy reader all on the key in CPU form."""
+    its pid, which maps the registry and has this GPU open), a Lyrical CPU reader and a Jazzy one, of another session:
+    the descriptor goes to the first on its private address, the CPU form to _buf_cpu, nothing on the key (spec 6.1);
+    the Jazzy reader (13 parts) changes nothing and gets nothing (rule 6.1.7)."""
     base = "gpulink/cam/color"
     topic = "/" + base + "/image_raw"
     s = ros_session
-    zid = str(s.info.zid())
+    zid = "0123456789abcdef0123456789abcdef"  # a stock node's session, not this one
     hash_ = ros.hash_of("sensor_msgs/msg/Image")
     key = ros.data_key(91, topic, "sensor_msgs/msg/Image", hash_)
 
@@ -456,14 +457,14 @@ def test_camera_routes_gpu_frames_to_a_cuda_reader(tmp_path, ros_session, monkey
         stats = camera._ros_gpu.stats()
         assert stats["blocks"] >= 1 and stats["sent"] >= 5
 
-        live.append(s.liveliness().declare_token(jazzy_token))  # reads the key only: all on the key
+        live.append(s.liveliness().declare_token(jazzy_token))  # reads the key only: gets nothing, changes nothing
         time.sleep(0.5)
         for x in got.values():
             x.clear()
         for _ in range(3):
             camera.publish(frame)
         time.sleep(0.5)
-        assert got["desc"] == [] and got["cpu"] == [] and len(got["key"]) == 3
+        assert len(got["desc"]) == 3 and len(got["cpu"]) == 3 and got["key"] == []
         for t in live:
             t.undeclare()
     finally:
@@ -737,8 +738,8 @@ def test_image_subscriber_with_a_device_reads_a_ros_topics_cuda_buffers(stand_in
     live = s.liveliness().declare_token(token)
     gpu = cpu = None
     try:
-        gpu = ImageSubscriber(s, topic, transport="ros", device=0)
-        cpu = ImageSubscriber(s, topic, transport="ros")
+        gpu = ImageSubscriber(s, topic, transport="raw", device=0)
+        cpu = ImageSubscriber(s, topic, transport="raw")
         ours = gpu._subscriber
         assert ours.token.backends == ros.CUDA_BACKENDS and cpu._subscriber.token.backends == ros.CPU_BACKENDS
         end = time.monotonic() + 10
