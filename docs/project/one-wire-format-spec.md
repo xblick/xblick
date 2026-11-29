@@ -745,7 +745,9 @@ request does.
    `/<X>/command`: `zid`, the reader's session, and `clock_ns`, its `CLOCK_BOOTTIME` when the status is put
    (`ros.clock_values`, `ros::clock_values`). Python's `ControllerPublisher.status` adds them only while a command
    reader of its command topic in its session takes commands (`Ros.takes_commands`); C++ adds them with
-   `CommandReader::status_values()` (review 3, B1). A sender keeps, per
+   `CommandReader::status_values()`, also only while the reader takes commands (review 3, B1). A stopped reader
+   therefore gives no clock: no sender sends to it, and it does not count among several readers' clocks (rule 8),
+   so a stopped simulation's controller beside a working robot's leaves one clock. A sender keeps, per
    reader session, the offsets `clock_ns` minus its own `CLOCK_BOOTTIME` when the status came, for 2 s
    (`CLOCK_FRESH_S`, `kClockFresh`), and makes the deadline with the largest of them: `now + lead + offset`. Each
    offset is at most the true offset, because the status was stamped before it came, so the deadline is early,
@@ -1045,11 +1047,11 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
      rate ago, and at least 50 ms (`COMMAND_LATE_S`), the player does not send the missed messages at once: the
      command channels end with one line that says how far the playback got, and the other channels go on. Command
      channels play only with pace `wall`. TODO(David): commands in lockstep with a simulation's clock.
-   - **Decided 2026-11-29 (B4):** a playback with a command sender starts only when the sender is ready: a reader
-     matched, its clock fresh and its subscription in ROS's graph. It waits up to `command_wait_s`
+   - **Decided 2026-11-29 (B4):** a playback with a command sender starts only when the sender is ready, by the
+     sender's own rule (`CommandSender.reader()`, rule 9.10.8). It waits up to `command_wait_s`
      (`--command-wait`, 5 s, `COMMAND_WAIT_S`); the pace then starts from the recording's first message. Without a
-     ready reader the playback ends with one line and plays nothing. The first reader's session is pinned (the
-     sender's `target`): when its subscription goes (the reader closed or restarted), its clock stops, or a command
+     ready reader the playback ends with one line and plays nothing. The first reader's session is pinned
+     (`CommandSender.pin`): when its subscription goes (the reader closed or restarted), its clock stops, or a command
      is not sent, the command channels end with one line. The playback never goes on with another session by itself.
    - **Decided 2026-11-29 (review N5):** a confirmation holds for one playback. A position set after the playback
      ended starts a new playback, which leaves every command channel out. A loop repeats the commands, so a looped
