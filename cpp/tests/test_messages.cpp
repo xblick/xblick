@@ -356,6 +356,59 @@ int main()
         }
         expect(truncated, "a truncated Detection3DArray is refused");
 
+        // a forged count is refused by the count itself (CdrReader::count), before any element is built (Python:
+        // test_cdr.py's test_a_count_beyond_the_bytes_left_is_refused_at_once). The payload: `zeros` zero bytes (an
+        // empty header is 12: stamp, frame_id ""), the count `n`, then 64 bytes.
+        const auto forged = [](std::size_t zeros, std::uint32_t n = 1000 * 1000)
+        {
+            std::vector<std::uint8_t> b = {0, 1, 0, 0};
+            b.resize(b.size() + zeros, 0);
+            for (int i = 0; i < 4; ++i)
+            {
+                b.push_back(static_cast<std::uint8_t>(n >> (8 * i)));
+            }
+            b.resize(b.size() + 64, 0);
+            return b;
+        };
+        const auto by_count = [](auto decode, const std::vector<std::uint8_t>& payload)
+        {
+            try
+            {
+                decode(payload);
+                return false;
+            }
+            catch (const CdrError& e)
+            {
+                return std::string(e.what()).find(" elements does not fit in the ") != std::string::npos;
+            }
+        };
+        using B = const std::vector<std::uint8_t>&;
+        expect(by_count([](B b) { return TFMessage::deserialize(b); }, forged(0)), "TFMessage: 10^6 transforms");
+        expect(by_count([](B b) { return DiagnosticArray::deserialize(b); }, forged(12)), "DiagnosticArray: statuses");
+        expect(by_count([](B b) { return JointState::deserialize(b); }, forged(12)), "JointState: 10^6 names");
+        // a JointState without joints (header, names, 3 sequences: 28), the multi-DOF header (12), then names
+        expect(by_count([](B b) { return RobotState::deserialize(b); }, forged(40)), "RobotState: multi-DOF names");
+        expect(by_count([](B b) { return RobotState::deserialize(b); }, forged(44)), "RobotState: transforms");
+        expect(by_count([](B b) { return Float64MultiArray::deserialize(b); }, forged(0)), "Float64MultiArray: dims");
+        expect(by_count([](B b) { return PointCloud2::deserialize(b); }, forged(20)), "PointCloud2: 10^6 fields");
+        expect(by_count([](B b) { return Detection2DArray::deserialize(b); }, forged(12)), "Detection2DArray");
+        expect(by_count([](B b) { return Detection3DArray::deserialize(b); }, forged(12)), "Detection3DArray");
+        // one Detection3D (header 12) whose results claim 10^6 hypotheses, and room for the one detection
+        std::vector<std::uint8_t> one_box = forged(12, 1);
+        const std::vector<std::uint8_t> results = forged(12);
+        one_box.resize(4 + 12 + 4);
+        one_box.insert(one_box.end(), results.begin() + 4, results.end());
+        one_box.resize(one_box.size() + 100, 0);
+        expect(by_count([](B b) { return Detection3DArray::deserialize(b); }, one_box), "Detection3D: results");
+        expect(by_count([](B b) { return Classification::deserialize(b); }, forged(12)), "Classification: results");
+        // lists of large elements: 10 of them cannot be in 64 bytes (a count of at least 1 byte each would pass)
+        expect(by_count([](B b) { return ListControllersResponse::deserialize(b); }, forged(0, 10)),
+               "ListControllers_Response: 10 controllers");
+        expect(by_count([](B b) { return ros2_cdr::GetParametersResponse::deserialize(b); }, forged(0, 10)),
+               "GetParameters_Response: 10 values");
+        expect(by_count([](B b) { return ros2_cdr::ParameterEvent::deserialize(b); }, forged(12, 10)),
+               "ParameterEvent: 10 new parameters");  // stamp, node ""
+
         // rotation matrices to quaternions, through each branch: identity, 90 deg about x, 180 deg about x, y, z
         const auto near = [](const Quaternion& a, const Quaternion& b)
         {

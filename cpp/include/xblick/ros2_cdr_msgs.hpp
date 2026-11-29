@@ -797,7 +797,7 @@ namespace ros2_cdr
             {
                 JointState m;
                 m.header = read_header(r);
-                const std::uint32_t n = r.u32();
+                const std::uint32_t n = r.count(4);  // a name: at least its length
                 for (std::uint32_t i = 0; i < n; ++i)
                 {
                     m.name.push_back(r.string());
@@ -962,10 +962,16 @@ namespace ros2_cdr
                 }
             }
 
+            // the fewest bytes a list element takes (empty strings and sequences, no padding), as in msg.py
+            inline constexpr std::size_t kMinValue = 1 + 1 + 8 + 8 + 4 + 5 * 4;  // type, 4 values, 5 sequences
+            inline constexpr std::size_t kMinParameter = 4 + kMinValue;           // name, value
+            inline constexpr std::size_t kMinDescriptor = 3 * 4 + 1 + 2 + 2 * 4;  // 3 strings, type, 2 bools, ranges
+            inline constexpr std::size_t kMinResult = 1 + 4;                      // successful, reason
+
             template <typename T, typename F>
-            std::vector<T> read_list(CdrReader& r, F read)
+            std::vector<T> read_list(CdrReader& r, std::size_t elementBytes, F read)
             {
-                std::vector<T> items(r.count(1));
+                std::vector<T> items(r.count(elementBytes));  // elementBytes: the fewest an element takes
                 for (T& item : items)
                 {
                     item = read(r);
@@ -996,7 +1002,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             TFMessage m;
-            const std::uint32_t n = r.u32();
+            const std::uint32_t n = r.count(72);  // a TransformStamped: header 12, child 4, transform 56
             for (std::uint32_t i = 0; i < n; ++i)
             {
                 TransformStamped t;
@@ -1037,7 +1043,7 @@ namespace ros2_cdr
             CdrReader r(payload);
             DiagnosticArray m;
             m.header = detail::read_header(r);
-            const std::uint32_t n = r.u32();
+            const std::uint32_t n = r.count(17);  // a DiagnosticStatus: level, 3 strings, its values' count
             for (std::uint32_t i = 0; i < n; ++i)
             {
                 DiagnosticStatus s;
@@ -1045,7 +1051,7 @@ namespace ros2_cdr
                 s.name = r.string();
                 s.message = r.string();
                 s.hardware_id = r.string();
-                const std::uint32_t k = r.u32();
+                const std::uint32_t k = r.count(8);  // a KeyValue: 2 strings
                 for (std::uint32_t j = 0; j < k; ++j)
                 {
                     KeyValue kv;
@@ -1151,11 +1157,11 @@ namespace ros2_cdr
             m.joint_state = detail::read_joint_state(r);
             MultiDOFJointState& d = m.multi_dof_joint_state;
             d.header = detail::read_header(r);
-            for (std::uint32_t i = 0, n = r.u32(); i < n; ++i)
+            for (std::uint32_t i = 0, n = r.count(4); i < n; ++i)
             {
                 d.joint_names.push_back(r.string());
             }
-            for (std::uint32_t i = 0, n = r.u32(); i < n; ++i)
+            for (std::uint32_t i = 0, n = r.count(56); i < n; ++i)
             {
                 Transform& t = d.transforms.emplace_back();
                 t.translation = detail::read_vector3(r);
@@ -1164,13 +1170,13 @@ namespace ros2_cdr
                 t.rotation.z = r.f64();
                 t.rotation.w = r.f64();
             }
-            for (std::uint32_t i = 0, n = r.u32(); i < n; ++i)
+            for (std::uint32_t i = 0, n = r.count(48); i < n; ++i)
             {
                 Twist& t = d.twists.emplace_back();
                 t.linear = detail::read_vector3(r);
                 t.angular = detail::read_vector3(r);
             }
-            for (std::uint32_t i = 0, n = r.u32(); i < n; ++i)
+            for (std::uint32_t i = 0, n = r.count(48); i < n; ++i)
             {
                 Wrench& t = d.wrenches.emplace_back();
                 t.force = detail::read_vector3(r);
@@ -1212,7 +1218,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             Float64MultiArray m;
-            const std::uint32_t n = r.u32();
+            const std::uint32_t n = r.count(12);  // a MultiArrayDimension: label, size, stride
             for (std::uint32_t i = 0; i < n; ++i)
             {
                 MultiArrayDimension& d = m.layout.dim.emplace_back();
@@ -1245,9 +1251,9 @@ namespace ros2_cdr
             e.stamp.sec = r.i32();
             e.stamp.nanosec = r.u32();
             e.node = r.string();
-            e.new_parameters = detail::read_list<Parameter>(r, detail::read_parameter);
-            e.changed_parameters = detail::read_list<Parameter>(r, detail::read_parameter);
-            e.deleted_parameters = detail::read_list<Parameter>(r, detail::read_parameter);
+            e.new_parameters = detail::read_list<Parameter>(r, detail::kMinParameter, detail::read_parameter);
+            e.changed_parameters = detail::read_list<Parameter>(r, detail::kMinParameter, detail::read_parameter);
+            e.deleted_parameters = detail::read_list<Parameter>(r, detail::kMinParameter, detail::read_parameter);
             r.expect_end();
             return e;
         }
@@ -1316,7 +1322,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             DescribeParametersResponse m;
-            m.descriptors = detail::read_list<ParameterDescriptor>(r, detail::read_descriptor);
+            m.descriptors = detail::read_list<ParameterDescriptor>(r, detail::kMinDescriptor, detail::read_descriptor);
             r.expect_end();
             return m;
         }
@@ -1332,7 +1338,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             GetParametersResponse m;
-            m.values = detail::read_list<ParameterValue>(r, detail::read_value);
+            m.values = detail::read_list<ParameterValue>(r, detail::kMinValue, detail::read_value);
             r.expect_end();
             return m;
         }
@@ -1365,7 +1371,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             ParametersRequest m;
-            m.parameters = detail::read_list<Parameter>(r, detail::read_parameter);
+            m.parameters = detail::read_list<Parameter>(r, detail::kMinParameter, detail::read_parameter);
             r.expect_end();
             return m;
         }
@@ -1381,7 +1387,7 @@ namespace ros2_cdr
         {
             CdrReader r(payload);
             SetParametersResponse m;
-            m.results = detail::read_list<SetParametersResult>(r, detail::read_result);
+            m.results = detail::read_list<SetParametersResult>(r, detail::kMinResult, detail::read_result);
             r.expect_end();
             return m;
         }
