@@ -88,7 +88,7 @@ def test_compressed_stream_with_camera_info(sessions):
     assert frame.encoding == "rgb8" and frame.image.shape == image.shape
     assert np.abs(frame.image.astype(int) - image).mean() < 6
     assert frame.stamp_ns == stamp and frame.header.frame_id == "cam"
-    assert frame.seq == 1 and frame.source == "sim" and frame.key == f"{BASE}/image_raw/compressed"
+    assert frame.seq == 1 and frame.source == "sim" and ros.parse_key(frame.key).topic == topics.compressed(BASE)
     assert subscriber.latest() is None  # consumed
     wait_until(lambda: subscriber.camera_info is not None)
     received_info = subscriber.camera_info
@@ -491,9 +491,9 @@ def test_ring_keys_name_their_host(sessions, monkeypatch):  # noqa: F811
     assert not far.subscribed  # nobody on its host reads its ring
     for i in range(1, 6):
         assert far.publish(pattern(i), stamp_ns=i) == []
-        assert near.publish(pattern(i), stamp_ns=i) == [f"{BASE}/image_raw/shm/{_core.host_id()}"]
+        assert near.publish(pattern(i), stamp_ns=i) == [ros.shm_group_key(near._raw.key)]  # one note address
     frame = sub.latest(timeout=5.0)
-    assert frame is not None and frame.source == "near" and frame.key.endswith("/shm/" + _core.host_id())
+    assert frame is not None and frame.source == "near" and frame.key.endswith("/" + ros.SHM_GROUP)
     for p in (sub, far, near):
         p.close()
 
@@ -521,7 +521,7 @@ def test_auto_moves_to_a_ring_that_appears_and_back(sessions, monkeypatch, lag):
                 relay.publish(pattern(stamp - lag), stamp_ns=stamp - lag)
         frame = sub.latest(timeout=0.5)  # one frame published, one read: the store keeps only the newest
         if frame is not None:
-            got.append((frame.stamp_ns, "ring" if frame.key.endswith("/shm/" + _core.host_id()) else "network"))
+            got.append((frame.stamp_ns, "ring" if frame.key.endswith("/" + ros.SHM_GROUP) else "network"))
             np.testing.assert_array_equal(frame.image, pattern(frame.stamp_ns))
         if relay is None and relay_since is None and len(got) >= 30:
             # without a compressed form, as a relay: only the source sends on that key
