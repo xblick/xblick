@@ -22,7 +22,7 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - `--ros-domain`, `--ros-node`, `--ros-params-writable` and `--ros-clock` in every command, in every node that opens its session with `open_from_args` and in the C++ programs, also as read-only node parameters; a program prints its node and domain at the start.
 - A queue depth for stream readers: C++ `SubscriberOptions::queue_depth` and `CloudSubscriberOptions::queue_depth`, `xblick-cpp-probe --queue-depth N`, and in Python `ImageSubscriber(queue_depth=N)` and `PointCloudSubscriber(queue_depth=N)` (`ros.stream_qos` and `ros.SampleQueue` beneath). The reader's token states the depth; above 1, `latest(consume)` hands out the queued frames oldest first, each once, and a frame pushed out of the queue counts as overwritten. The default 1 is the newest frame, as before.
 - C++: the type hashes are constants (`ros::type_hashes()`), Python's values for ROS's types and ours; `tests/test_cpp_hashes.py` compares the two tables.
-- `--strict-hash`, `strict_hash=True` and `SubscriberOptions::strict_hash`: a reader stops at a sample of another type hash. Without them a reader writes one line per publisher and decodes; a sample of another hash that does not decode stops it with `ProtocolError`.
+- `--strict-hash`, `strict_hash=True` and `SubscriberOptions::strict_hash`: a reader stops at a sample of another type hash (a command reader refuses that publisher's samples and goes on). Without them a reader writes one line per publisher and decodes; a sample of another hash that does not decode stops it with `ProtocolError`.
 - Transport `compressed_depth` (C++ `Transport::CompressedDepth`): RVL depth on image_transport's `<base>/image_raw/compressedDepth`, and every message of that plugin (PNG or RVL, 16UC1 and 32FC1) from ROS cameras.
 - ROS cameras as ROS publishes them: a name with a leading `/` is a ROS topic of any name (`/image_raw`, `/resize/image`), with its camera_info beside it or named, in Python, C++, `xblick hz` and `xblick snapshot`; with `auto`, a stream that only a ROS node publishes is read from its topics; `RGBDInputs` pairs a ROS camera's colour and depth.
 - Cameras that exist only as ROS topics in the tools: `xblick list` (marked `ros`), `xblick rerun` (marked `(ROS)`), `xblick record` (under their ROS topic names, as `ros2 bag record` does), and the terminal interface.
@@ -32,7 +32,6 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - A fixed frame that another program sends on `/tf_static` with another parent or transform is one error line, as is a frame with two parents in one program; a second ROS node of the program's name is one warning line.
 - `_core.ros_gid`: the gid of a ROS entity as `rmw_zenoh` makes it, used by both languages.
 - The guide [Durchblick and ROS 2](docs/integrations/ros2.md), the concept page [Addresses](docs/concepts/addresses.md) and the guide [Upgrade from 0.5 to 0.6](docs/guides/upgrade-to-0.6.md).
-
 - Commands on a topic carry a command object, as a command service's request does: the reader's session, a
   deadline on its clock, a count per publisher and the sender's session (spec 9.10). A reader refuses a sample
   without it, a malformed one, one meant for another reader, one whose gid no publisher token names, one past its
@@ -85,7 +84,7 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - C++: a request with a forged list length no longer allocates far more than the request holds.
 - C++: the compressed-cloud reader no longer reads freed memory: the rays table keeps its payload (`xblick-cpp-probe --points --transport compressed` ended with SIGSEGV).
 - The poses of a camera and of a robot (`CameraPoses`, `RobotPoses`) are read from the global `/tf` and `/tf_static`; `TransformBuffer` always reads both.
-- `xblick play` plays every channel of a recording, ours or a rosbag2 of another program (a type xblick lacks with the hash of its schema), as `ros2 bag play` does; command channels (a part `command`, or a type of commands) only when asked: it lists them and asks on a terminal, leaves them out with one line without one, and plays them with `--commands` or a `--key` that names them; a put of `play` that asks for them is refused.
+- `xblick play` plays every channel of a recording, ours or a rosbag2 of another program (a type xblick lacks with the hash of its schema), as `ros2 bag play` does; command channels (every channel that is not camera or sensor data, below) only when asked: it lists them and asks on a terminal, leaves them out with one line without one, and plays them with `--commands` or a `--key` that names them; a put of `play` that asks for them is refused.
 - `xblick play` of a 0.5 recording: a channel of our types no longer keeps its `@1` (play stopped at the compressed cloud), and a played camera has the source `play`.
 - Command messages name a ROS service (`/t/node/set_parameters`) in place of its key.
 - A ring reader moves to a ring that appears (a relay's) at once: a camera and a cloud publisher declare their info record and token after their publishers (an info query in between failed, and the move came up to seconds late), and a reader drops a ring note of another PC as it arrives, in Python and C++ (it replaced this PC's note of the same frame: a frame lost, or one handed out twice).
@@ -115,10 +114,22 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
   a plain error that a caller might retry.
 - A command reader's "said once" lines and per-publisher state are bounded and go with the publisher's token; two
   threads that send at once keep their counts in order.
+- A command sender sends only to a reader that ROS's graph shows (a subscription token of the reader's session on
+  the command topic), so a recorder, a tap or `ros2 topic echo` beside a closed or missing reader no longer makes
+  `send()` report success; it stops at once when the reader's token goes (it went on for up to 2 s). A Python
+  controller's status carries the clock only while a command reader of it takes commands.
+- A command sender sends nothing while its target's status says `commands_stopped`, with that reason (it kept
+  sending); it keeps the readers' refusals per reader and reports its target's, so a second controller's
+  `not_target` no longer hides the target's stop (Python and C++).
+- The controller's status keeps the `refused/<gid>` entry of a publisher with a command taken in the last 2 s before
+  those of other publishers, counts the refusals of unannounced gids in `refused/unannounced` (the sender's
+  `refused_unannounced`), and a stopped reader that was not closed no longer marks a working one of the same session.
 
-- `xblick play` takes every channel that is not camera or sensor data (an allow-list by type, `recording.plain_data`) as a command channel, which plays only when confirmed: ros2_control's `/forward_position_controller/commands`, Isaac Sim's `/joint_command`, nav2's `/goal_pose`, a type of another program, actions' and services' topics, and a controller's status played without `zid` and `clock_ns` (they played unasked, or a replayed clock stopped every live command sender); the test also takes the topic with `--prefix`.
+- `xblick play` takes every channel that is not camera or sensor data (an allow-list by type, `recording.plain_data`) as a command channel, which plays only when confirmed: ros2_control's `/forward_position_controller/commands`, Isaac Sim's `/joint_command`, nav2's `/goal_pose`, a type of another program, actions' and services' topics, and a controller's status played without the recorded reader's values `zid`, `clock_ns`, `refused/<gid>` and `commands_stopped` (they played unasked, or a replayed clock stopped every live command sender); the test also takes the topic with `--prefix`.
 - `xblick play` of a controller's command topic `/<X>/command` sends each command through a command sender with a new command object for the live controller (every command reader refused the replayed commands); `--command-node ZID` names the controller when several statuses come.
 - A confirmation of command channels holds for one playback: a position set after the end starts a playback without them, `--loop` plays them only with `--commands`, and a playback with command channels that did not start looped cannot be looped later.
+- `xblick play` of a rosbag2 refuses, with the reason, a service's event topic and an action's topics, whose schema rosbag2 writes as the service's or action's definition, and a schema without a field of its own; a full type name in a schema part keeps its `srv` or `action`.
+
 ### Known limit
 
 - ROS 2 Jazzy is no target: a Jazzy reader gets no images, compressed images or clouds from our publishers or from Lyrical publishers. Other types work.

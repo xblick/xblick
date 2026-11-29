@@ -702,15 +702,24 @@ request does.
 6. A sample of a command topic that passes reaches the callback with its command object (`Sample.command` in
    Python, `Received::command` in C++). **Decided 2026-11-29** (N3): the reader's values in its controller's status,
    besides the clock of rule 7: per publisher gid that it refused, `refused/<gid as 32 lowercase hex digits>` with
-   the value `<count> <last case>` (for the 16 publishers refused last), and `commands_stopped` with the error once
-   it stopped. Python's `ControllerPublisher.status` adds the values of the session's command readers of its command
-   topic (`Ros.command_status`); C++ takes them from `CommandReader::status_values()`. A sender reads the value of
-   its own gid in the status of its reader and says it in one warning line per reader and case, and in its status
-   (`refused_by_reader`: `<count> <case> (reader session <zid>)`).
+   the value `<count> <last case>`, and `commands_stopped` with the error once it stopped. Only a publisher that a
+   token of the command topic announces gets an entry, 16 at most: first those with a command taken within the last
+   2 s (`RECENT_TAKEN_S`, `kRecentTaken`), then those refused last. The refusals of gids that no token names are one
+   total, `refused/unannounced` with the value `<count> <last case>` (review 3, m3 and m5). Python's
+   `ControllerPublisher.status` adds the values of the session's command readers of its command topic
+   (`Ros.command_status`); C++ takes them from `CommandReader::status_values()`. While one reader of the topic in a
+   session takes commands, only the readers that take them give values. A reader that stopped and was not closed
+   then adds nothing, and only when every reader stopped do their values go into the status (m4). A sender keeps the
+   values per reader session. It reports those of its target, the named one, else the reader that its last command
+   went to: its own gid's value (`refused_by_reader`: `<count> <case> (reader session <zid>)`, one warning line per
+   reader and case) and `refused/unannounced` (`refused_unannounced`). A `not_target` of another reader is that
+   reader's normal case, and the sender says no line for it (review 3, B2).
 7. The sender learns the reader's clock from the controller's status. **Choice of the spec:** a command reader's
    program puts two values into each status on `/<X>/status`, the status topic of the command topic
    `/<X>/command`: `zid`, the reader's session, and `clock_ns`, its `CLOCK_BOOTTIME` when the status is put
-   (`ros.clock_values`, `ros::clock_values`; Python's `ControllerPublisher.status` adds them). A sender keeps, per
+   (`ros.clock_values`, `ros::clock_values`). Python's `ControllerPublisher.status` adds them only while a command
+   reader of its command topic in its session takes commands (`Ros.takes_commands`); C++ adds them with
+   `CommandReader::status_values()` (review 3, B1). A sender keeps, per
    reader session, the offsets `clock_ns` minus its own `CLOCK_BOOTTIME` when the status came, for 2 s
    (`CLOCK_FRESH_S`, `kClockFresh`), and makes the deadline with the largest of them: `now + lead + offset`. Each
    offset is at most the true offset, because the status was stamped before it came, so the deadline is early,
@@ -725,10 +734,20 @@ request does.
    the status must therefore come from the command reader's own session. A bridge that publishes the status from
    another process gives a clock of its own session, and every command is refused `not_target`; this fails safe.
 8. A sender does not send, counts the command in `unsent` and writes one warning line at most every 5 s
-   (`UNSENT_LINE_S`, `kUnsentLine`) with the number of commands not sent, when no reader is matched (Zenoh's matching
-   status), when no reader's clock came within 2 s, when the clocks of more than one reader came and the sender
-   names none (`node`, `target`), when the deadline is out of range (below 0 or above int64), or when the put found
-   no subscriber in that instant. `send()` and `put()` do not raise for these. **Decided 2026-11-29** (N2): they say
+   (`UNSENT_LINE_S`, `kUnsentLine`) with the number of commands not sent, in each of these cases:
+   - no subscriber is matched (Zenoh's matching status);
+   - no reader's clock came within 2 s;
+   - the clocks of more than one reader came and the sender names none (`node`, `target`);
+   - the target reader's status says `commands_stopped`: the sender forgets that reader's clock at once and names
+     the reader's reason (review 3, B2);
+   - the target's session announces no subscription to the command topic in ROS's graph: no subscription token of
+     the topic has the zid of the target's clock (`CommandSender.reader()` in Python, `CommandSender::target()` in
+     C++). Zenoh's matching counts any subscriber, a recorder, a tap or `ros2 topic echo` among them, so it alone is
+     no reader. When the reader's token goes, the next command is not sent (review 3, B1);
+   - the deadline is out of range (below 0 or above int64);
+   - the put found no subscriber in that instant.
+
+   `send()` and `put()` do not raise for these. **Decided 2026-11-29** (N2): they say
    it: Python's `CommandPublisher.send()` returns None in place of the stamp, `CommandSender.put()` and C++'s
    `CommandSender::put()` return false, and the sender's status names the reason of the last unsent command
    (`last_unsent`). `sent` counts only the commands that went to a subscriber. **Choice of the spec:** with two

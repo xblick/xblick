@@ -43,7 +43,7 @@ topic's own key ([Addresses](../concepts/addresses.md#why-nothing-goes-on-k)). O
 | `--ros-node NAME` | the ROS node, as `NAME` or `/namespace/NAME`. The default is described in [One node per program](#one-node-per-program). |
 | `--ros-params-writable` | stock ROS clients may set the program's parameters. Without it they read them, and their sets are refused. Such a set is unchecked and uncounted: see [Parameters and services](#parameters-and-services). |
 | `--ros-clock KEY` | the program's clock topic `/KEY` also goes to ROS's `/clock`: see [The clock](#the-clock). |
-| `--strict-hash` | every reader of the program stops at a sample of another type hash. |
+| `--strict-hash` | every reader of the program, except a command reader, stops at a sample of another type hash. |
 
 `--no-ros`, `--ros` and the variable `XBLICK_ROS` are removed. Each ends a program with one line.
 
@@ -61,7 +61,8 @@ with a digit. `topics.ros_topic` makes such names from values, for example `/tra
 A reader subscribes with a wildcard in place of the type hash. A publisher whose type has another hash gives one
 warning line, and the reader decodes its samples. A sample that does not decode then stops the reader with a
 `ProtocolError` that names both hashes. With `strict_hash=True` or `--strict-hash`, the first sample of another hash
-stops the reader. A stock ROS reader gets nothing from a publisher with another hash.
+stops the reader. A command reader never stops for another hash: it refuses that publisher's samples
+([Commands](#commands)). A stock ROS reader gets nothing from a publisher with another hash.
 
 ### Commands
 
@@ -82,13 +83,17 @@ ahead of it. It checks the deadline again right before the command takes effect.
 takes no more commands: its reader refuses them, and its status says so. A sender learns the reader's clock from the
 controller's status, which carries the values `zid` and `clock_ns`. It takes them only from a status whose publisher
 ROS's graph announces with that `zid`, so the status must come from the reader's own session. The status also
-carries the reader's refusals per publisher, which the sender reads and reports. A controller of its own must put
+carries the reader's refusals per publisher and a total of the refusals of publishers it does not know. The sender
+reads and reports those of its target. A controller of its own must put
 these values into its status: in C++, `ros::CommandReader::status_values()` gives them. The
 [wire specification](../project/one-wire-format-spec.md#910-the-command-object-on-a-topic) has every rule.
 
 A command stream keeps the delivery of 0.5: the newest command goes out, and one that the network cannot take is
-dropped. A sender sends nothing while no reader is matched, while no reader's clock is known, or while two readers'
-clocks are and the sender names neither. `send()` then returns None in place of the stamp. The sender counts those
+dropped. A sender sends only to a reader that ROS's graph shows: the session of the reader's clock must announce a
+subscription to the command topic. Another subscriber, such as a recorder or `ros2 topic echo`, does not count. A
+controller's status carries the clock only while a command reader of the controller takes commands. A sender sends
+nothing while no such reader is there, while its reader's status says `commands_stopped`, or while two readers'
+clocks are known and the sender names neither. `send()` then returns None in place of the stamp. The sender counts those
 commands, says it in one warning line at most every 5 s, and goes on. It names the readers in one warning line when
 more than one subscribes to its command topic, for example a simulation and a robot on one domain.
 
@@ -245,7 +250,8 @@ image topic `/T` it records one form, chosen by the image's encoding: `/T/compre
 `32FC1`, `/T/compressed` for 8-bit images, else `/T` itself; a form that is the only one offered is taken as it is.
 image_transport offers every installed plugin for every image, and its `compressed` form of a depth image is 8-bit
 JPEG. Where more than one form is offered, the recorder reads the encoding from one message of `/T` (or the format of
-`/T/compressed`) first, and prints the form it chose. It records the camera_info beside it. With `--points` it records the PointCloud2 topics too. `xblick play` plays these
+`/T/compressed`) first, and prints the form it chose. It records the camera_info beside it. With `--points` it
+records the PointCloud2 topics too. `xblick play` plays these
 channels as it plays a rosbag2: a camera on image_transport's names, `/<base>/image_raw`, its compressed or its
 compressedDepth form with `/<base>/camera_info`, becomes the stream `<base>` of ours. A compressedDepth form is
 decoded and compressed again as a live camera's frames are. Other topics play on their keys and their ROS topics.
@@ -496,8 +502,8 @@ publisher prints one line that names the reason.
 
 The publisher keeps the CUDA ring as it is. While at least one such reader is there, it copies each frame on the GPU
 into a block of a small pool of its own and sends the block's descriptor to the reader's private address
-`K/_buf/<its gid>` ([Addresses](../concepts/addresses.md)). The reader maps the block in place. The publisher allocates nothing before the first such reader appears, and it removes the blocks and their
-files when it closes.
+`K/_buf/<its gid>` ([Addresses](../concepts/addresses.md)). The reader maps the block in place. The publisher
+allocates nothing before the first such reader appears, and it removes the blocks and their files when it closes.
 
 The publisher never waits for a reader. It rewrites a block only when no reader holds the block. It also waits until
 as many frames as the readers' queues hold have gone out since the block's last frame, so that no queued message

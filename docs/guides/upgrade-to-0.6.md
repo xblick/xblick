@@ -48,9 +48,9 @@ Each removed option or setting ends a program with one line. Leave it out.
 | `--via-ros` of `xblick-cpp-probe` | nothing: the probe no longer reads the option, and its parameter calls are ROS service calls |
 | the transports `ros`, `ros_compressed`, `ros_compressed_depth` | `transport 'ros': removed in xblick 0.6, where every publisher is on ROS's keys; raw reads the same topic`. `ros_compressed` maps to `compressed`, and `ros_compressed_depth` to `compressed_depth`. |
 
-`--ros-domain`, `--ros-node`, `--ros-params-writable` and `--ros-clock` stay. `--strict-hash` is new: every reader
-of the program then stops at a sample of another type hash. Without it a reader writes one warning line and decodes
-the samples ([A different type hash](../integrations/ros2.md#a-different-type-hash)).
+`--ros-domain`, `--ros-node`, `--ros-params-writable` and `--ros-clock` stay. `--strict-hash` is new: every reader of
+the program, except a command reader, then stops at a sample of another type hash. Without it a reader writes one
+warning line and decodes the samples ([A different type hash](../integrations/ros2.md#a-different-type-hash)).
 
 ## Images, rings and clouds
 
@@ -88,7 +88,7 @@ it.
 | `xblick/sessions/<zid>/program` | `xblick/<domain>/sessions/<zid>/program` |
 | `<base>/info`, `<base>/info/<host>/<id>`, `<base>/want/<host>/<id>` | `xblick/<domain>/<base>/info`, `.../info/<PC id>/<id>`, `.../want/<PC id>/<id>` |
 | `<camera>/<node>/<name>/info` | `xblick/<domain>/<camera>/<node>/<name>/info` |
-| `<key>/sent` of a blocking publisher | `xblick/<domain>/<key>/sent` |
+| `<key>/sent` of a blocking publisher | `xblick/<domain>/<topic without the leading />/sent/<gid>` per publisher entity of a topic, `xblick/<domain>/<key>/sent` for a key of ours |
 | `<world>/events` | `xblick/<domain>/<world>/events` |
 | `xblick/<name>/control`, `xblick/<name>/status` | `xblick/<domain>/<name>/control`, `xblick/<domain>/<name>/status` |
 | `xblick/mps/<name>` | `xblick/<domain>/mps/<name>` |
@@ -132,9 +132,11 @@ These rules apply:
 - The checks of 0.5 on a command stay: the node, the deadline and the stamp.
 - A sender takes the controller's clock from its status, and only from a status whose publisher ROS's graph
   announces with the status's `zid`. A controller that reads commands puts `zid` and `clock_ns` into its status from
-  the reader's own session, and its refusals per publisher (`ControllerPublisher.status` does it; in C++
-  `ros::CommandReader::status_values()`). Without that status, a client sends nothing: it counts the commands as
-  unsent and says it in one line every 5 s.
+  the reader's own session, and its refusals per publisher (`ControllerPublisher.status` does it while a command
+  reader of the controller takes commands; in C++ `ros::CommandReader::status_values()`). Without that status, a
+  client sends nothing: it counts the commands as unsent and says it in one line every 5 s.
+- A sender sends only while the reader's session announces a subscription to the command topic, and not while the
+  reader's status says `commands_stopped`. A recorder or another subscriber of the topic does not count as a reader.
 - `CommandPublisher.send()` returns None for a command it did not send, in place of the stamp.
 - A controller whose command callback raises takes no more commands: `check()` raises, and its status says so.
 - `session.CommandQuery` takes `ros_head` and `command` as keywords only, and both are on by default: it refuses a
@@ -165,7 +167,8 @@ its metadata. `play` publishes the channel on the topic of 0.6, with the source 
 | `<world>/events` | the own key `xblick/<domain>/<world>/events` |
 | any other key `X` of a ROS type | `/X` |
 
-A channel whose key is no ROS name is not played, and `play` writes one line for it. A recording of 0.6 names each typed channel by its topic, as `ros2 bag record` does.
+A channel whose key is no ROS name is not played, and `play` writes one line for it. A recording of 0.6 names each
+typed channel by its topic, as `ros2 bag record` does.
 
 `xblick play` plays every channel of a recording, of 0.5, of 0.6 or a bag of another program, except its command
 channels: every channel that is not camera or sensor data, such as a type of another program, ros2_control's
