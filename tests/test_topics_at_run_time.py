@@ -109,8 +109,11 @@ def test_a_command_without_our_part_is_refused():
             _put_raw(a, "/cmdrobot/controller/arms/command", RobotState.TYPE, plain, ros.hash_of(RobotState.TYPE))
             _wait(lambda: refused, "the refusal")
             assert "without xblick's part of the attachment" in refused[0] and not taken
+            from xblick.controller import ControllerPublisher
+            state = ControllerPublisher(b, "cmdrobot", "arms", ["time"], [], "base")  # the reader's clock (9.10.7)
             sender = CommandPublisher(a, "cmdrobot", "arms", root_frame="base")
-            _wait(lambda: (sender.send(joints={"j": 0.1}), taken)[1], "a command of ours")
+            _wait(lambda: (state.status({}), sender.send(joints={"j": 0.1}), taken)[2], "a command of ours")
             sender.close()
+            state.close()
         finally:
             reader.close()

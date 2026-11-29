@@ -1846,8 +1846,8 @@ class CommandSender:
         self.publisher = node.publisher(topic, type_name, STREAM_QOS)
         pattern = "/".join([ADMIN_SPACE, str(node.ros.domain), "*", "*", "*", SUBSCRIPTION, "*", "*", "*",
                             mangle(topic), "**"])
-        self._readers = _Polled(self.publisher._raw.liveliness().declare_subscriber(pattern, history=True),
-                                self._on_reader, f"ros command readers {topic}")
+        # in Zenoh's thread (no thread of its own: it ends with the session, as the publisher)
+        self._readers = self.publisher._raw.liveliness().declare_subscriber(pattern, self._on_reader, history=True)
         self.clock = CommandClock(node, status_topic)
 
     @property
