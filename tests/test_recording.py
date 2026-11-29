@@ -730,7 +730,8 @@ def write_foreign_bag(path, messages=10):
     with open(path, "wb") as stream:
         writer = mcap.writer.Writer(stream)
         writer.start(profile="ros2", library="rosbag2")
-        schema = {"rosgraph_msgs/msg/Clock": MSGDEFS["rosgraph_msgs/msg/Clock"], "test_msgs/msg/Order": ORDER, "geometry_msgs/msg/Twist": TWIST,
+        schema = {"rosgraph_msgs/msg/Clock": MSGDEFS["rosgraph_msgs/msg/Clock"], "test_msgs/msg/Order": ORDER,
+                  "geometry_msgs/msg/Twist": TWIST,
                   "sensor_msgs/msg/JointState": MSGDEFS["sensor_msgs/msg/JointState"]}
         ids = {name: writer.register_schema(name, "ros2msg", text.encode()) for name, text in schema.items()}
         topics_ = {"/clock": "rosgraph_msgs/msg/Clock", "/order": "test_msgs/msg/Order",

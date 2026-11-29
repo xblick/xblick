@@ -214,8 +214,9 @@ topic as it is.
 
 A bag with both `image_raw` and `image_raw/compressed` of one stream plays `image_raw`. `play` says so in one line.
 A channel whose schema is not in rosbag2's `ros2msg` encoding, and whose type Durchblick does not know, is not
-played, with one line. The playback is a ROS node as every program is, so ROS nodes read its topics. rosbag2's sqlite3 storage (`.db3` files) is refused with a message, and so is a bag that
-rosbag2 compressed (`ros2 bag record --compression-mode file` or `message`). Convert such a bag to uncompressed MCAP:
+played, with one line. The playback is a ROS node as every program is, so ROS nodes read its topics. rosbag2's
+sqlite3 storage (`.db3` files) is refused with a message, and so is a bag that rosbag2 compressed
+(`ros2 bag record --compression-mode file` or `message`). Convert such a bag to uncompressed MCAP:
 
 ```yaml
 # out.yaml
