@@ -242,6 +242,15 @@ namespace xblick::ros
 
     std::string own_key(int domain, std::string_view rest)
     {
+        // every leading and trailing '/' goes, as Python's topics.own (key.strip('/'))
+        while (not rest.empty() and rest.front() == '/')
+        {
+            rest.remove_prefix(1);
+        }
+        while (not rest.empty() and rest.back() == '/')
+        {
+            rest.remove_suffix(1);
+        }
         return std::string(protocol::kOwn) + "/" + std::to_string(domain) + "/" + std::string(rest);
     }
 
