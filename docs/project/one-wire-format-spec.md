@@ -227,11 +227,10 @@ These facts decide the rules above. They are not ours to change.
    (`graph_cache.cpp:867-898`).
 5. Its own token always names `cpu` (`rmw_publisher_data.cpp:116-119`).
 
-TODO (David): rule 6.1.2 lets a reader on another PC make a publisher write its ring and send notes over the
-network. This happens only when a relay of ours runs on the reader's PC, because a reader selects a ring only on its
-publisher's PC. Should the ring addresses carry the PC, as the ring keys of 0.5 do? The addresses would be
-`K/_buf_xblick_shm/<PC id>` and `K/_buf_xblick_cuda/<PC id>`. Stock readers never listen there, so the change would
-be safe for them.
+6. **Decided 2026-11-29:** the ring addresses carry no PC id. They are `K/_buf_xblick_shm` and `K/_buf_xblick_cuda`
+   for the readers of every PC. A ring reader drops a note whose `host` is another PC (rule 6.2.7). A reader on
+   another PC makes a publisher write its ring only where a relay of ours works on that PC, because a reader selects a
+   ring only on its publisher's PC.
 
 ## 7. Ring notes
 
@@ -436,17 +435,17 @@ texts. Both implementations must give these values.
 The ring notes need no hash on the wire, because they have no key. Their hashes are for recordings and for a later
 ROS package.
 
-Two ROS types of ours have no hash in the table yet:
+Two ROS packages that a base install of ROS does not have:
 
 - `moveit_msgs/msg/RobotState`, a controller's command. `ros.message_hash` over its text in `msgdefs.py` gives
   `RIHS01_7c516dc15713e545cb2836c5ca745fbdcfcc10de4855a41c83e6b4bf1afc3f83`. That text is moveit_msgs' branch
   `ros2`.
-- `controller_manager_msgs/srv/ListControllers`, `SwitchController` and `UnloadController`. Their texts are not in
-  the repository as `.srv` files.
+- `controller_manager_msgs/srv/ListControllers`, `SwitchController` and `UnloadController`.
 
-TODO (David): may the gate take these hashes from a Lyrical install? It needs the packages of moveit_msgs and
-controller_manager_msgs. Until then, `RobotState` takes the value above, and the controller manager's
-services take no ROS key.
+7. **Decided 2026-11-29:** the hashes of `moveit_msgs` and `controller_manager_msgs` are computed with
+   `ros.message_hash` and `ros.service_hash` from our definitions of these types (`msgdefs.py`,
+   `controller_manager.py`). A container test compares them with a Lyrical install where that install has the
+   package. No program of ours needs ROS at run time.
 
 ## 9. Every form of 0.5 and its place in 0.6
 
@@ -503,9 +502,9 @@ as in 0.5. A ROS service would need a request type of its own.
 status's `name` stays the node's name. A reader of one camera's diagnostics keeps the statuses of that
 `hardware_id`. The attachment's `zid` stays.
 
-TODO (David): a reader of one camera's transforms (`TransformSubscriber(camera)`, `StaticTransformSubscriber(camera)`,
-the pairing of depth and colour) reads the global topics in 0.6. Should it keep every transform, or only those whose
-frames belong to the camera's streams (their `frame_id`)?
+**Decided 2026-11-29:** a reader of transforms (`TransformSubscriber`, `StaticTransformSubscriber`, the pairing of
+depth and colour) reads the global `/tf` and `/tf_static` and keeps every transform, as a ROS tf buffer does. Its
+`camera` argument names no topic any more.
 
 ### 9.4 Node results
 
@@ -536,19 +535,20 @@ This is `RosService` and `RosClient` of today. Our caller counts the nodes of a 
 | `<robot>/odom` | `/<robot>/odom` | `nav_msgs/msg/Odometry` |
 | `<robot>/wrench/<sensor>` | `/<robot>/wrench/<sensor>` | `geometry_msgs/msg/WrenchStamped` |
 | `<world>/tf` | `/tf` | `tf2_msgs/msg/TFMessage` |
-| `<world>/clock` | `/clock` | `rosgraph_msgs/msg/Clock` |
+| `<world>/clock` | `/<world>/clock` | `rosgraph_msgs/msg/Clock` |
 | `<world>/events` | own key `<world>/events` | JSON |
-| `<robot>/command/joints` | `/<robot>/command/joints`, strict | `sensor_msgs/msg/JointState` |
-| `<robot>/command/tf` | `/<robot>/command/tf`, strict | `tf2_msgs/msg/TFMessage` |
+| `<robot>/command/joints` | unchanged, a command key of 0.5 (section 9.9) | `sensor_msgs/msg/JointState` |
+| `<robot>/command/tf` | unchanged, a command key of 0.5 (section 9.9) | `tf2_msgs/msg/TFMessage` |
 
-TODO (David): the design note puts the clock on `/clock`. A world's clock then goes there without
-`--ros-clock`. Is `--ros-clock` removed, or does it stay for a clock key of another name?
+**Decided 2026-11-29:** the clock stays a topic per world, `/<world>/clock`. `--ros-clock KEY` stays. A program
+with `--ros-clock <world>/clock` also sends that clock on ROS's global `/clock`, with the same payload and its own
+publisher entity.
 
 ### 9.7 Controller and controller manager
 
 | Key of 0.5 | Topic or service of 0.6 | Type |
 | --- | --- | --- |
-| `<ctl>/command` | `/<ctl>/command`, strict | `moveit_msgs/msg/RobotState` |
+| `<ctl>/command` | unchanged, a command key of 0.5 (section 9.9) | `moveit_msgs/msg/RobotState` |
 | `<ctl>/status` | `/<ctl>/status` | `diagnostic_msgs/msg/DiagnosticArray` |
 | `<ctl>/joint_states` | `/<ctl>/joint_states` | `sensor_msgs/msg/JointState` |
 | `<ctl>/tf` | `/<ctl>/tf` | `tf2_msgs/msg/TFMessage` |
@@ -556,24 +556,35 @@ TODO (David): the design note puts the clock on `/clock`. A world's clock then g
 | `<ctl>/record` | `/<ctl>/record` | `std_msgs/msg/Float64MultiArray` |
 | `<ctl>/diagnostics` | `/diagnostics`, `hardware_id` = `<ctl>` | `diagnostic_msgs/msg/DiagnosticArray` |
 | `<ctl>/hands/joint_states` | `/<ctl>/hands/joint_states` | `sensor_msgs/msg/JointState` |
-| `<ctl>/torque_step`, queryable | `/<ctl>/torque_step`, a ROS service | `xblick_msgs/srv/TorqueStep` |
-| `<robot>/controller_manager/<service>`, queryables | `/<robot>/controller_manager/<service>`, ROS services | `controller_manager_msgs/srv/*`, `xblick_msgs/srv/*` |
+| `<ctl>/torque_step`, queryable | unchanged, a control key of 0.5 (section 9.9) | `xblick_msgs/srv/TorqueStep` |
+| `<robot>/controller_manager/<service>`, queryables | unchanged, control keys of 0.5 (section 9.9) | `controller_manager_msgs/srv/*`, `xblick_msgs/srv/*` |
 
 **Choice of the spec:** `<ctl>/tf` stays a topic of its own. Its frames `<tcp>/measured`, `<tcp>/reference` and
 `<tcp>/target` describe one control cycle, and on `/tf` they would clash with the robot's frames.
 
-TODO (David): 0.5 never sends a key with a part `command` to ROS (`ros.commanding`,
-`test_command_keys_never_go_to_ros`). With one wire format these topics are on ROS's keys, and any node of the
-domain can publish on them. The design note's section 6 assumes this. Is it accepted? The strict hash check
-(section 12) applies, but it does not keep a stock node with the right type from sending commands.
+### 9.9 Command and control keys
+
+TODO (David): this question is open. 0.5 never sends a key with a part `command` to ROS (`ros.commanding`,
+`test_command_keys_never_go_to_ros`). With one wire format these topics would be on ROS's keys, and any node of the
+domain could publish on them. The strict hash check (section 12) does not keep a stock node with the right type
+from sending commands.
+
+Until David answers, these rules hold:
+
+1. Every command and control key stays where 0.5 has it, with the payload, the Zenoh encoding and the JSON
+   attachment of 0.5. It is a key of ours, never a ROS key, and it has no domain. These are `<ctl>/command`,
+   `<robot>/command/joints`, `<robot>/command/tf`, `<ctl>/torque_step` and the queryables
+   `<robot>/controller_manager/<service>`.
+2. No ROS token announces them, and no publication goes to a ROS key for them.
+3. One function decides it in each language (`ros.commanding` in Python), so that a later answer changes one place.
 
 ### 9.8 Other keys
 
 | Key of 0.5 | Place in 0.6 |
 | --- | --- |
-| `<key>/sent`, queryable of a blocking publisher | own key `<topic without the leading />/sent` |
-| `xblick/sessions/<zid>/program`, token and queryable | unchanged |
-| `xblick/<name>/control`, `xblick/<name>/status` of the record and play node | unchanged |
+| `<key>/sent`, queryable of a blocking publisher | own key `xblick/<domain>/<topic without the leading />/sent` |
+| `xblick/sessions/<zid>/program`, token and queryable | own key `xblick/<domain>/sessions/<zid>/program` |
+| `xblick/<name>/control`, `xblick/<name>/status` of the record and play node | own keys `xblick/<domain>/<name>/control` and `xblick/<domain>/<name>/status` |
 
 ## 10. RVL depth
 
@@ -586,32 +597,33 @@ domain can publish on them. The design note's section 6 assumes this. Is it acce
 4. These are the bytes of 0.5. Only the topic changes.
 5. A stream with the codec PNG for 16-bit images stays on `/<base>/image_raw/compressed`.
 
-The size comparison that the design note asks for is pending.
-
-TODO (David): the RVL message of 0.5 is already the plugin's message, byte for byte. What should the comparison
-compare: RVL against the plugin's PNG on `compressedDepth`, or RVL against our 16-bit PNG on `compressed`?
+6. **Decided 2026-11-29:** the design note's size comparison does not take place. The RVL message of 0.5 is
+   already the plugin's message, byte for byte, so nothing differs but the topic.
 
 ## 11. What stays on our own keys
 
-Our own keys have no domain and no type hash. A program reads and writes them as in 0.5.
+1. **Decided 2026-11-29:** every key of ours starts with `xblick/<domain>/`, `<domain>` as in rule 2.4. Two setups
+   on two ROS domains then do not see each other's records and statuses. A key of 0.5 that starts with `xblick/`
+   takes `xblick/<domain>/` in place of `xblick/`. Every other key of ours of 0.5 takes `xblick/<domain>/` before it.
+2. Our own keys have no type hash. A program reads and writes them as in 0.5, the prefix aside.
+3. The command and control keys of section 9.9 are no keys of this section. They stay as in 0.5, without a prefix.
 
 | Key | Kind | Content |
 | --- | --- | --- |
-| `xblick/sessions/<zid>/program` | liveliness token and queryable | the program record, JSON, `v` 1 ([protocol](../concepts/protocol.md#every-program-declares-itself)) |
-| `<base>/info` | queryable | the stream's info record, JSON, `v` 5 (section 9.1) |
-| `<base>/info/<PC id>/<id>` | liveliness token | a stream publisher, `<id>` 16 hex digits |
-| `<base>/want/<PC id>/<id>` | liveliness token | a reader that wants a ring on that PC |
-| `<camera>/<node>/<name>/info` | queryable | the detections' info record, JSON |
-| `<topic without the leading />/sent` | queryable | a blocking publisher's count, JSON, `v` 1 |
-| `<world>/events` | samples | task events, JSON, `v` 1 |
-| `xblick/<name>/control` | samples and queryable | the record and play node's commands, text or JSON |
-| `xblick/<name>/status` | samples and queryable | its status, JSON |
+| `xblick/<domain>/sessions/<zid>/program` | liveliness token and queryable | the program record, JSON, `v` 1 ([protocol](../concepts/protocol.md#every-program-declares-itself)) |
+| `xblick/<domain>/<base>/info` | queryable | the stream's info record, JSON, `v` 5 (section 9.1) |
+| `xblick/<domain>/<base>/info/<PC id>/<id>` | liveliness token | a stream publisher, `<id>` 16 hex digits |
+| `xblick/<domain>/<base>/want/<PC id>/<id>` | liveliness token | a reader that wants a ring on that PC |
+| `xblick/<domain>/<camera>/<node>/<name>/info` | queryable | the detections' info record, JSON |
+| `xblick/<domain>/<topic without the leading />/sent` | queryable | a blocking publisher's count, JSON, `v` 1 |
+| `xblick/<domain>/<world>/events` | samples | task events, JSON, `v` 1 |
+| `xblick/<domain>/<name>/control` | samples and queryable | the record and play node's commands, text or JSON |
+| `xblick/<domain>/<name>/status` | samples and queryable | its status, JSON |
+
+In the tables of sections 9 and 15.1, "own key `X`" is the key `xblick/<domain>/X` of this section.
 
 The rings keep their names of 0.5 (`random_name` in `cpp/src/ring.cpp`). A host ring's segment in `/dev/shm` is
 `/xblick-<16 hex digits>`. A GPU ring's endpoint, an abstract Unix socket, is `xblick-<16 hex digits>`.
-
-TODO (David): our own keys have no domain, so two setups on two ROS domains see each other's info records and
-statuses. Should our own keys start with `xblick/<domain>/`?
 
 ## 12. A different type hash
 
@@ -630,11 +642,10 @@ statuses. Should our own keys start with `xblick/<domain>/`?
 7. The strict option: `strict_hash=True` on every subscriber in Python, `SubscriberOptions::strict_hash` in C++,
    and `--strict-hash` on the command line, which sets it for every reader of the program. **Choice of the spec:**
    the names are proposals.
-8. A reader of a command topic is always strict. A command topic has a part `command` (`ros.commanding`):
-   `/<ctl>/command`, `/<robot>/command/joints` and `/<robot>/command/tf`.
+8. A reader of a command topic is always strict. A command topic has a part `command` (`ros.commanding`). While
+   section 9.9 keeps the command keys of 0.5, no command topic exists on ROS's keys, and the rule applies to none.
 9. Services and clients use the exact key. A different hash reaches nothing. This holds for every service,
-   among them the commands `set_parameters`, `set_parameters_atomically`, `torque_step`, `switch_controller`,
-   `unload_controller` and `create_controller`.
+   among them the commands `set_parameters` and `set_parameters_atomically`.
 10. A stock subscriber subscribes to the exact key. It gets nothing from a publisher with another hash.
 
 ## 13. QoS
@@ -650,7 +661,7 @@ The QoS part is `<reliability>:<durability>:<history>,<depth>:<deadline sec>,<de
 
 | Endpoint | Reliability | Durability | History, depth | QoS part |
 | --- | --- | --- | --- | --- |
-| publishers and readers of images, compressed images, camera_info, clouds, detections, imu, diagnostics, robot state, `/clock`, commands, and every other topic | reliable | volatile | keep last 1 | `::,1:,:,:,,` |
+| publishers and readers of images, compressed images, camera_info, clouds, detections, imu, diagnostics, robot state, `/clock`, and every other topic | reliable | volatile | keep last 1 | `::,1:,:,:,,` |
 | `/tf`, publisher and reader | reliable | volatile | keep last 100 | `::,100:,:,:,,` |
 | `/tf_static`, publisher | reliable | transient local | keep last 1 | `:1:,1:,:,:,,` |
 | `/tf_static`, reader | reliable | transient local | keep last 100 | `:1:,100:,:,:,,` |
@@ -663,13 +674,11 @@ These are `STREAM_QOS`, `TF_QOS`, `TF_STATIC_QOS`, `TF_STATIC_READ_QOS` and `PAR
 
 1. Queue depth of a reader: the depth of its keep-last history. The reader keeps that many newest samples. Its token
    states the depth. The default is that of 13.2.
-2. Reliable: a publisher or a reader with this setting is reliable with keep-all history. Its token states history
-   2 and the depth as given. **Choice of the spec:** this replaces `blocking=True` of 0.5 and keeps its `/sent`
-   count.
-3. A camera's image and cloud publishers refuse the setting. A camera never waits for a slow reader.
-
-TODO (David): "reliable" names a setting whose effect is blocking. Our default is reliable in ROS's sense already.
-Is the name `reliable` wanted, or `blocking` as in 0.5?
+2. Blocking: a publisher or a reader with this setting is reliable with keep-all history. Its token states history
+   2 and the depth as given. It keeps the `/sent` count of `blocking=True` of 0.5.
+3. **Decided 2026-11-29:** the setting keeps its name of 0.5, `blocking`. The design note's "reliable" is this
+   setting.
+4. A camera's image and cloud publishers refuse the setting. A camera never waits for a slow reader.
 
 ### 13.4 Zenoh options from the QoS
 
@@ -735,13 +744,14 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
 | `<camera>/tf`, `<robot>/tf`, `<world>/tf` | `/tf` | `tf2_msgs/msg/TFMessage` |
 | `<camera>/tf_static` | `/tf_static` | `tf2_msgs/msg/TFMessage` |
 | `<camera>/diagnostics`, `<ctl>/diagnostics` | `/diagnostics`, `hardware_id` set to `<camera>` or `<ctl>` where it is empty | `diagnostic_msgs/msg/DiagnosticArray` |
-| `<world>/clock` | `/clock` | `rosgraph_msgs/msg/Clock` |
+| `<world>/clock` | `/<world>/clock` | `rosgraph_msgs/msg/Clock` |
 | `<world>/events`, JSON | own key `<world>/events` | JSON |
+| a command key of section 9.9 | the same key, as in 0.5 | its encoding of 0.5 |
 | any other key `X` with encoding `application/cdr;<type>` | `/X` | `<type>` |
 | a channel without a Zenoh key (a ROS camera, `ros2 bag record`) | its topic as it is | its schema |
 
 1. A channel whose key is no ROS name (rule 2.1) is not played. `xblick play` writes one warning line for it.
-2. A channel of a command topic plays only with `--keys` naming it, as in 0.5.
+2. A channel of a command key plays only with `--keys` naming it, as in 0.5. It goes to its key of 0.5 (section 9.9).
 3. The player answers `<base>/info` from the channel's info record and sets `v` to 5.
 4. **Choice of the spec:** a recording of 0.6 names each typed channel by its topic, with its schema and no Zenoh
    key in the metadata. A JSON channel keeps its Zenoh key. `xblick play` tells the two versions apart by the
@@ -755,7 +765,7 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
 | --- | --- |
 | `src/xblick/ros.py` | `encode_attachment` and `decode_attachment` (the tail, rules 5.2 and 5.3); `Token` and `parse_token` (14th part on publishers, escaping by rule 4.8); new `escape_backend_field`; `backends_of` (publishers: `backends:cpu:;xblick:<PC id>`); `BUFFER_FIELDS` and `TYPE_HASHES` with our types; `data_key` and a new `data_pattern` (the `*` of rule 3.6); `cpu_group_key`, `buffer_key`, new `shm_group_key` and `cuda_group_key`; `RosPublisher` (put per address, matched per address, one sequence number per message); `RosSubscriber` (wildcard, hash check, strict, the tail handed to the callback); `Qos` (the two settings); remove `ENABLE_ENV`, `enabled_by_environment`, `NEEDS_ROS`, `offered_topic`, `mirror`, `mirror_tf`, `Readers` |
 | `src/xblick/topics.py` | the key functions become topic functions; remove `shm`, `cuda`, `cloud_shm`, `cloud_cuda`, `ring_place`, `advanced_history`; new `ros_part` and `ros_topic` |
-| `src/xblick/camera.py` | `_attachment`, `FrameAttachment`, `parse_attachment` (after byte 33); `CountedPublisher` (one ROS publisher, `reliable` in place of `blocking`); `CameraPublisher` (addresses, ring notes); `Subscription._choice`, `_local_choice`, `_choose`, `_use` (tokens and records, section 7.3); `StaticTransformPublisher`, `StaticTransformSubscriber`, `TransformPublisher`, `TransformSubscriber` (`/tf`, `/tf_static`); remove `_declare_advanced_history`, `ROS_FORMS`, `_check_encoding`; `INFO_VERSION` 5 |
+| `src/xblick/camera.py` | `_attachment`, `FrameAttachment`, `parse_attachment` (after byte 33); `CountedPublisher` (one ROS publisher, `blocking` as the setting of 13.3); `CameraPublisher` (addresses, ring notes); `Subscription._choice`, `_local_choice`, `_choose`, `_use` (tokens and records, section 7.3); `StaticTransformPublisher`, `StaticTransformSubscriber`, `TransformPublisher`, `TransformSubscriber` (`/tf`, `/tf_static`); remove `_declare_advanced_history`, `ROS_FORMS`, `_check_encoding`; `INFO_VERSION` 5 |
 | `src/xblick/points.py` | `PointCloudPublisher` (addresses, rays as a transient-local topic); `PointCloudSubscriber` |
 | `src/xblick/detections.py`, `diagnostics.py`, `robot.py`, `sim.py`, `controller.py`, `controller_manager.py` | their publishers and subscribers on ROS topics and services; `/diagnostics` with `hardware_id`; `/clock`; strict command readers |
 | `src/xblick/parameters.py` | `Parameters` (the six services on ROS keys only, no `<node>/parameters` token); `ParameterClient` and `find_nodes` (ROS services and `SS` tokens) |
@@ -825,6 +835,6 @@ liveliness tokens, and the other side reads them. Both directions are tests of t
 - The three tests that the design note's section 4 names are still open. The source of 0.10.8 answers the third
   one: a stock buffer-type publisher with no subscriber token puts nothing (section 6.3).
 - The relay and the bridge to a robot's software are not part of this page.
-- The size comparison of RVL is pending (section 10).
+- The command and control keys wait for David's answer (section 9.9).
 - A container that shares the kernel shares the PC id. A reader in such a container takes the ring, and it needs
   the publisher's `/dev/shm`, as in 0.5.
