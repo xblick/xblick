@@ -182,7 +182,7 @@ deadline ([Node and deadline](python-api.md#node-and-deadline)).
 | `xblick::ParameterError` with the node's reason | sent | the node refused it, or a read got no answer |
 | `xblick::Expired` (`std::runtime_error`) | sent once | the named node refused it, because its deadline had passed. That node did not execute it. |
 | `xblick::NoAnswer` (`std::runtime_error`) | sent once | no answer within the timeout. It may have been executed. A receiver that does not check the deadline may still execute it. It was not sent again. |
-| `xblick::PartlyAnswered` (`NoAnswer`) | sent once | one node answered, and the query was still open at its timeout: another node may still execute it |
+| `xblick::PartlyAnswered` (`NoAnswer`) | sent once | one node answered, also with an error, and the query was still open at its timeout: another node may still execute it |
 | `xblick::SeveralExecuted` (`NoAnswer`) | sent once | several nodes answered: each that answered with success executed it |
 
 All of them derive from `std::runtime_error`. `NotReached`, `Expired` and `NoAnswer` do not derive from
@@ -191,7 +191,11 @@ is true when the node of the last set confirmed that it checked node and deadlin
 
 A receiver of commands outside this library, such as a robot's controller manager, checks node and deadline with
 `xblick::CommandQuery`. It creates one from the query and its session's Zenoh id, inside the code that answers every
-exception with an error reply. It calls `check_node()` when the command arrives, before anything else, and
+exception with an error reply. `CommandQuery(query, zid, what, ros_head = true, command = true)` is a ROS command
+service's by default: a request without ROS's attachment, or without our command object (a stock client's), is
+refused as invalid. A server that executes requests without our object passes `command = false`, a queryable on a
+key of ours `ros_head = false`. The order is Python's. It calls `check_node()` when the command arrives, before
+anything else, and
 `check_deadline()` just before the command takes effect. A refusal is a `CommandRefused`, which `xblick::refuse(query, refused)` sends back. Every reply,
 also the one to the read before the command, carries `xblick::answer_attachment(zid, checked)`. A sender of its own
 uses `xblick::target_of` on the read's answer and the overload of `ask_once` with a `CommandTarget`. Python has the
@@ -252,33 +256,49 @@ Its readers refuse the samples of a publisher of another type hash and take the 
 our object after ROS's 33 bytes, as a stock ROS node or `ros2 topic pub` sends it, is refused with one line. An
 option to accept such commands is [issue 52](https://github.com/xblick/xblick/issues/52).
 
-Our object carries a command object: the reader's session it is meant for, a deadline on that reader's clock, a count
-per publisher and the sender's session
+Our object carries a command object: the reader's session it is meant for, a deadline on that reader's clock, a count,
+the sender's random start and the sender's session
 ([the wire specification](../project/one-wire-format-spec.md#910-the-command-object-on-a-topic)). A `ros::Subscriber`
 of a command topic refuses a sample without it, a malformed one, one meant for another reader, one whose gid no
 publisher token names, one past its deadline or more than `max_ahead_ns()` (1 s) ahead, and one whose count does not
-advance. Each case has one line per publisher, `refused()` counts them and `on_refused(callback)` gets each reason.
-A taken sample's `Received::command` holds the object. Call `ros::command_late(received)` right before the command
-takes effect: it gives `kTopicExpired` once the deadline has passed.
+advance from the last one of its publisher and start, or jumps more than 2^20 (`kTopicMaxCountStep`) ahead of it.
+Each case has one line per publisher, `refused()` counts them and `on_refused(callback)` gets each reason.
+
+`ros::CommandReader` is the reader a controller uses. It wraps such a `Subscriber`, keeps the commands that pass in
+a queue (`depth`, 64 by default; one that finds it full is refused `full`), and checks the deadline again when the
+application takes a command (`take()`, refused `expired` once it has passed). `execute(run)` takes the next command
+and runs it; an exception of `run` stops the reader for good: `check()` rethrows it, the waiting and every later
+command are refused `stopped`, and the status says so. `status_values()` gives what the controller's status on
+`ros::status_topic_of(topic)` must carry: the clock (`zid`, `clock_ns`), the refusals per publisher
+(`refused/<gid>` = `<count> <case>`) and `commands_stopped`. Publish them from the reader's own session: a sender
+takes a clock only from a status whose publisher ROS's graph announces with that `zid`.
 
 ```cpp
-ros::Subscriber reader(session, *part, part->node(), "/robot/controller/arms/command",
-                       "moveit_msgs/msg/RobotState", [&](std::vector<std::uint8_t>&& payload, const ros::Received& r) {
-                           if (not ros::command_late(r)) { act(xblick::RobotState::deserialize(payload)); }
-                       });
-reader.on_refused([](const std::string& reason) { /* into the status: the last refusal */ });
-// the controller's status on /robot/controller/arms/status carries the reader's clock: zid and clock_ns
-for (const auto& [key, value] : ros::clock_values(session.get_zid().to_string()))
+ros::CommandReader reader(session, *part, part->node(), "/robot/controller/arms/command",
+                          "moveit_msgs/msg/RobotState");
+// in the control loop: each command still within its deadline, in arrival order
+while (reader.execute([&](const ros::Command& c) { act(xblick::RobotState::deserialize(c.payload)); }))
+{
+}
+// at the status rate: the status on /robot/controller/arms/status
+for (const auto& [key, value] : reader.status_values())
 {
     status.values.push_back({key, value});
 }
 ```
 
+A program on a plain `ros::Subscriber` finds the object in `Received::command` and calls
+`ros::command_late(received)` right before the command takes effect; it gives `kTopicExpired` once the deadline has
+passed. It must put `ros::clock_values(zid)` and `Subscriber::status_values()` into its status itself.
+
 `ros::CommandSender` sends such commands. It follows the reader's clock in the status of `ros::status_topic_of(topic)`
-and puts the object with a deadline `lead` ahead. `put()` sends nothing while no reader is matched or no reader's
-clock came within 2 s: it returns false, counts the command in `unsent()` and writes one line at most every 5 s.
-With the clocks of several readers it sends only to the one named in `target`. One line names the readers when more
-than one subscribes. The object proves nothing about the sender ([Commands](../integrations/ros2.md#commands)).
+and puts the object with a deadline `lead` ahead and its `start()`. `put()` returns false when it sends nothing:
+while no reader is matched, no reader's clock came within 2 s, several readers' clocks came and `target` names none,
+the deadline is out of range, or the put found no subscriber. It then counts the command in `unsent()`, says why in
+`last_unsent()` and writes one line at most every 5 s. A status whose publisher is not announced with its `zid` gives
+no clock (`ignored_statuses()`). `refused_by_reader()` gives the reader's last word on this sender's refused commands.
+`put()` may be called from several threads. One line names the readers when more than one subscribes. The object
+proves nothing about the sender ([Commands](../integrations/ros2.md#commands)).
 
 `xblick::target_of` and `xblick::checked` take `ros_head = false` for a command on a key of ours, whose attachment is
 our object alone: a C++ program sends a checked command there as Python does.

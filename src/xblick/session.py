@@ -657,10 +657,10 @@ def _parse_attachment(attachment, ros_head: bool = False) -> tuple[str, str, dic
 def parse_command_bytes(data: bytes, marked: bool = True) -> tuple[str, str, dict]:
     """``_parse_attachment`` of the bytes of our object alone (after ROS's 33 bytes, or on a key of ours): the one
     parser of every command object, of a service's request and reply and of a command topic's sample (spec 9.10;
-    C++ ``parse_command_object``). ``count`` is the field of a topic command (an integer like ``deadline_ns``), ``v``
-    a sample's object's version. ``marked`` False (a command topic's sample): the bytes are read by the same rules
-    also without the bytes ``"xblick_command"``, and an object without the field at its top level is kind ``none``
-    with its fields."""
+    C++ ``parse_command_object``). ``count`` and ``start`` are the fields of a topic command (an integer like
+    ``deadline_ns``, a string like ``zid``), ``v`` a sample's object's version. ``marked`` False (a command topic's
+    sample): the bytes are read by the same rules also without the bytes ``"xblick_command"``, and an object without
+    the field at its top level is kind ``none`` with its fields."""
     if marked and f'"{COMMAND_FIELD}"'.encode() not in data:
         return "none", "", {}
     what = f"its {COMMAND_FIELD} attachment "
@@ -684,7 +684,8 @@ def parse_command_bytes(data: bytes, marked: bool = True) -> tuple[str, str, dic
     fields = {"version": _field(record, COMMAND_FIELD, int), "node": _field(record, "node", str),
               "deadline_ns": _field(record, "deadline_ns", int), "zid": _field(record, "zid", str),
               "clock_ns": _field(record, "clock_ns", int), "checked": _field(record, "checked", list),
-              "count": _field(record, "count", int), "v": _field(record, "v", int)}
+              "count": _field(record, "count", int), "v": _field(record, "v", int),
+              "start": _field(record, "start", str)}
     return ("ours" if COMMAND_FIELD in record else "none"), "", fields
 
 
@@ -723,14 +724,19 @@ def refuse_at_effect(kind: str, fields: dict, now_ns: int) -> tuple[str, str] | 
 # ---------------------------------------------------------------------------- a command on a topic (spec 9.10)
 # A sample of a command topic carries one object after ROS's 33 bytes that is both a sample's object (spec 5.2.2: v 1)
 # and a command object: xblick_command 1, node (the reader's session it is meant for), deadline_ns (on that reader's
-# command clock), count (per publisher entity, from 1, one more per command) and zid (the sending session). The
-# reader's checks, in this order, each a case of its own (C++ ros::check_topic_command; tests/test_queries.py runs one
-# table through both): plain, no_command, malformed, not_target here; unknown_publisher in the reader (ROS's graph);
-# expired and ahead (topic_command_late), count (the reader's last count of that publisher).
+# command clock), count (per publisher entity and start, from 1, one more per command), start (START_DIGITS lowercase
+# hex digits, 64 bits the sender drew at random when it started) and zid (the sending session). The reader's checks,
+# in this order, each a case of its own (C++ ros::check_topic_command; tests/test_queries.py runs one table through
+# both): plain, no_command, malformed, not_target here; unknown_publisher in the reader (ROS's graph); expired and
+# ahead (topic_command_late), count (the reader's last count of that publisher and start; at most MAX_COUNT_STEP more).
 
 TOPIC_MAX_AHEAD_NS = 10**9  # a topic command's deadline at most 1 s ahead (C++ kTopicCommandMaxAheadNs)
+MAX_COUNT_STEP = 2**20  # a count at most this much above the last one taken of its chain (C++ kTopicMaxCountStep)
+START_DIGITS = 16  # a sender's start: this many lowercase hex digits (C++ kTopicStartDigits)
+_START = re.compile(r"[0-9a-f]{16}")
 PLAIN, NO_COMMAND, MALFORMED, NOT_TARGET_CASE = "plain", "no_command", "malformed", "not_target"
 UNKNOWN_PUBLISHER, EXPIRED_CASE, AHEAD, COUNT, OTHER_HASH = "unknown_publisher", "expired", "ahead", "count", "hash"
+STOPPED = "stopped"  # the reader stopped taking commands: its callback failed (spec 9.10.5; C++ kTopicStopped)
 
 
 def check_topic_command(tail: bytes, zid: str) -> tuple[tuple[str, str] | None, dict]:
@@ -754,8 +760,10 @@ def check_topic_command(tail: bytes, zid: str) -> tuple[tuple[str, str] | None, 
     if fields["version"] != COMMAND_VERSION:
         return (MALFORMED, f"its {COMMAND_FIELD} is not version {COMMAND_VERSION}"), fields
     if (not fields["node"] or not fields["zid"] or fields["deadline_ns"] is None or fields["deadline_ns"] < 0
-            or fields["count"] is None or fields["count"] < 1):
-        return (MALFORMED, f"its {COMMAND_FIELD} object has no node, zid, deadline_ns and count of at least 1"), fields
+            or fields["count"] is None or fields["count"] < 1 or fields["start"] is None
+            or not _START.fullmatch(fields["start"])):
+        return (MALFORMED, f"its {COMMAND_FIELD} object has no node, zid, deadline_ns, count of at least 1 and start "
+                f"of {START_DIGITS} lowercase hex digits"), fields
     if fields["node"] != zid:
         return (NOT_TARGET_CASE, f"it is meant for the reader of session {fields['node']}, this is {zid}"), fields
     return None, fields
@@ -804,12 +812,18 @@ class CommandQuery:
     ``answer_attachment(zid, checked)``; a refusal goes back with ``refuse``. ``checked``: what was checked
     (``CHECKS``), empty before ``check_deadline`` or without a target.
 
-    ``command``: a command service of a robot (``torque_step``, the controller manager's services, a node's own
-    command services): a request without our command object (ROS's 33 bytes only, a stock client such as ``ros2
-    service call``, or no attachment at all) is refused as INVALID_COMMAND with one line, unless
-    ``ros.accepts_plain_command()`` (spec 9.9.3, issue #52)."""
+    ``ros_head`` (default True): the query is a ROS service's request, our object after ROS's 33 bytes (spec 5.2);
+    a request without ROS's attachment (also none at all) is refused as INVALID_COMMAND. False: a key of ours, where
+    the attachment is our object alone.
 
-    def __init__(self, query: zenoh.Query, zid: str, what: str, ros_head: bool = False, command: bool = False):
+    ``command`` (default True): a command service of a robot (``torque_step``, the controller manager's services, a
+    node's own command services): a request without our command object (ROS's 33 bytes only, a stock client such as
+    ``ros2 service call``) is refused as INVALID_COMMAND with one line, unless ``ros.accepts_plain_command()`` (spec
+    9.9.3, issue #52). A server that executes such requests (the plain mode, a request without a target has nothing to
+    check) says so with ``command=False``. Both keyword-only, as C++'s ``CommandQuery(query, zid, what, ros_head,
+    command)``."""
+
+    def __init__(self, query: zenoh.Query, zid: str, what: str, *, ros_head: bool = True, command: bool = True):
         self.what, self.zid = what, zid
         self.checked: list[str] = []
         try:
@@ -1002,8 +1016,9 @@ def command(session: zenoh.Session, selector: str, timeout: float, to: CommandTa
             ros_client=None, **get_options) -> list:
     """A command sent with ``ask_once`` (``to``: the node it is meant for) and its answers checked: the successful
     replies (one or more), else NotReached (not sent), RuntimeError with the first error reply's text (an error reply
-    other than Zenoh's own timeout and the refusals below), Expired (refused by its node: its deadline had passed, not
-    executed there), NoAnswer (sent once, no answer within ``timeout``: it may have been executed; not sent again),
+    other than Zenoh's own timeout and the refusals below, while no query is still open: else PartlyAnswered),
+    Expired (refused by its node: its deadline had passed, not executed there), NoAnswer (sent once, no answer
+    within ``timeout``: it may have been executed; not sent again),
     PartlyAnswered (answered, and the query was still open at its timeout: another node may still execute it), or
     SeveralExecuted (answered by several nodes: each that answered with success executed it). A refusal by a node that
     the command was not meant for (NOT_TARGET) means that node did not execute it: beside one successful answer it is
@@ -1021,11 +1036,14 @@ def command(session: zenoh.Session, selector: str, timeout: float, to: CommandTa
     if plain and executed:  # a node executed it: an error of another must not hide that (the caller would retry)
         raise SeveralExecuted(f"{selector}: sent, and {executed + len(plain)} nodes answered: {executed} executed it, "
                               f"{len(plain)} answered with an error ({plain[0]}); not sent again (one key, one node)")
+    still_open = any(timed_out(r) for r in answers)
+    if plain and still_open:  # the query still open: another node may still execute it (the caller must not retry)
+        raise PartlyAnswered(f"{selector}: answered with an error ({plain[0]}), and the query was still open after "
+                             f"{timeout:g} s ({HOLDING}): a second node may still execute it; not sent again")
     if plain:
         raise RuntimeError(plain[0])
     expired = [r.err.payload.to_string() for r in errors if _schema(r) == EXPIRED]
     others = len([r for r in errors if _schema(r) == NOT_TARGET])
-    still_open = any(timed_out(r) for r in answers)
     ok = [r.ok for r in answers if r.ok is not None]
     refused_by_others = f"; {others} other node(s) refused it as not meant for them" if others else ""
     if not ok:

@@ -212,7 +212,7 @@ import json  # noqa: E402
 from xblick import recording  # noqa: E402
 from xblick.msg import (CreateControllerResponse, ListParametersResponse, SwitchControllerResponse,  # noqa: E402
                         TorqueStepResponse, UnloadControllerResponse)
-from xblick.session import NoAnswer, SeveralExecuted, command, timed_out  # noqa: E402
+from xblick.session import NoAnswer, PartlyAnswered, SeveralExecuted, command, timed_out  # noqa: E402
 
 M = "robot/controller_manager"
 STATE = ControllerState(name="arms", state="active", type="Impedance")
@@ -850,7 +850,9 @@ def test_a_command_reaches_every_queryable_of_its_key():
         "cpp/tests/test_ros.cpp": {"options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // as ROS clients ask": 2,
                                    '// complete, as xblick/<domain>/<name>/control is; a querier with Z_QUERY_TARGET_ALL_COMPLETE would never match it': 1, 'options.complete = false;': 1,
                                    # and an_error_beside_a_success() a second set_parameters service (I6)
-                                   "qoptions.complete = true;  // a ROS service (ros::data_key), as ros::Service": 2},
+                                   "qoptions.complete = true;  // a ROS service (ros::data_key), as ros::Service": 2,
+                                   # an_error_beside_an_open_query(): two set_parameters servers and a list (N7)
+                                   "options.complete = true;  // a ROS service (ros::data_key), as ros::Service": 1},
         # C++ replies() with ROS's attachment (camera.hpp): a ROS service's request, as ros.RosClient's
         "cpp/src/camera.cpp": {
             "options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // a ROS service call (rule 9.5): every complete queryable":
@@ -939,7 +941,7 @@ def test_a_receiver_checks_node_then_deadline():
             self.attachment = None if attachment is None else zenoh.ZBytes(attachment)
 
     def check(attachment, zid="me"):
-        q = zs.CommandQuery(Query(attachment), zid, "t/k")
+        q = zs.CommandQuery(Query(attachment), zid, "t/k", ros_head=False, command=False)  # the plain mode, said
         q.check_deadline()
         return q.checked
 
@@ -959,6 +961,37 @@ def test_a_receiver_checks_node_then_deadline():
         with pytest.raises(zs.CommandRefused) as refused:
             check(record if isinstance(record, bytes) else json.dumps(record).encode())
         assert refused.value.schema == schema and str(refused.value).startswith(text), str(refused.value)
+
+
+def test_a_command_query_is_a_ros_command_by_default():
+    """N6 of the second review: CommandQuery's default is a ROS service's command (ros_head and command on, keyword
+    only, as C++'s order): no attachment, a non-ROS attachment and ROS's 33 bytes alone (a stock client) are refused
+    as invalid; our object after the 33 bytes is checked. The plain mode must be named (command=False)."""
+    import zenoh
+
+    from xblick import ros
+
+    class Query:
+        def __init__(self, attachment):
+            self.attachment = None if attachment is None else zenoh.ZBytes(attachment)
+
+    later = zs.command_clock_ns() + 10**10
+    ours = json.dumps({zs.COMMAND_FIELD: 1, "node": "me", "deadline_ns": later}).encode()
+    head = ros.encode_attachment(1, 1, bytes(16))
+    for attachment in (None, b"\x00\x01binary", head, ours):
+        with pytest.raises(zs.CommandRefused) as refused:
+            zs.CommandQuery(Query(attachment), "me", "/t/torque_step").check_node()
+        assert refused.value.schema == zs.INVALID_COMMAND, attachment
+    q = zs.CommandQuery(Query(head + ours), "me", "/t/torque_step")
+    q.check_deadline()
+    assert q.checked == ["node", "deadline"]
+    plain = zs.CommandQuery(Query(head), "me", "/t/torque_step", command=False)  # said: executed as before
+    plain.check_deadline()
+    assert plain.checked == []
+    with pytest.raises(zs.CommandRefused):  # the plain mode still needs ROS's attachment
+        zs.CommandQuery(Query(None), "me", "/t/torque_step", command=False).check_node()
+    with pytest.raises(TypeError):
+        zs.CommandQuery(Query(head), "me", "/t/torque_step", True, False)  # keyword-only
 
 
 def test_a_set_names_its_node_and_deadline(network):
@@ -1372,7 +1405,7 @@ def topic_table() -> list:
     session "me" at NOW (spec 9.10.4; the publisher and count checks are the reader's, test_controller)."""
     def obj(**changes) -> bytes:
         o = {"v": 1, "seq": 1, "publish_ns": 1, "source": "", zs.COMMAND_FIELD: 1, "node": "me",
-             "deadline_ns": NOW + 10**8, "count": 1, "zid": "them"}
+             "deadline_ns": NOW + 10**8, "count": 1, "start": "0123456789abcdef", "zid": "them"}
         o.update(changes)
         return json.dumps({k: v for k, v in o.items() if v is not None}).encode()
     return [
@@ -1402,6 +1435,12 @@ def topic_table() -> list:
         ("count as text", obj(count="2"), zs.MALFORMED),
         ("count 2^63", obj(count=2**63), zs.MALFORMED),
         ("count int64 max", obj(count=2**63 - 1), ""),
+        ("no start", obj(start=None), zs.MALFORMED),
+        ("start of 15 digits", obj(start="0123456789abcde"), zs.MALFORMED),
+        ("start of 17 digits", obj(start="0123456789abcdef0"), zs.MALFORMED),
+        ("start in capitals", obj(start="0123456789ABCDEF"), zs.MALFORMED),
+        ("start a number", obj(start=1234567890123456), zs.MALFORMED),
+        ("start with a g", obj(start="0123456789abcdeg"), zs.MALFORMED),
         ("depth 17", obj()[:-1] + b', "x": ' + b"[" * 16 + b"]" * 16 + b"}", zs.MALFORMED),
         ("longer than 64 KiB", obj(pad="x" * 70000), zs.MALFORMED),
         ("field below the top level", b'{"v":1,"a":{"xblick_command":1}}', zs.MALFORMED),
@@ -1429,6 +1468,7 @@ def test_python_and_cpp_read_a_topic_command_alike(name, tail, case):
     assert py[0] == cpp[0] == case, f"{name}: Python {py}, C++ {cpp}"
     if case in ("", zs.NOT_TARGET_CASE, zs.EXPIRED_CASE, zs.AHEAD):
         assert py == cpp, f"{name}: Python {py}, C++ {cpp}"
+        assert fields.get("start") == _core.topic_command_start(tail, "me"), name
 
 
 def test_the_sender_refuses_absurd_deadlines():
@@ -1579,7 +1619,7 @@ class StandInRobot:
     def _command(self, key, payload):
         def work(query):
             try:
-                received = zs.CommandQuery(query, self.zid, key, ros_head=True, command=True)
+                received = zs.CommandQuery(query, self.zid, key)  # a ROS command service: the default
                 received.check_node()
                 if self.hold is not None:
                     self.hold.wait(10.0)
@@ -1674,6 +1714,32 @@ def test_an_error_beside_a_success_does_not_hide_that_a_node_executed(network):
             with pytest.raises(SeveralExecuted, match="1 executed it, 1 answered with an error \\(it broke\\)"):
                 command(s, key, 2.0)
     finally:
+        for q in queryables:
+            q.undeclare()
+
+
+def test_an_error_beside_a_query_still_open_says_a_node_may_still_execute(network):
+    """N7 of the second review: one node answers with an error while another still holds the query at its timeout
+    (Zenoh's "Timeout" reply). The caller is told that a node may still execute it (PartlyAnswered, a NoAnswer: not
+    retried), not a plain RuntimeError, which a caller would take for a refusal and retry."""
+    key = f"xblick/{DOMAIN}/busy/control"
+    second = network.second_server()
+
+    def busy(query):
+        time.sleep(1.5)  # still inside the callback at the caller's timeout: the query is not finalized
+
+    queryables = [network.server.declare_queryable(key, lambda q: q.reply_err("it broke")),
+                  second.declare_queryable(key, busy)]
+    for server, name in ((network.server, "busy known"), (second, "second busy known")):
+        network.serve("t/busy_known", server=server, name=name)
+    try:
+        with network.new_node() as s:
+            knows_all(s, "t/busy_known", 2)
+            with pytest.raises(PartlyAnswered, match="answered with an error \\(it broke\\), and the query was still "
+                                                     "open .*a second node may still execute it; not sent again"):
+                command(s, key, 0.5)
+    finally:
+        time.sleep(1.5)
         for q in queryables:
             q.undeclare()
 

@@ -125,17 +125,28 @@ These rules apply:
   stock ROS node and `ros2 topic pub` send such samples. For a service, the refusal is an error reply. An option to
   accept such commands is [issue #52](https://github.com/xblick/xblick/issues/52).
 - A command sample carries a command object, as a command service's request does: the controller's session it is
-  meant for, a deadline on the controller's clock, a count per publisher and the sender's session. A sample without
-  it, meant for another controller, from a publisher not in ROS's graph, past its deadline or with a count that does
-  not advance is refused
+  meant for, a deadline on the controller's clock, a count, the sender's random start and the sender's session. A
+  sample without it, meant for another controller, from a publisher not in ROS's graph, past its deadline or with a
+  count that does not advance (or jumps more than 2^20) is refused
   ([the wire specification](../project/one-wire-format-spec.md#910-the-command-object-on-a-topic)).
 - The checks of 0.5 on a command stay: the node, the deadline and the stamp.
-- A sender takes the controller's clock from its status. A controller that reads commands puts `zid` and `clock_ns`
-  into its status (`ControllerPublisher.status` does it, `ros::clock_values` in C++). Without that status, a client
-  sends nothing: it counts the commands as unsent and says it in one line every 5 s.
+- A sender takes the controller's clock from its status, and only from a status whose publisher ROS's graph
+  announces with the status's `zid`. A controller that reads commands puts `zid` and `clock_ns` into its status from
+  the reader's own session, and its refusals per publisher (`ControllerPublisher.status` does it; in C++
+  `ros::CommandReader::status_values()`). Without that status, a client sends nothing: it counts the commands as
+  unsent and says it in one line every 5 s.
+- `CommandPublisher.send()` returns None for a command it did not send, in place of the stamp.
+- A controller whose command callback raises takes no more commands: `check()` raises, and its status says so.
+- `session.CommandQuery` takes `ros_head` and `command` as keywords only, and both are on by default: it refuses a
+  ROS request without our command object. A server that executed such requests before, with the old defaults,
+  passes `command=False`; a queryable on a key of ours passes `ros_head=False`. C++'s `xblick::CommandQuery` takes
+  them in the same order (`ros_head`, then `command`), both true by default.
+- An error reply to a command while another node still holds the query raises `PartlyAnswered`, not a plain error.
 
 The robot's software, or a bridge to it, must serve the controller manager and the torque step as these ROS services.
-A controller with its own copy of the protocol must check the command object and put its clock into its status.
+A controller with its own copy of the protocol must check the command object, keep the counts per publisher and start,
+put its clock and its refusals into its status, and stop taking commands visibly when it fails. In C++,
+`ros::CommandReader` does all of that.
 
 ## Recordings
 

@@ -71,27 +71,33 @@ publisher, and take those of the other publishers. A command sample that lacks x
 refused with one line. A stock ROS node and `ros2 topic pub` send such samples. An option to accept them is
 [issue #52](https://github.com/xblick/xblick/issues/52). A command service, such as a parameter set, a controller
 switch or a torque step, checks the node and the deadline that our caller puts after ROS's 33 bytes, as in 0.5. A
-command service built on `CommandQuery` with `command=True` refuses a request without them, such as one of
-`ros2 service call`.
+command service built on `CommandQuery` refuses a request without them, such as one of `ros2 service call`: that is
+`CommandQuery`'s default. A server that executes such requests must say so with `command=False`.
 
 A command sample carries a command object as well: the reader's session it is meant for, a deadline on that reader's
-clock, a count per publisher and the sender's session. The reader refuses a sample without it, one meant for another
-reader, one whose publisher is not in ROS's graph, one whose deadline has passed or lies more than 1 s ahead, and one
-whose count does not advance from that publisher's last. It checks the deadline again right before the command takes
-effect. A sender learns the reader's clock from the controller's status, which carries the values `zid` and
-`clock_ns`; a controller of its own must put them into its status. The
+clock, a count, the sender's random start and the sender's session. The reader refuses a sample without it, one meant
+for another reader, one whose publisher is not in ROS's graph, one whose deadline has passed or lies more than 1 s
+ahead, and one whose count does not advance from the last one of that publisher and start, or jumps more than 2^20
+ahead of it. It checks the deadline again right before the command takes effect. A controller whose callback fails
+takes no more commands: its reader refuses them, and its status says so. A sender learns the reader's clock from the
+controller's status, which carries the values `zid` and `clock_ns`. It takes them only from a status whose publisher
+ROS's graph announces with that `zid`, so the status must come from the reader's own session. The status also
+carries the reader's refusals per publisher, which the sender reads and reports. A controller of its own must put
+these values into its status: in C++, `ros::CommandReader::status_values()` gives them. The
 [wire specification](../project/one-wire-format-spec.md#910-the-command-object-on-a-topic) has every rule.
 
 A command stream keeps the delivery of 0.5: the newest command goes out, and one that the network cannot take is
-dropped. A sender sends nothing while no reader is matched, or while no reader's clock is known. It counts those
+dropped. A sender sends nothing while no reader is matched, while no reader's clock is known, or while two readers'
+clocks are and the sender names neither. `send()` then returns None in place of the stamp. The sender counts those
 commands, says it in one warning line at most every 5 s, and goes on. It names the readers in one warning line when
 more than one subscribes to its command topic, for example a simulation and a robot on one domain.
 
 Commands carry no proof of their sender, as in 0.5. The node named in a command is the target's Zenoh id, which its
 tokens and replies show to every program on the network. A program that captures a request can send it again until
-its deadline passes. A program that reads a command stream can put commands with the sender's gid, its session id
-and a higher count, which the reader takes, and which make the sender's next commands look repeated. Keep the network
-of a robot closed to programs you do not run.
+its deadline passes. A program that reads a command stream can put commands with the sender's gid, its session id,
+its start and a count up to 2^20 higher, which the reader takes, and which make the sender's next commands look
+repeated until it passes that count; the sender then reports the refusals. Keep the network of a robot closed to
+programs you do not run.
 
 ### One node per program
 

@@ -229,7 +229,8 @@ needs no special case. The [topic reference](topics.md#controller) lists the top
 A reader of a command topic refuses the samples of a publisher of another type hash and takes the others'. It
 refuses a sample without Durchblick's JSON object after ROS's 33 bytes of the attachment, as a stock ROS node or
 `ros2 topic pub` sends it. `CommandPublisher` always writes that object, and a command object in it: the
-controller's session the command is meant for, a deadline on the controller's clock and a count. An option to accept
+controller's session the command is meant for, a deadline on the controller's clock, a count and the publisher's
+random start. An option to accept
 commands without it is [issue #52](https://github.com/xblick/xblick/issues/52). The object proves nothing about the
 sender ([Commands](../integrations/ros2.md#commands)).
 
@@ -249,21 +250,30 @@ one it took, so an older command never follows a newer one. `send` stamps with t
 
 The deadline lies `lead` s ahead (default 0.25 s) on the controller's clock, which the publisher reads from the
 controller's status. `send` sends nothing while no controller is matched, or while no status with its clock came
-within 2 s; it returns, counts the command in `unsent` and says it in one warning line at most every 5 s.
-`ready(timeout)` waits until commands can go out. `status()` gives `matched`, the readers' nodes, `sent`, `unsent` and
-the last reason. When two controllers' statuses come on one topic, name the one meant with `node` (its session's
-Zenoh id); without it nothing is sent.
+within 2 s; it then returns None in place of the stamp, counts the command in `unsent` and says it in one warning
+line at most every 5 s. `ready(timeout)` waits until commands can go out. `status()` gives `matched`, the readers'
+nodes, `sent`, `unsent`, the last reason (`last_unsent`), the publisher's `start`, `ignored_statuses` and
+`refused_by_reader`. When two controllers' statuses come on one topic, name the one meant with `node` (its session's
+Zenoh id); without it nothing is sent. A status counts only when its publisher is announced in ROS's graph with the
+session that the status names: a raw put, a playback of a recorded status or a status that names another session is
+ignored, counted in `ignored_statuses` and said in one line per publisher. The controller's refusals of this
+publisher's commands, which its status carries, show in `refused_by_reader` (`<count> <case> (reader session
+<zid>)`) and in one warning line per case.
 
 What the command object adds to each class:
 
-- `CommandPublisher(..., lead=0.25, node=None)`: each command meant for one controller, with a deadline and a count.
+- `CommandPublisher(..., lead=0.25, node=None)`: each command meant for one controller, with a deadline, a count and
+  a start.
 - `CommandSubscriber(..., max_ahead=None)`: refuses a command without the object, meant for another reader, from a
   publisher not in ROS's graph, past its deadline or more than `max_ahead` (1 s) ahead, or with a count that does
-  not advance; it checks the deadline again before each callback.
-- `ControllerPublisher.status(values)`: puts `zid` and `clock_ns` into the status, the clock that senders follow.
+  not advance from the last one of its publisher and start or jumps more than 2^20 ahead of it; it checks the
+  deadline again before each callback. A callback that raises stops it for good: `check()` raises the error, every
+  later command is refused (`stopped`), nothing is queued, and the status says `commands_stopped`.
+- `ControllerPublisher.status(values)`: puts `zid` and `clock_ns` into the status, the clock that senders follow,
+  and the session's command readers' refusals per publisher (`refused/<gid>`) and `commands_stopped`.
 
 A controller that reads commands with `CommandSubscriber` publishes its status with `ControllerPublisher.status` on
-the same session, else no client sends to it.
+the same session, else no client sends to it, or every command is refused as meant for another reader.
 
 **Read the state.** `ControllerSubscriber` calls your functions in Zenoh's thread:
 
@@ -328,7 +338,7 @@ A command raises:
 | `RuntimeError` with the manager's reason | sent | the manager refused it: nothing was done |
 | `xblick.Expired` (`RuntimeError`) | sent once | the named node refused it, because its deadline had passed when the node came to execute it. That node did not execute it. |
 | `xblick.NoAnswer` (`RuntimeError`, no `TimeoutError`) | sent once | no answer within the timeout. It may have been executed. A receiver that does not check the deadline may still execute it. It was not sent again. |
-| `xblick.PartlyAnswered` (`NoAnswer`) | sent once | one node answered, and the query was still open at its timeout: another node may still execute it |
+| `xblick.PartlyAnswered` (`NoAnswer`) | sent once | one node answered, also with an error, and the query was still open at its timeout: another node may still execute it |
 | `xblick.SeveralExecuted` (`NoAnswer`) | sent once | several nodes answered: each that answered with success executed it |
 
 **A receiver replies and drops the query at once.** A node that serves a command or a parameter (its queryable's
@@ -347,7 +357,10 @@ the command arrives and the deadline just before the command takes effect. Durch
 `Parameters`, C++ `xblick::Parameters`) and the record and play node take part. This repository has no controller
 manager and no torque-step server. They belong to the robot's software, and they check only if its code uses
 `xblick.session.CommandQuery` (C++ `xblick::CommandQuery`). This program cannot tell whether a command's receiver
-checks until that receiver answers.
+checks until that receiver answers. `CommandQuery(query, zid, what, *, ros_head=True, command=True)` is a ROS
+command service's by default: it refuses a request without ROS's attachment or without our command object, such as
+one of `ros2 service call`. A server that executes such requests passes `command=False`; a queryable on a key of
+ours passes `ros_head=False`.
 
 **The node.** The read before the command names the session that answered it, in its reply's
 [attachment](../concepts/protocol.md#a-commands-node-and-deadline). The command then names that session by its Zenoh

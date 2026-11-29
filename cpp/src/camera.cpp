@@ -1341,10 +1341,17 @@ namespace xblick
         // The command object in an attachment: the rest after ROS's 33 bytes (rule 5.2). An attachment that is no
         // ROS attachment but names the command field cannot be read (invalid); any other is none.
         CommandAttachment attachment_of(const std::optional<std::reference_wrapper<const zenoh::Bytes>>& a,
-                                        bool ros_head = true)
+                                        bool ros_head = true, bool request = false)
         {
             if (not a)
             {
+                if (request and ros_head)  // a ROS request always has ROS's attachment (Python's _parse_attachment)
+                {
+                    CommandAttachment invalid;
+                    invalid.kind = CommandAttachment::Kind::invalid;
+                    invalid.problem = "its attachment is no ROS attachment: no attachment";
+                    return invalid;
+                }
                 return CommandAttachment{};
             }
             const std::vector<std::uint8_t> bytes = a->get().as_vector();
@@ -1360,7 +1367,8 @@ namespace xblick
             catch (const ros::RosError& error)
             {
                 const std::string text(bytes.begin(), bytes.end());
-                if (text.find(std::string("\"") + std::string(p::kCommandField) + "\"") == std::string::npos)
+                if (not request and
+                    text.find(std::string("\"") + std::string(p::kCommandField) + "\"") == std::string::npos)
                 {
                     return CommandAttachment{};
                 }
@@ -1505,13 +1513,13 @@ namespace xblick
                             {"checked", checked}});
     }
 
-    CommandQuery::CommandQuery(const zenoh::Query& query, std::string zid, std::string what, bool command,
-                               bool ros_head)
+    CommandQuery::CommandQuery(const zenoh::Query& query, std::string zid, std::string what, bool ros_head,
+                               bool command)
         : zid_(std::move(zid)), what_(std::move(what))
     {
         try
         {
-            attachment_ = attachment_of(query.get_attachment(), ros_head);
+            attachment_ = attachment_of(query.get_attachment(), ros_head, true);
         }
         catch (const std::exception& e)  // no input may end a receiver: refused as unreadable
         {

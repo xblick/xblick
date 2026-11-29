@@ -1,6 +1,7 @@
 // A command's node and deadline: the attachment parser and the receiver's checks (command.hpp).
 #include "xblick/command.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <stdexcept>
@@ -426,6 +427,7 @@ namespace xblick
             a.zid = field<std::string>(o, "zid");
             a.checked = field<std::vector<std::string>>(o, "checked");
             a.count = field<std::int64_t>(o, "count");
+            a.start = field<std::string>(o, "start");
         }
         catch (const std::exception& e)  // Bad, or anything a malformed input may cause: refused, never thrown on
         {
@@ -490,6 +492,13 @@ namespace xblick
 
     namespace
     {
+        bool start_ok(const std::optional<std::string>& start)
+        {
+            return start and start->size() == kTopicStartDigits and
+                   std::all_of(start->begin(), start->end(),
+                               [](char c) { return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'); });
+        }
+
         std::string seconds_of(std::int64_t ns)
         {
             char text[64];
@@ -535,10 +544,11 @@ namespace xblick
                                   "its " + field + " is not version " + std::to_string(p::kCommandVersion)};
         }
         if (not out.node or out.node->empty() or not out.zid or out.zid->empty() or not out.deadline_ns or
-            *out.deadline_ns < 0 or not out.count or *out.count < 1)
+            *out.deadline_ns < 0 or not out.count or *out.count < 1 or not start_ok(out.start))
         {
             return CommandRefusal{std::string(kTopicMalformed),
-                                  "its " + field + " object has no node, zid, deadline_ns and count of at least 1"};
+                                  "its " + field + " object has no node, zid, deadline_ns, count of at least 1 and " +
+                                      "start of " + std::to_string(kTopicStartDigits) + " lowercase hex digits"};
         }
         if (*out.node != zid)
         {

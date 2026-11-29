@@ -34,6 +34,7 @@ namespace xblick
         std::optional<std::int64_t> version, deadline_ns, clock_ns, count;  // count: a topic command's (spec 9.10)
         std::optional<std::int64_t> frame_version;  // "v": a sample's object's (rule 5.2.2)
         std::optional<std::string> node, zid;
+        std::optional<std::string> start;  // a topic command's: the sender's start (spec 9.10.1)
         std::optional<std::vector<std::string>> checked;
     };
 
@@ -62,7 +63,8 @@ namespace xblick
     // ------------------------------------------------------------------------ a command on a topic (spec 9.10)
     // A sample of a command topic carries one object after ROS's 33 bytes that is both a sample's object (rule 5.2.2:
     // v 1) and a command object: xblick_command 1, node (the reader's session it is meant for), deadline_ns (on that
-    // reader's command clock), count (per publisher entity, from 1, one more per command) and zid (the sending
+    // reader's command clock), count (per publisher entity and start, from 1, one more per command), start
+    // (kTopicStartDigits lowercase hex digits, 64 bits the sender drew at random when it started) and zid (the sending
     // session). A refusal's `schema` is then its case, one of these (Python's session module has the same names).
     inline constexpr std::string_view kTopicPlain = "plain";                // no object of ours after the 33 bytes
     inline constexpr std::string_view kTopicNoCommand = "no_command";       // an object without xblick_command
@@ -73,6 +75,12 @@ namespace xblick
     inline constexpr std::string_view kTopicAhead = "ahead";                // the deadline lies too far ahead
     inline constexpr std::string_view kTopicCount = "count";                // the count does not advance
     inline constexpr std::string_view kTopicOtherHash = "hash";             // a publisher of another type hash
+    inline constexpr std::string_view kTopicStopped = "stopped";            // the reader takes no more commands
+    inline constexpr std::string_view kTopicFull = "full";                  // ros::CommandReader's queue was full
+    // A count at most this much above the last one taken of its chain (publisher gid, start): no sender drops that many
+    // within a deadline's window, so one forged count cannot block a sender for good.
+    inline constexpr std::int64_t kTopicMaxCountStep = std::int64_t{1} << 20;
+    inline constexpr std::size_t kTopicStartDigits = 16;  // a sender's start: this many lowercase hex digits
     // A topic command's deadline at most this far ahead of the reader's clock (a reader's default).
     inline constexpr std::int64_t kTopicCommandMaxAheadNs = 1000000000LL;
 

@@ -35,12 +35,17 @@ longer than T gets nothing ("not sent"); before 0.5.2 the command went out. This
 
 Node and deadline: when the read's answer names its session and its clock (``session.answer_attachment``), the
 command names that node and carries a deadline, the time the caller stops waiting. Only a manager or controller
-whose own code checks them (``session.CommandQuery``, C++ ``xblick::CommandQuery``, both with ``command=True``)
-refuses a command meant for another node or one past its deadline, and a request without our command object (a
-stock ROS client such as ``ros2 control switch_controllers`` or ``ros2 service call``, spec 9.9.3); no manager or
-torque-step server in this repository does, they belong to the robot's software. Any other receiver executes the
-command as before: when it gets it, also after the caller gave up (NoAnswer). The caller cannot tell which before it has an answer (``ControllerManager.last_checked`` afterwards).
-Check the robot's state before acting on a NoAnswer.
+whose own code checks them refuses a command meant for another node or one past its deadline, and a request without
+our command object (a stock ROS client such as ``ros2 control switch_controllers`` or ``ros2 service call``, spec
+9.9.3); no manager or torque-step server in this repository does, they belong to the robot's software. Such a
+server builds ``session.CommandQuery(query, zid, service)`` (C++ ``xblick::CommandQuery(query, zid, service)``) for
+each request: its defaults (``ros_head`` and ``command`` on) are a command service's, so do not pass
+``command=False``, which executes a stock client's request. It calls ``check_node()`` on receipt and
+``check_deadline()`` right before the effect, answers with ``session.answer_attachment`` and refuses with
+``session.refuse``; it replies and drops the query at once. Any other receiver executes the command as before: when
+it gets it, also after the caller gave up (NoAnswer). The caller cannot tell which before it has an answer
+(``ControllerManager.last_checked`` afterwards). An error reply while another node still holds the query is
+PartlyAnswered: another node may still execute the command. Check the robot's state before acting on a NoAnswer.
 """
 
 from __future__ import annotations

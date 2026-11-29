@@ -927,7 +927,7 @@ def lines_until(proc: subprocess.Popen, done, timeout: float = 15.0) -> list[dic
 
 
 def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
-    """Python's CommandPublisher to the C++ reader (ros::Subscriber with the checks of spec 9.10.4): three commands
+    """Python's CommandPublisher to the C++ reader (ros::CommandReader, the checks of spec 9.10.4): three commands
     taken with counts 1 to 3, the deadline still ahead right before the effect. Then samples that break a rule, put
     by hand from Python: each refused by C++ with its case, as Python's reader refuses them (test_controller)."""
     from xblick.controller import Command, CommandPublisher, command_message
@@ -951,7 +951,8 @@ def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
 
         def tail(n, /, **changes):
             t = {"v": 1, "seq": n, "publish_ns": time.time_ns(), "source": "", "xblick_command": 1,
-                 "node": cpp_zid, "deadline_ns": command_clock_ns() + 200_000_000, "count": n, "zid": me}
+                 "node": cpp_zid, "deadline_ns": command_clock_ns() + 200_000_000, "count": n,
+                 "start": "0123456789abcdef", "zid": me}
             t.update(changes)
             return {k: v for k, v in t.items() if v is not None}
 
@@ -961,15 +962,16 @@ def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
                  (tail(1), bytes(range(16)), "(unknown_publisher,"),
                  (tail(1, deadline_ns=command_clock_ns() - 1), announced.gid, "(expired,"),
                  (tail(1, deadline_ns=command_clock_ns() + 5 * 10**9), announced.gid, "(ahead,"),
-                 (tail(5), announced.gid, None), (tail(5), announced.gid, "(count,")]
+                 (tail(1, start=None), announced.gid, "(malformed,"),
+                 (tail(5), announced.gid, None), (tail(5), announced.gid, "(count,"),
+                 (tail(5 + 2**20 + 1), announced.gid, "(count,"), (tail(2**63 - 1), announced.gid, "(count,"),
+                 (tail(5 + 2**20), announced.gid, None), (tail(1, start="fedcba9876543210"), announced.gid, None)]
         key = ros.data_key(ros.of(session).domain, COMMAND_TOPIC, RobotState.TYPE, ros.hash_of(RobotState.TYPE))
-        for t, gid, _ in cases:
+        for t, gid, expected in cases:  # one at a time: the reader takes its commands every 20 ms, refuses at once
             ros._raw(session).put(key, payload, attachment=ros.encode_attachment(1, time.time_ns(), gid, t))
-            time.sleep(0.02)
-        got = lines_until(proc, lambda lines: len(lines) == len(cases))
-        for (_, _, expected), line in zip(cases, got, strict=True):
+            (line,) = lines_until(proc, lambda lines: len(lines) == 1)
             if expected is None:
-                assert line.get("taken") == 5, line
+                assert line.get("taken") == t["count"], (t, line)
             else:
                 assert expected in line.get("refused", ""), (expected, line)
         announced.close()
@@ -978,6 +980,60 @@ def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
         session.close()
         proc.terminate()
         proc.wait(10)
+
+
+def test_a_stopped_reader_is_seen_by_the_sender_across_languages():
+    """N3/N4 across the languages: the C++ command reader's application fails at its first command (CommandReader::
+    execute): the reader stops, refuses the later commands (stopped) and says so in its status, which Python's
+    CommandPublisher reads (refused_by_reader). And the other way: Python's CommandSubscriber whose callback raises,
+    read by ros::CommandSender (refused_by_reader)."""
+    from xblick.controller import CommandPublisher, CommandSubscriber
+    port = free_port()
+    proc, cpp_zid = command_reader(port, extra=("--fail-at", "1"))
+    session = open_session(connect=[f"127.0.0.1:{port}"])
+    try:
+        commands = CommandPublisher(session, "robot", "arms", "base_link")
+        assert commands.ready(10.0), commands.status()
+        assert commands.send(joints={"j": 0.0}) is not None
+        assert "stopped" in lines_until(proc, lambda got: len(got) == 1)[0], "the C++ application failed"
+        for k in range(3):
+            commands.send(joints={"j": 0.1 * (k + 1)})
+            time.sleep(0.02)
+        refused = lines_until(proc, lambda got: len(got) == 3)
+        assert all("(stopped," in line.get("refused", "") for line in refused), refused
+        end = time.monotonic() + 5
+        while "stopped" not in commands.status()["refused_by_reader"] and time.monotonic() < end:
+            time.sleep(0.02)
+        assert commands.status()["refused_by_reader"].startswith("3 stopped (reader session " + cpp_zid), \
+            commands.status()
+        commands.close()
+    finally:
+        session.close()
+        proc.terminate()
+        proc.wait(10)
+
+    port = free_port()
+    session = open_session(listen=[f"127.0.0.1:{port}"])
+
+    def fail(command):
+        raise RuntimeError("the controller failed")
+
+    reader = CommandSubscriber(session, "robot", "arms", fail)
+    status = StatusBeat(session)
+    try:
+        out = subprocess.run([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--command-send",
+                              COMMAND_TOPIC, "--count", "3", "--timeout", "10", "--linger-ms", "500"],
+                             capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        result = json.loads(out.stdout.strip().splitlines()[-1])
+        assert result["sent"] == 3 and result["refused_by_reader"].startswith("2 stopped (reader session "), result
+        assert len(result["start"]) == 16 and result["ignored_statuses"] == 0, result
+        with pytest.raises(RuntimeError, match="the controller failed"):
+            reader.check()
+    finally:
+        reader.close()
+        status.close()
+        session.close()
 
 
 def test_cpp_commands_reach_a_python_reader():
@@ -1063,6 +1119,7 @@ def test_captured_command_samples_read_alike_in_both_languages():
             cpp = _core.topic_command(tail, me, now, sessions.TOPIC_MAX_AHEAD_NS)
             assert py == cpp[0] == "", (tail, py, cpp)
             assert (fields["node"], fields["zid"], fields["deadline_ns"], fields["count"]) == cpp[1:]
+            assert fields["start"] == _core.topic_command_start(tail, me) and len(fields["start"]) == 16
             # and both refuse it for another reader alike
             assert sessions.check_topic_command(tail, "0123abcd")[0][0] == _core.topic_command(
                 tail, "0123abcd", now, sessions.TOPIC_MAX_AHEAD_NS)[0] == "not_target"
