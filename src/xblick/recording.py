@@ -1772,6 +1772,7 @@ class Player(Paced):
         self.prefix = topics.check_name(prefix) if prefix else ""
         self.loop = loop
         self.keys = list(keys)
+        self._commands_left_out: set[str] = set()  # command channels not played (_wanted), said once each
         self.cuda_device = cuda_device
         self.sent = 0
         self.error: BaseException | None = None
@@ -1931,6 +1932,17 @@ class Player(Paced):
         return span + max(periods)
 
     def _wanted(self, key: str) -> bool:
+        """Whether a recorded name plays: every one without ``keys``, else those that match one of them. A command
+        channel (a part ``command``, ros.commanding: a robot's or a controller's commands) plays only when a
+        pattern of ``keys`` that itself names a command matches it (spec 15.1.2): a playback commands a robot only
+        when asked to, also with a pattern such as ``robot/**``."""
+        if ros.commanding(key):
+            wanted = any(fnmatch.fnmatchcase(key, k) and ros.commanding(k) for k in self.keys)
+            if not wanted and key not in self._commands_left_out:
+                self._commands_left_out.add(key)
+                log.warning(f"{key}: a command channel, not played (name it with --keys, such as --keys {key}, to "
+                            "play it)")
+            return wanted
         return not self.keys or any(fnmatch.fnmatchcase(key, k) for k in self.keys)
 
     def _first_frames(self, bases: set[str], raw: set[str] = frozenset(),

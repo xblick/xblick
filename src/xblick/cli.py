@@ -926,7 +926,7 @@ def build_parser(prog: str = "xblick") -> argparse.ArgumentParser:
     p.add_argument("--pipe-dir", required=True,
                    help="the daemon's directory: the clients' CUDA_MPS_PIPE_DIRECTORY (short: it names Unix sockets)")
     p.add_argument("--log-dir", default=None, help="the daemon's log (default <pipe-dir>/log)")
-    p.add_argument("--name", default=None, help="its name on Zenoh: xblick/mps/<name> (default: the host's, "
+    p.add_argument("--name", default=None, help="its name on Zenoh: xblick/<domain>/mps/<name> (default: the host's, "
                                                  f"here {mps.default_name()})")
     zsession.add_arguments(p)
     p.set_defaults(run=lambda a: mps.serve(a.pipe_dir, a.log_dir, a.name, a.connect, a.listen, a.config,

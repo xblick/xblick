@@ -689,7 +689,7 @@ class Discovery:
 def statuses(session: zenoh.Session, timeout: float = 0.5) -> dict[str, dict]:
     """What Durchblick's programs answer on their status keys below ``xblick/<domain>/`` (JSON), by key without the
     domain: every record and play node's (``xblick/<name>/status``), every MPS daemon's
-    (``xblick/mps/<name>/status``)."""
+    (``xblick/<domain>/mps/<name>/status``)."""
     out = {}
     domain = topics.domain_of(session)
     for reply in zsession.replies(session, topics.own(domain, "**/status"), timeout):

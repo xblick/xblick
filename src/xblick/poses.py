@@ -1,21 +1,23 @@
-"""Poses at a stamp, from TFMessages: a transform between a camera's frames at an image's stamp (``<camera>/tf_static``
-and ``<camera>/tf``), a robot's frames at a depth frame's time (``<robot>/tf``).
+"""Poses at a stamp, from TFMessages on ROS's global ``/tf_static`` and ``/tf`` (spec 9.3, 9.6): a transform between
+a camera's frames at an image's stamp, a robot's frames at a depth frame's time.
 
 The simulation stamps a camera's pose with each image; a robot's poses come with its state, at its own rate, so an
 image's stamp falls between two of them. :class:`PoseBuffer` gives the pose of the stamp where there is one, else the
 pose interpolated between the two around it (translation linearly, rotation along the shorter arc), if they are at
 most ``max_gap`` apart; it never extrapolates.
 
-:class:`TransformBuffer` is the lookup for nodes, as tf2's buffer: it keeps what both of a camera's topics bring. A
-fixed transform (``tf_static``, e.g. a fixed camera's pose in the room from ``xblick cam --pose``) holds at every
-stamp, a changing one (``tf``, e.g. a robot's moving camera) is looked up at the stamp as above, and a chain of both is
-composed. So a node works alike with a fixed camera and with a moving one:
+:class:`TransformBuffer` is the lookup for nodes, as tf2's buffer: it keeps every transform of ``/tf_static`` and
+``/tf``, of every program. A fixed transform (``/tf_static``, e.g. a fixed camera's pose in the room from ``xblick cam
+--pose``) holds at every stamp, a changing one (``/tf``, e.g. a robot's moving camera) is looked up at the stamp as
+above, and a chain of both is composed. So a node works alike with a fixed camera and with a moving one:
 
     transforms = TransformBuffer(session, "test/camera")
     world_from_image = transforms.lookup(topics.WORLD, image.header.frame_id, image.header.stamp.to_ns(), 0.2)
     # 4x4; TransformError (one line naming the frames) if there is none
 
-``CameraPoses`` reads ``<camera>/tf`` only (the pose of the frame it names, in the world).
+``CameraPoses`` takes one camera's poses in the world from ``/tf`` (the transforms from the world to its frame or to
+a frame that its frame hangs off on ``/tf_static``), ``RobotPoses`` one robot's frames (the messages that link the
+world to the robot's map). Both ignore every other program's transforms there.
 """
 
 from __future__ import annotations
@@ -143,31 +145,67 @@ class PoseBuffer:
 
 
 class CameraPoses:
-    """A camera's poses in the world from ``<camera>/tf`` (or another key of the same messages, e.g. xblick-vslam's
-    ``<camera>/vslam/tf``): the transforms whose parent is the world. ``frame`` is the child frame they are of."""
+    """A camera's poses in the world. On ROS's ``/tf`` (the default): the transforms from the world to ``frame`` or to
+    a frame that ``frame`` hangs off on ``/tf_static`` (its body frame for its optical one), and no other; ``frame`` is
+    then needed (a camera's images name it, Frame.header.frame_id). On another topic of the same messages, ``key``
+    (e.g. xblick-vslam's ``<camera>/vslam/tf``, which carries this camera's poses only): every transform whose parent is
+    the world. ``frame`` is then the child frame they are of, after the first."""
 
-    def __init__(self, session: zenoh.Session, camera: str, key: str | None = None, max_gap: float = 0.1):
+    def __init__(self, session: zenoh.Session, camera: str, key: str | None = None, max_gap: float = 0.1,
+                 frame: str | None = None):
+        self.camera = topics.check_name(camera)
         self.buffer = PoseBuffer(600, max_gap)
-        self.frame: str | None = None
-        self._subscriber = _TfSubscriber(session, key or topics.tf(camera), self._on_message)
+        self.frame: str | None = frame
+        self._own_topic = key is not None and key.strip("/") != topics.TF
+        if not self._own_topic and frame is None:
+            raise ValueError(f"CameraPoses of {camera}: on /tf, the frame of the camera is needed (frame=, the images' "
+                             "frame_id): /tf carries the transforms of every program")
+        self._lock = threading.Lock()
+        self._parents: dict[str, str] = {}  # child -> parent on /tf_static: the chain from ``frame`` up
+        self._static = (StaticTransformSubscriber(session, self.camera, self._on_static) if not self._own_topic
+                        else None)
+        self._subscriber = _TfSubscriber(session, key or topics.tf(), self._on_message)
+
+    def _on_static(self, message: TFMessage):
+        with self._lock:
+            for t in message.transforms:
+                self._parents[t.child_frame_id] = t.header.frame_id
+
+    def _own(self) -> set[str]:
+        """``frame`` and the frames it hangs off on /tf_static."""
+        with self._lock:
+            own, frame = set(), self.frame
+            while frame is not None and frame not in own:
+                own.add(frame)
+                frame = self._parents.get(frame)
+            return own
 
     def _on_message(self, message: TFMessage):
+        own = None if self._own_topic else self._own()
         for t in message.transforms:
-            if t.header.frame_id == topics.WORLD:
+            if t.header.frame_id != topics.WORLD or (own is not None and t.child_frame_id not in own):
+                continue
+            if self._own_topic:
                 self.frame = t.child_frame_id
-                self.buffer.add(t.header.stamp.to_ns(), matrix_of(t))
+            self.buffer.add(t.header.stamp.to_ns(), matrix_of(t))
 
     def wait(self, stamp_ns: int, seconds: float) -> np.ndarray | None:
         self._subscriber.check()
+        if self._static is not None:
+            self._static.check()
         return self.buffer.wait(stamp_ns, seconds)
 
     def close(self):
         self._subscriber.close()
+        if self._static is not None:
+            self._static.close()
 
 
 class RobotPoses:
-    """A robot's frames in the world from ``<robot>/tf`` (topics.py: world -> map -> odom -> root, the robot's frames
-    relative to the root): per message the world pose of every frame in it; ``frames`` their names."""
+    """A robot's frames in the world from ROS's ``/tf`` (topics.py: world -> map -> odom -> root, the robot's frames
+    relative to the root): the messages with the transform from the world to the map, which a RobotStatePublisher
+    sends (RobotStatePublisher.tf), and no other program's; per message the world pose of every frame in it; ``frames``
+    their names, those of its first message. A later message of the robot with other frames is an error."""
 
     def __init__(self, session: zenoh.Session, robot: str, max_gap: float = 0.1):
         self.robot = topics.check_name(robot)
@@ -175,14 +213,20 @@ class RobotPoses:
         self.buffer = PoseBuffer(200, max_gap)
         self._subscriber = _TfSubscriber(session, topics.tf(self.robot), self._on_message)
 
+    @staticmethod
+    def _of_a_robot(message: TFMessage) -> bool:
+        return any(t.header.frame_id == topics.WORLD and t.child_frame_id == topics.MAP for t in message.transforms)
+
     def _on_message(self, message: TFMessage):
+        if not self._of_a_robot(message):
+            return  # another program's transforms on /tf (a camera's pose, a world's bodies)
         links = {t.child_frame_id: (t.header.frame_id, matrix_of(t)) for t in message.transforms}
         world_from = {topics.WORLD: np.eye(4)}
 
         def resolve(frame: str) -> np.ndarray:
             if frame not in world_from:
                 if frame not in links:
-                    raise ValueError(f"{topics.tf(self.robot)}: frame {frame} is not linked to {topics.WORLD}")
+                    raise ValueError(f"{self.robot} on /tf: frame {frame} is not linked to {topics.WORLD}")
                 parent, pose = links[frame]
                 world_from[frame] = resolve(parent) @ pose
             return world_from[frame]
@@ -191,7 +235,7 @@ class RobotPoses:
         if self.frames is None:
             self.frames = names
         elif names != self.frames:
-            raise ValueError(f"{topics.tf(self.robot)}: the frames changed")
+            raise ValueError(f"{self.robot} on /tf: the frames changed ({self.frames} before, now {names})")
         self.buffer.add(message.transforms[0].header.stamp.to_ns(), np.stack([resolve(n) for n in names]))
 
     def wait(self, stamp_ns: int, seconds: float) -> dict[str, np.ndarray] | None:
@@ -210,31 +254,25 @@ class TransformError(LookupError):
 
 
 class TransformBuffer:
-    """A camera's transforms from ``<camera>/tf_static`` (asked for at the start, so a later subscriber gets them) and
-    ``<camera>/tf`` (or ``tf_key``, e.g. xblick-vslam's ``<camera>/vslam/tf``), looked up as tf2's buffer. A
-    transform on ``tf_static`` holds at every stamp. A transform on ``tf`` is kept per child frame in a
-    :class:`PoseBuffer`: exact at its stamps, interpolated between two at most ``max_gap`` seconds apart, never
-    extrapolated. :meth:`lookup` composes the chain between two frames. A child frame has one parent; a frame on
-    both topics, or one whose parent changes, is an error (raised by :meth:`check` and :meth:`lookup`).
-
-    ``ros`` (a session in ROS 2): ROS 2's global ``/tf_static`` and ``/tf`` instead of the camera's keys, as
-    tf2's buffer reads them (every camera's and robot's frames; ``tf_key`` not with it)."""
+    """The transforms of ROS's ``/tf_static`` (a late reader gets them from the publishers' caches) and ``/tf`` (or
+    ``tf_key``, a topic of the same messages, e.g. xblick-vslam's ``<camera>/vslam/tf``), of every program, looked up
+    as tf2's buffer (spec 9.3). A transform on ``/tf_static`` holds at every stamp. A changing one is kept per child
+    frame in a :class:`PoseBuffer`: exact at its stamps, interpolated between two at most ``max_gap`` seconds apart,
+    never extrapolated. :meth:`lookup` composes the chain between two frames. A child frame has one parent; a frame on
+    both topics, or one whose parent changes, is an error (raised by :meth:`check` and :meth:`lookup`). ``camera``
+    names the camera in the messages of errors (and no topic)."""
 
     def __init__(self, session: zenoh.Session, camera: str, tf_key: str | None = None, max_gap: float = 0.1,
-                 static_timeout: float = 10.0, ros: bool = False):
-        if ros and tf_key:
-            raise ValueError("TransformBuffer: tf_key is for our keys; with ros it reads ROS's /tf")
+                 static_timeout: float = 10.0):
         self.camera = topics.check_name(camera)
-        self.static_key = "/tf_static" if ros else topics.tf_static(self.camera)
-        self.tf_key = "/tf" if ros else (topics.check_name(tf_key) if tf_key else topics.tf(self.camera))
+        self.static_key = topics.tf_static()
+        self.tf_key = topics.tf() if not tf_key or tf_key.strip("/") == topics.TF else topics.topic(tf_key)
         self.max_gap = max_gap
         self._static: dict[str, tuple[str, np.ndarray]] = {}  # child -> (parent, parent_from_child)
         self._moving: dict[str, tuple[str, PoseBuffer]] = {}  # child -> (parent, its poses by stamp)
         self._lock = threading.Lock()
-        self._static_subscriber = StaticTransformSubscriber(session, self.camera, self._on_static, static_timeout,
-                                                            ros=ros)
-        self._subscriber = (TransformSubscriber(session, self.camera, self._on_tf, ros=True) if ros
-                            else _TfSubscriber(session, self.tf_key, self._on_tf))
+        self._static_subscriber = StaticTransformSubscriber(session, self.camera, self._on_static, static_timeout)
+        self._subscriber = _TfSubscriber(session, self.tf_key, self._on_tf)
 
     def _on_static(self, message: TFMessage):
         with self._lock:

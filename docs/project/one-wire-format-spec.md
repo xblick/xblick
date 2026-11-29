@@ -768,7 +768,9 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
 | a channel without a Zenoh key (a ROS camera, `ros2 bag record`) | its topic as it is | its schema |
 
 1. A channel whose key is no ROS name (rule 2.1) is not played. `xblick play` writes one warning line for it.
-2. A channel of a command topic plays only with `--keys` naming it, as in 0.5.
+2. A channel of a command topic plays only with `--keys` naming it. **Choice of the spec:** a pattern names it when
+   it matches the channel and has a part `command` itself (`ros.commanding`), so `--keys 'robot/**'` plays no command
+   and `--keys 'robot/command/*'` does. `xblick play` writes one warning line for each command channel it leaves out.
 3. The player answers `<base>/info` from the channel's info record and sets `v` to 5.
 4. **Choice of the spec:** a recording of 0.6 names each typed channel by its topic, with its schema and no Zenoh
    key in the metadata. A JSON channel keeps its Zenoh key. `xblick play` tells the two versions apart by the
