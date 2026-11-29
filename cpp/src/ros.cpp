@@ -2147,6 +2147,8 @@ namespace xblick::ros
         std::string type_name;
         int domain = 0;
         bool strict = false;
+        bool command = false;  // a command topic (commanding): a publisher of another hash is refused, not a stop
+        std::atomic<std::uint64_t> refused{0};  // command samples refused (another hash, no object of ours)
         std::atomic<bool> warned{false};
         std::atomic<bool> closed{false};
         std::atomic<bool> failed{false};
@@ -2156,7 +2158,7 @@ namespace xblick::ros
         std::string token_key;
         mutable std::mutex mutex;  // error, said
         std::exception_ptr error;
-        std::set<Gid> said_hash, said_tail, said_refused;
+        std::set<Gid> said_hash, said_tail, said_refused, said_refused_hash;
 
         // The subscription's token declared (again: it goes and comes, and the publishers discover it anew).
         void announce()
@@ -2286,10 +2288,27 @@ namespace xblick::ros
                 }
                 r.key = std::string(sample.get_keyexpr().as_string_view());
                 r.hash = hash_in_key(r.key);
-                r.other_hash = not r.hash.empty() and r.hash != hash;
+                r.other_hash = r.hash != hash;  // a key without a hash is foreign too, as in Python
                 const Gid& gid = r.attachment.gid;
                 if (r.other_hash)
                 {
+                    if (command)  // rule 12.8: that publisher's commands refused, the others' still taken
+                    {
+                        ++refused;
+                        if (first(said_refused_hash, gid))
+                        {
+                            std::string hex;
+                            for (const std::uint8_t b : gid)
+                            {
+                                hex += "0123456789abcdef"[b >> 4];
+                                hex += "0123456789abcdef"[b & 15];
+                            }
+                            say(topic + ": a publisher (" + hex + ") sends type hash " + r.hash +
+                                ", this command reader of " + type_name + " has " + hash +
+                                ": its commands are refused, those of other publishers are taken");
+                        }
+                        return;
+                    }
                     if (strict)
                     {
                         fail(std::make_exception_ptr(ProtocolError(
@@ -2314,6 +2333,7 @@ namespace xblick::ros
                 }
                 if (r.attachment.tail.empty() and refuses_without_tail(topic))
                 {
+                    ++refused;
                     if (first(said_refused, gid))
                     {
                         say(topic + ": a command without xblick's part of the attachment (a stock ROS node's, "
@@ -2372,6 +2392,7 @@ namespace xblick::ros
         state_->hash = *entity_.token.type_hash;
         state_->domain = ros.domain();
         state_->strict = strict_of(ros, topic, strict);
+        state_->command = commanding(topic);
         if (reads != Reads::Bytes and not entity_.token.backends)
         {
             throw RosError(topic + ": " + type_name + " has no ring notes (no buffer type, or transient local)");
@@ -2399,6 +2420,7 @@ namespace xblick::ros
         state_->hash = *entity_.token.type_hash;
         state_->domain = ros.domain();
         state_->strict = strict_of(ros, topic, strict);
+        state_->command = commanding(topic);
         try
         {
             state_->receiver = std::make_shared<ros_cuda::Receiver>(topic, cuda_device,
@@ -2465,6 +2487,11 @@ namespace xblick::ros
     bool Subscriber::strict() const
     {
         return state_->strict;
+    }
+
+    std::uint64_t Subscriber::refused() const
+    {
+        return state_->refused.load();
     }
 
     std::exception_ptr Subscriber::error() const

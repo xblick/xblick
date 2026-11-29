@@ -141,9 +141,9 @@ class CommandSubscriber:
     than ``max_age`` s off this PC's clock as too old or from the future (the clocks of client and controller
     disagree), checked when it arrives and again right before its callback, one with poses without a frame, a joint
     or frame twice or an unreadable one as malformed: ``on_refused(reason)`` is called (in the same thread) and
-    :attr:`refused` counts them. A sample of another type hash stops the reader for good (spec 12.8): every later
-    command is lost, ``on_refused`` gets the stop once, and :meth:`check` raises it. :meth:`check` also raises an
-    error of the callbacks."""
+    :attr:`refused` counts them. A publisher of another type hash has its commands refused the same way, one line
+    per publisher (spec 12.8); the commands of other publishers are still taken. :meth:`check` raises an error of
+    the callbacks."""
 
     def __init__(self, session: zenoh.Session, robot: str, controller: str, callback: Callable[[Command], None],
                  on_refused: Callable[[str], None] | None = None, max_age: float = MAX_COMMAND_AGE):
@@ -160,19 +160,16 @@ class CommandSubscriber:
         # (ros.RosSubscriber, spec 9.9)
         self._subscriber = ros.of(session).node.subscriber(topics.controller_command(robot, controller),
                                                            RobotState.TYPE, self._on_sample,
-                                                           on_refused=self._refuse, on_stopped=self._stopped)
+                                                           on_refused=self._refuse)
         self._thread = threading.Thread(target=self._run, name="xblick-commands", daemon=True)
         self._thread.start()
         close_at_exit(self, f"the command subscriber of {robot}/{controller}")  # its thread runs the callback
 
     def check(self):
-        """Raises what stopped the command reader (a sample of another type hash) or an error of the callbacks."""
+        """Raises an error of the callbacks, or what stopped the command reader."""
         self._subscriber.check()
         if self._error is not None:
             raise self._error
-
-    def _stopped(self, error: BaseException):
-        self._refuse(f"no more commands are taken, the reader stopped: {error}")
 
     def _age(self, command: Command) -> str | None:
         """Why a command is too old or from the future, None when it is not (or not on the wall clock)."""

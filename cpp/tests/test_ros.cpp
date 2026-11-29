@@ -458,7 +458,7 @@ namespace
         auto commands = std::make_shared<std::atomic<int>>(0);
         ros::Subscriber command(session, part, part.node(), "/wire/command/joints", "sensor_msgs/msg/JointState",
                                 [commands](std::vector<std::uint8_t>&&, const ros::Received&) { ++*commands; });
-        check(command.strict(), "a command reader is strict");
+        check(command.strict(), "a command reader is strict");  // a foreign publisher refused (below), no stop
         ros::Publisher commander(session, part, part.node(), "/wire/command/joints", "sensor_msgs/msg/JointState");
         check(soon([&] { return commander.matched(); }), "the command reader is matched");
         const xblick::JointState empty{};
@@ -468,7 +468,29 @@ namespace
         });
         check(soon([&] { return commands->load() == 1; }), "one of two commands taken: the one with our object");
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        check(commands->load() == 1, "the one without our object refused");
+        check(commands->load() == 1 and command.refused() == 1, "the one without our object refused");
+
+        // a publisher of another type hash on the command topic: its commands refused and counted, the reader goes
+        // on with the others' (rule 12.8)
+        {
+            const std::string foreign_key = ros::data_key(part.domain(), "/wire/command/joints",
+                                                          "sensor_msgs/msg/JointState", other);
+            auto foreign = session.declare_publisher(zenoh::KeyExpr(foreign_key));
+            check(soon([&] { return foreign.get_matching_status().matching; }), "the command reader listens with *");
+            for (int k = 0; k < 2; ++k)
+            {
+                zenoh::Publisher::PutOptions options;
+                options.attachment =
+                    zenoh::Bytes(ros::encode_attachment(k + 1, 0, ros::Gid{}, "{\"v\":1,\"source\":\"other\"}"));
+                foreign.put(zenoh::Bytes(std::vector<std::uint8_t>{0, 1, 0, 0}), std::move(options));
+            }
+        }
+        check(soon([&] { return command.refused() == 3; }), "the foreign publisher's two commands refused");
+        commander.put(empty.serialize(), [](std::int64_t ns) {
+            return "{\"v\":1,\"seq\":2,\"publish_ns\":" + std::to_string(ns) + ",\"source\":\"test\"}";
+        });
+        check(soon([&] { return commands->load() == 2; }) and command.error() == nullptr,
+              "the reader did not stop: the right publisher's next command is taken");
     }
 
     void live()

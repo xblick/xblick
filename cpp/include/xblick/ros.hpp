@@ -648,7 +648,8 @@ namespace xblick::ros
     // place of the hash (rule 3.6; a transient-local one: the exact key) to the addresses of `reads`. A sample without
     // ROS's attachment, or with fewer than 33 bytes, is dropped with one warning line per topic (rule 5.3). A sample
     // of a publisher with another type hash (section 12): one warning line per publisher, and the sample is taken
-    // (marked other_hash); strict (the default for a command topic and with --strict-hash): the first one is
+    // (marked other_hash); on a command topic that publisher's samples are refused (one line per publisher,
+    // refused() counts them) and the others' are taken; strict (--strict-hash) on any other topic: the first one is
     // dropped and the subscription stops, error() says why. A callback that throws on a sample of another hash stops
     // it as well (rule 12.5); on a sample of the same hash one line, and it goes on. Transient local (/tf_static,
     // rays): also the last `depth` samples of every publisher with a publication cache, those there at the start and
@@ -683,6 +684,9 @@ namespace xblick::ros
         const std::string& topic() const { return *entity_.token.topic; }
         const Entity& entity() const { return entity_; }
         bool strict() const;
+        // The command samples refused (a command topic: of a publisher with another type hash, or without our
+        // object after ROS's 33 bytes); each refused publisher has one line.
+        std::uint64_t refused() const;
         // The receiver of a subscription with a cuda_device, else null.
         std::shared_ptr<ros_cuda::Receiver> receiver() const;
         // Why the subscription stopped (a strict reader's different hash, a sample of another hash that its callback

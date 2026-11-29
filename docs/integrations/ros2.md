@@ -66,10 +66,17 @@ stops the reader. A stock ROS reader gets nothing from a publisher with another 
 ### Commands
 
 A command topic has a part `command`: `/<robot>/controller/<instance>/command`, `/<robot>/command/joints` and
-`/<robot>/command/tf`. Its readers stop at a sample of another type hash. A command sample that lacks xblick's part
-of the attachment is refused with one line. A stock ROS node and `ros2 topic pub` send such samples. An option to
-accept them is [issue #52](https://github.com/xblick/xblick/issues/52). A command service, such as a parameter set or
-a controller switch, checks the node and the deadline that our caller puts after ROS's 33 bytes, as in 0.5.
+`/<robot>/command/tf`. Its readers refuse the samples of a publisher with another type hash, with one line per
+publisher, and take those of the other publishers. A command sample that lacks xblick's part of the attachment is
+refused with one line. A stock ROS node and `ros2 topic pub` send such samples. An option to accept them is
+[issue #52](https://github.com/xblick/xblick/issues/52). A command service, such as a parameter set, a controller
+switch or a torque step, checks the node and the deadline that our caller puts after ROS's 33 bytes, as in 0.5. A
+command service built on `CommandQuery` with `command=True` refuses a request without them, such as one of
+`ros2 service call`.
+
+Commands carry no proof of their sender, as in 0.5. The node named in a command is the target's Zenoh id, which its
+tokens and replies show to every program on the network. A program that captures a request can send it again until
+its deadline passes. Keep the network of a robot closed to programs you do not run.
 
 ### One node per program
 

@@ -1445,10 +1445,9 @@ class RosNode:
 
     def subscriber(self, topic: str, type_name: str, callback: Callable, qos: Qos = STREAM_QOS,
                      daemon: bool = False, cuda_device: int | None = None, form: str = "bytes",
-                   strict_hash: bool | None = None, on_refused: Callable | None = None,
-                   on_stopped: Callable | None = None) -> RosSubscriber:
+                   strict_hash: bool | None = None, on_refused: Callable | None = None) -> RosSubscriber:
         return self._add(RosSubscriber(self, topic, type_name, callback, qos, daemon, cuda_device, form,
-                                       strict_hash, on_refused, on_stopped))
+                                       strict_hash, on_refused))
 
     def service(self, name: str, type_name: str, qos: Qos = PARAMETERS_QOS) -> RosService:
         return self._add(RosService(self, name, type_name, qos))
@@ -1751,8 +1750,8 @@ class RosSubscriber(_Entity):
     ``K*/_buf_xblick_cuda`` only). Transient local: zenoh-ext's AdvancedSubscriber on the exact key, which asks
     publishers it detects for their cache. ``daemon``: the samples in a daemon thread of its own (a subscription the
     program did not ask for: zenoh-python's callback thread is no daemon and would keep a program alive that ends
-    without closing its session). ``on_refused(reason)``: called for each command refused for its attachment;
-    ``on_stopped(error)``: called once when the reader stops (``error``), in the thread of the sample that stopped it.
+    without closing its session). ``on_refused(reason)``: called for each command refused (for its attachment, or
+    from a publisher of another type hash); ``refused`` counts them.
 
     ``cuda_device`` (a CUDA ordinal; sensor_msgs/msg/Image, volatile): it takes frames that stock publishers have as
     CUDA buffers on that GPU (ros_cuda.GpuReceiver): its token says ``backends:cuda:`` and it reads ``K*`` and
@@ -1760,8 +1759,7 @@ class RosSubscriber(_Entity):
 
     def __init__(self, node: RosNode, topic: str, type_name: str, callback: Callable, qos: Qos = STREAM_QOS,
                  daemon: bool = False, cuda_device: int | None = None, form: str = "bytes",
-                 strict_hash: bool | None = None, on_refused: Callable | None = None,
-                 on_stopped: Callable | None = None):
+                 strict_hash: bool | None = None, on_refused: Callable | None = None):
         if form not in FORMS:
             raise RosError(f"{topic}: form {form!r}, one of {', '.join(FORMS)}")
         if cuda_device is not None and (daemon or qos.durability == TRANSIENT_LOCAL or form != "bytes"):
@@ -1776,7 +1774,7 @@ class RosSubscriber(_Entity):
         self.strict = self.command or (node.ros.strict_hash if strict_hash is None else strict_hash)
         self._callback = callback
         self._on_refused = on_refused  # called with the reason of a refused command (spec 9.9.3)
-        self._on_stopped = on_stopped  # called with the error that stopped the reader (spec 12.5, 12.6)
+        self.refused = 0  # commands refused (another hash, no object of ours)
         self._said: set = set()  # what was said once (per topic or per publisher gid)
         self._error: BaseException | None = None
         self._gpu = None
@@ -1858,12 +1856,15 @@ class RosSubscriber(_Entity):
             self._said.add(what)
             log.log(level, line)
 
+    def _refuse(self, reason: str):
+        self.refused += 1
+        if self._on_refused is not None:
+            self._on_refused(reason)
+
     def _stop(self, error: ProtocolError):
         if self._error is None:
             self._error = error
             log.error(str(error))
-            if self._on_stopped is not None:
-                self._on_stopped(error)
 
     def _hashes(self, theirs) -> str:
         return f"type hash {theirs} there, {self.token.type_hash} here"
@@ -1880,6 +1881,13 @@ class RosSubscriber(_Entity):
         theirs = hash_of_key(key)
         foreign = theirs != self.token.type_hash
         if foreign:
+            if self.command:  # spec 12.8: that publisher's commands refused, the others' still taken
+                self._once(("refused hash", attachment.gid), f"{self.topic}: a publisher ({attachment.gid.hex()}) "
+                           f"sends {self.type_name} of another definition ({self._hashes(theirs)}): its commands are "
+                           "refused, those of other publishers are taken", logging.ERROR)
+                self._refuse(f"{self.topic}: a command of another type ({self._hashes(theirs)}, publisher "
+                             f"{attachment.gid.hex()[:8]})")
+                return
             if self.strict:
                 why = "a command topic" if self.command else "strict_hash"
                 self._stop(ProtocolError(f"{self.topic}: a sample of another type ({self._hashes(theirs)}); this "
@@ -1898,8 +1906,7 @@ class RosSubscriber(_Entity):
             self._once(("plain", attachment.gid), f"{self.topic}: a command without xblick's part of the attachment "
                        f"(from {attachment.gid.hex()}, a stock ROS node or ros2 topic pub?) is refused: commands come "
                        "from xblick's API (docs/integrations/ros2.md#commands)", logging.ERROR)
-            if self._on_refused is not None:
-                self._on_refused(f"{self.topic}: a command without xblick's part of the attachment")
+            self._refuse(f"{self.topic}: a command without xblick's part of the attachment")
             return
         try:
             payload = sample.payload.to_bytes()

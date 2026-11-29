@@ -135,24 +135,23 @@ def put_command(session, robot, controller, payload: bytes, type_hash: str, gid:
     ros._raw(session).put(key, payload, attachment=ros.encode_attachment(1, time.time_ns(), gid, {"v": 1}))
 
 
-def test_a_command_of_another_type_hash_stops_the_reader_and_says_so(sessions):
-    """One sample of another type hash stops the command reader for good (spec 12.8); the controller hears of it:
-    on_refused gets the stop once and check() raises it. Before, check() raised nothing and later commands were lost
-    without a word."""
-    from xblick.camera import ProtocolError
+def test_a_command_publisher_of_another_type_hash_is_refused_and_the_others_taken(sessions):
+    """A publisher of another type hash on the command topic: its commands are refused (on_refused, refused, one
+    line), and the reader goes on with the commands of the right publisher (spec 12.8). It stopped before, without
+    a word to the controller."""
     a, b = sessions
     got, refusals = [], []
     reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
     time.sleep(0.3)
-    put_command(a, "robot", "arms", b"\x00\x01\x00\x00", "RIHS01_" + "0" * 64)
-    wait_until(lambda: refusals)
-    assert "the reader stopped" in refusals[0] and "another type" in refusals[0], refusals
-    with pytest.raises(ProtocolError, match="another type"):
-        reader.check()
+    for _ in range(2):
+        put_command(a, "robot", "arms", b"\x00\x01\x00\x00", "RIHS01_" + "0" * 64, gid=bytes(range(16)))
+    wait_until(lambda: len(refusals) == 2)
+    assert all("another type" in r and "publisher 00010203" in r for r in refusals), refusals
     commands = CommandPublisher(a, "robot", "arms", ROOT)
     commands.send(joints={"left_shoulder_1": 0.1})
-    time.sleep(0.5)
-    assert got == [] and len(refusals) == 1
+    wait_until(lambda: len(got) == 1)
+    assert reader.refused == 2 and len(refusals) == 2
+    reader.check()
     commands.close()
     reader.close()
 

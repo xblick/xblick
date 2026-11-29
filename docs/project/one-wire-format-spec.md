@@ -670,8 +670,11 @@ The rings keep their names of 0.5 (`random_name` in `cpp/src/ring.cpp`). A host 
 7. The strict option: `strict_hash=True` on every subscriber in Python, `SubscriberOptions::strict_hash` in C++,
    and `--strict-hash` on the command line, which sets it for every reader of the program. **Choice of the spec:**
    the names are proposals.
-8. A reader of a command topic is always strict. A command topic has a part `command` (`ros.commanding`):
-   `/<ctl>/command`, `/<robot>/command/joints` and `/<robot>/command/tf` (section 9.9).
+8. A reader of a command topic refuses every sample of a publisher with a different hash, with one line per
+   publisher, and counts them (`refused` and `on_refused` of the Python readers, `Subscriber::refused()` in C++). It
+   goes on with the samples of the publishers with the equal hash: a stray publisher cannot switch off a robot's
+   command intake. A command topic has a part `command` (`ros.commanding`): `/<ctl>/command`,
+   `/<robot>/command/joints` and `/<robot>/command/tf` (section 9.9). **Decided 2026-11-29.**
 9. Services and clients use the exact key. A different hash reaches nothing. This holds for every service,
    among them the commands `set_parameters`, `set_parameters_atomically`, `torque_step`, `switch_controller`,
    `unload_controller` and `create_controller`.
