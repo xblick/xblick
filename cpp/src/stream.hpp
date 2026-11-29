@@ -109,6 +109,10 @@ namespace xblick::detail
         std::uint64_t overwritten = 0;
         std::size_t keep = 0;  // also the last so many samples, not decoded (Subscription::keep_recent)
         std::deque<std::shared_ptr<const Item>> recent;
+        // The reader's queue depth (the spec's rule 13.3.1): above 1, the newest `depth` samples not taken yet wait in
+        // `queue` and take(consume) hands them out oldest first; an older one that leaves it counts as overwritten.
+        std::size_t depth = 1;
+        std::deque<std::shared_ptr<const Item>> queue;
         std::uint64_t duplicates = 0;
         std::optional<std::int64_t> newest_stamp;
         int route = 0;           // the route whose samples are kept
@@ -134,12 +138,14 @@ namespace xblick::detail
     // A reader of `topic` (type, what it reads) whose samples go into `latest` (route `route`) as Items of
     // `transport`. cuda_device: it takes CUDA buffers on that GPU (ros::Subscriber's; publishers: those known now),
     // its samples carry the receiver.
+    // qos: what its token states (a stream reader's queue depth, rule 13.3.1).
     std::unique_ptr<ros::Subscriber> stream_reader(zenoh::Session& session, const std::string& topic,
                                                    const protocol::MessageType& type, ros::Reads reads,
                                                    std::shared_ptr<Latest> latest, int route, Transport transport,
                                                    std::optional<bool> strict,
                                                    std::optional<int> cuda_device = std::nullopt,
-                                                   const std::vector<ros::Token>& publishers = {});
+                                                   const std::vector<ros::Token>& publishers = {},
+                                                   const ros::Qos& qos = ros::kStreamQos);
     // The GPU on which a stock publisher's images are read as CUDA buffers by a subscriber that works on
     // `cuda_device`: that one for sensor_msgs/msg/Image unless ros_cuda::kEnableEnv is 0, else none.
     std::optional<int> ros_cuda_device(const protocol::MessageType& type, std::optional<int> cuda_device);
@@ -200,6 +206,8 @@ namespace xblick::detail
     // publishers in ROS's graph (forms.stock in order; never our programs' publishers). The thread chooses again
     // whenever a publisher comes or goes (their liveliness tokens), so the order in which programs start does not
     // matter. While the subscription moves to another form it reads both routes and hands out each frame once.
+    // queue_depth (at least 1, rule 13.3.1): the depth that the readers' tokens state, and the samples kept for take()
+    // (Latest::depth).
     // After kWaitHint without a sample of a stock publisher's form, ROS's graph is looked at once: a topic of another
     // type (ProtocolError), or a ROS name that is no topic but has topics of the kind below it (std::invalid_argument
     // naming them), is the error take() throws; nothing is chosen in its place.
@@ -211,7 +219,7 @@ namespace xblick::detail
         Subscription(zenoh::Session& session, std::string kind, Setup setup, Transport local, Transport remote,
                      std::optional<int> cuda_device = std::nullopt,
                      std::optional<Transport> remote_else = std::nullopt,  // where a source lacks `remote`
-                     std::optional<bool> strict = std::nullopt, Used used = {});
+                     std::optional<bool> strict = std::nullopt, std::size_t queue_depth = 1, Used used = {});
         ~Subscription();
         Subscription(const Subscription&) = delete;
         Subscription& operator=(const Subscription&) = delete;
@@ -267,6 +275,7 @@ namespace xblick::detail
         std::optional<Transport> remote_else_;
         std::optional<int> cuda_device_;
         std::optional<bool> strict_;
+        std::size_t queue_depth_ = 1;
         std::string reason_;
         std::string host_;
         mutable std::mutex mutex_;

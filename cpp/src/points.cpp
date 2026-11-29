@@ -610,7 +610,13 @@ namespace xblick
         // /<base>/cloud/rays (transient local), read from the first compressed cloud on: the tables that came
         std::mutex rays_mutex;
         std::condition_variable rays_cv;
-        std::map<std::string, Rays> tables;
+        // each table with the payload that its directions point into (Rays::directions is a view)
+        struct Table
+        {
+            std::shared_ptr<const std::vector<std::uint8_t>> payload;
+            Rays rays;
+        };
+        std::map<std::string, Table> tables;
         std::unique_ptr<ros::Subscriber> rays_reader;
 
         // Auto from another PC: compressed where every source offers it (has rays), else raw
@@ -619,7 +625,7 @@ namespace xblick
               subscription(session, "points", std::move(setup), o.local,
                            o.remote == Transport::Raw ? Transport::Raw : Transport::Compressed, o.cuda_device,
                            o.remote == Transport::Auto ? std::optional<Transport>(Transport::Raw) : std::nullopt,
-                           o.strict_hash),
+                           o.strict_hash, o.queue_depth),
               session(session)
         {
         }
@@ -634,9 +640,11 @@ namespace xblick
                 rays_reader = std::make_unique<ros::Subscriber>(
                     session, *part, part->node(), detail::topic(base, p::kCloudRays), std::string(p::kRaysType.name),
                     [this](std::vector<std::uint8_t>&& payload, const ros::Received&) {
-                        Rays rays = Rays::deserialize(payload);
+                        auto held = std::make_shared<const std::vector<std::uint8_t>>(std::move(payload));
+                        Rays rays = Rays::deserialize(*held);
+                        std::string id = rays.id;
                         std::lock_guard lock(rays_mutex);
-                        tables.insert_or_assign(rays.id, std::move(rays));
+                        tables.insert_or_assign(std::move(id), Table{std::move(held), std::move(rays)});
                         rays_cv.notify_all();
                     },
                     ros::kRaysQos, ros::Reads::Bytes, o.strict_hash);
@@ -651,7 +659,7 @@ namespace xblick
                 throw ProtocolError(base + ": no publisher sent the rays " + name + " of its compressed clouds within "
                                     "5 s (" + detail::topic(base, p::kCloudRays) + ")");
             }
-            const Rays& rays = tables.at(name);
+            const Rays& rays = tables.at(name).rays;
             if (rays.directions.size() != static_cast<std::size_t>(rays.height) * rays.width * 12)
             {
                 throw ProtocolError(base + ": the rays " + name + " do not have their size");

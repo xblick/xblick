@@ -211,10 +211,41 @@ namespace
         offer_all(latest, 3, {frame(7)}, out);
         expect(out == frames(1, 7), "two moves: every frame once");
     }
+
+    // A queue depth of 3 (rule 13.3.1): the newest three samples not taken yet, handed out oldest first and each once;
+    // an older one counts as overwritten; take without consume gives the newest.
+    void queue_depth()
+    {
+        Latest latest;
+        latest.depth = 3;
+        latest.move(1);
+        for (int n = 0; n < 5; ++n)
+        {
+            auto item = std::make_shared<Item>();
+            item->payload.assign(16, 0);
+            const std::int64_t stamp = frame(n);
+            const auto sec = static_cast<std::int32_t>(stamp / 1'000'000'000);
+            const auto nanosec = static_cast<std::uint32_t>(stamp % 1'000'000'000);
+            std::memcpy(item->payload.data() + 4, &sec, 4);
+            std::memcpy(item->payload.data() + 8, &nanosec, 4);
+            latest.offer(std::move(item), 1);
+        }
+        const auto peek = latest.take(false, std::nullopt);
+        expect(peek and xblick::detail::stamp_of(*peek) == frame(4), "queue: the newest without consume");
+        std::vector<std::int64_t> got;
+        while (const auto taken = latest.take(true, std::nullopt))
+        {
+            got.push_back(xblick::detail::stamp_of(*taken));
+        }
+        expect(got == std::vector<std::int64_t>{frame(2), frame(3), frame(4)}, "queue: the newest three, oldest first");
+        expect(latest.overwritten == 2 and latest.received == 5, "queue: two overwritten of five");
+        expect(not latest.take(true, std::chrono::milliseconds(10)), "queue: each once");
+    }
 }
 
 int main()
 {
+    queue_depth();
     lagging_new_route();
     restart_far_back();
     restart_by_the_old_route();
