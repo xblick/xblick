@@ -6,7 +6,7 @@ follow it exchange data with each other and with ROS 2 Lyrical on `rmw_zenoh_cpp
 
 Read this page as a contract. Each rule has a number, so that a test and a review can name it. A rule marked
 **choice of the spec** settles a detail that the design note leaves open. It follows the code of 0.5 where it can.
-A line marked **TODO** is a question for David. Until he answers it, the implementations follow the rule next to it.
+Each question of the first draft is decided. A decision is marked with its date.
 
 Statements about `rmw_zenoh_cpp` quote its source at the tag
 [0.10.8](https://github.com/ros2/rmw_zenoh/tree/0.10.8/rmw_zenoh_cpp/src/detail), as `file:line`. All files are

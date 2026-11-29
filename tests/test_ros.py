@@ -1,7 +1,10 @@
-"""xblick.ros: rmw_zenoh_cpp 0.2.13's keys, attachment, QoS strings and tokens against bytes captured from ROS 2
-Jazzy's demo nodes (talker, listener, tf2_ros static_transform_publisher), the tokens of rmw_zenoh_cpp 0.10.6 (ROS 2
-Lyrical) with their backends part, and the RIHS01 hash against ROS's own hashes: always against the table and
-msgdefs.py, and, where ROS 2 Jazzy is installed in /opt/ros/jazzy, against every message and service type there."""
+"""xblick.ros: the wire format of 0.6 (docs/project/one-wire-format-spec.md, "spec"): keys, attachment (ROS's 33 bytes
+and our object, spec 5), QoS strings and tokens against bytes captured from ROS 2's demo nodes (talker, listener,
+tf2_ros static_transform_publisher; the format is the same in Jazzy and Lyrical), the tokens of rmw_zenoh_cpp 0.10.6
+(ROS 2 Lyrical) with their backends part (spec 4.8), the addresses of buffer types (spec 6), the hashes of spec 8,
+the QoS parts of spec 13.2, the name helper (spec 14.4), and the RIHS01 hash against ROS's own hashes: always against
+the table and msgdefs.py, and, where ROS 2 Jazzy is installed in /opt/ros/jazzy, against every message and service
+type there (Jazzy, not a target of 0.6: the hashes of the types both have are the same)."""
 
 import json
 import re
@@ -9,11 +12,15 @@ from pathlib import Path
 
 import pytest
 
-from xblick import ros
-from xblick.msgdefs import MSGDEFS
+from xblick import ros, topics
+from xblick.msgdefs import CONTROLLER_MANAGER_MSGS, CONTROLLER_MANAGER_SRVS, MSGDEFS, SERVICE_EVENT_INFO, XBLICK_MSGS, \
+    XBLICK_SRVS
 
 JAZZY = Path("/opt/ros/jazzy/share")
-needs_ros = pytest.mark.skipif(not JAZZY.is_dir(), reason="needs ROS 2 Jazzy in /opt/ros/jazzy")
+needs_ros = pytest.mark.skipif(not JAZZY.is_dir(), reason="needs ROS 2 Jazzy in /opt/ros/jazzy (Jazzy, not a target "
+                               "of 0.6; its hashes of ROS's types are Lyrical's)")
+# our types and those of packages a base install lacks: hashes of our definitions (spec 8.7)
+OURS = ("xblick_msgs/", "moveit_msgs/", "controller_manager_msgs/")
 
 # captured on domain 87 from rmw_zenoh_cpp 0.2.13
 TALKER_CHATTER = ("@ros2_lv/87/78cf7f7f723020cd89f943acf3eb2710/0/11/MP/%/%/talker/%chatter/std_msgs::msg::dds_::"
@@ -76,10 +83,56 @@ def test_attachment_of_a_talker_sample():
     assert seq == 3 and stamp > 1_700_000_000 * 10**9 and len(gid) == 16
     assert ros.encode_attachment(seq, stamp, gid) == CHATTER_ATTACHMENT
     assert ros.gid(TALKER_CHATTER) == gid  # rmw_zenoh's gid of the publisher's token: XXH3-128
-    for bad in (b"", CHATTER_ATTACHMENT[:-1], CHATTER_ATTACHMENT[:16] + b"\x0f" + CHATTER_ATTACHMENT[17:],
+    for bad in (b"", None, CHATTER_ATTACHMENT[:-1], CHATTER_ATTACHMENT[:16] + b"\x0f" + CHATTER_ATTACHMENT[17:],
                 b'{"v":1,"seq":1}'):
-        with pytest.raises(ros.RosError):
+        with pytest.raises(ros.RosError):  # rules 5.3.1 and 5.3.2: dropped
             ros.decode_attachment(bad)
+
+
+TAILS = {"frame": {"v": 1, "seq": 7, "publish_ns": 123, "source": "test", "publish_called_ns": 120},
+         "detections": {"v": 1, "seq": 7, "publish_ns": 123, "source": ""},
+         "diagnostics": {"v": 1, "seq": 7, "publish_ns": 123, "source": "", "zid": "ab12"},
+         "request": {"xblick_command": 1, "node": "ab12", "deadline_ns": 999},
+         "reply": {"xblick_command": 1, "zid": "ab12", "clock_ns": 5, "checked": ["node", "deadline"]}}
+
+
+@pytest.mark.parametrize("name", sorted(TAILS))
+def test_attachment_with_our_object(name):
+    """Spec 5.1, 5.2: ROS's 33 bytes, then our object as compact JSON; decoded back to the same fields."""
+    gid = bytes(range(16))
+    data = ros.encode_attachment(4, 123, gid, TAILS[name])
+    assert data[:33] == ros.encode_attachment(4, 123, gid) and data[16] == 16
+    assert data[33:] == json.dumps(TAILS[name], separators=(",", ":")).encode()
+    assert ros.encode_attachment(4, 123, gid, data[33:]) == data  # the tail as bytes: the same
+    decoded = ros.decode_attachment(data)
+    assert (decoded.seq, decoded.source_ns, decoded.gid, decoded.tail_object()) == (4, 123, gid, TAILS[name])
+    assert ros.frame_meta(decoded) == (TAILS[name] if TAILS[name].get("v") == 1 else None)
+
+
+def test_attachment_rules_of_a_reader():
+    """Spec 5.3.3 to 5.3.5: 33 bytes are valid without our fields; a tail that is an object of v 1 gives its fields;
+    any other tail is no object of ours (None: the sample is kept as 33 bytes)."""
+    gid = bytes(16)
+    assert ros.frame_meta(ros.decode_attachment(ros.encode_attachment(1, 2, gid))) == {}
+    for broken in (b"{", b"[1,2]", b'{"v":2,"seq":1}', b"\xff", b'"text"'):
+        assert ros.frame_meta(ros.decode_attachment(ros.encode_attachment(1, 2, gid) + broken)) is None, broken
+
+
+def test_escaping_of_the_backends_part():
+    """Spec 4.8: pairs sorted by name, % ; : / escaped (% first), read back."""
+    assert ros.escape_backend_field("a%b;c:d/e") == "a%25b%3Bc%3Ad%2Fe"
+    assert ros.unescape_backend_field("a%25b%3Bc%3Ad%2Fe") == "a%b;c:d/e"
+    assert ros.unescape_backend_field(ros.escape_backend_field("%3A")) == "%3A"
+    assert ros.backends_part({"xblick": "pc", "cpu": ""}) == "backends:cpu:;xblick:pc"
+    odd = "1:2/3"
+    part = ros.publisher_backends(odd)
+    assert part == "backends:cpu:;xblick:1%3A2%2F3" and ros.parse_backends(part) == {"cpu": "", "xblick": odd}
+    token = ros.parse_token(LYRICAL_CAM2IMAGE.replace("/backends:cpu:", "/" + part))
+    assert token.pc == odd and token.key().endswith("/" + part)
+    assert ros.parse_token(LYRICAL_CAM2IMAGE).pc is None
+    for bad in ("backends:cpu", "backends::x", "nobackends:cpu:"):
+        with pytest.raises(ros.RosError):
+            ros.parse_backends(bad)
 
 
 @pytest.mark.parametrize("key", [TALKER_CHATTER, LISTENER_CHATTER, TALKER_NODE, TALKER_ROSOUT, STATIC_TF, TALKER_GET,
@@ -118,14 +171,20 @@ def test_lyrical_tokens_with_backends():
 
 
 def test_buffer_types_say_cpu_backends():
-    """A volatile subscription of a buffer type says backends:cpu: and reads <key>/_buf_cpu as well; transient local,
-    publishers, services and other types say nothing; a message type of unknown buffer status is refused."""
+    """Spec 6.1.5, 6.2.5: a volatile reader of a buffer type says exactly backends:cpu:, a publisher
+    backends:cpu:;xblick:<PC id>; transient local, services and other types say nothing; a message type of unknown
+    buffer status is refused."""
     assert ros.backends_of(ros.SUBSCRIPTION, "sensor_msgs/msg/Image", ros.STREAM_QOS) == "backends:cpu:"
+    assert ros.backends_of(ros.SUBSCRIPTION, "xblick_msgs/msg/CompressedPointCloud2", ros.STREAM_QOS) == ros.CPU_BACKENDS
+    assert ros.backends_of(ros.PUBLISHER, "sensor_msgs/msg/Image", ros.STREAM_QOS, "pc-1") == "backends:cpu:;xblick:pc-1"
+    with pytest.raises(ros.RosError, match="PC id"):
+        ros.backends_of(ros.PUBLISHER, "sensor_msgs/msg/Image", ros.STREAM_QOS)
     assert ros.backends_of(ros.SUBSCRIPTION, "sensor_msgs/msg/PointCloud2", ros.Qos(depth=10)) == "backends:cpu:"
     assert ros.backends_of(ros.SUBSCRIPTION, "sensor_msgs/msg/CompressedImage", ros.STREAM_QOS) == "backends:cpu:"
     assert ros.backends_of(ros.SUBSCRIPTION, "sensor_msgs/msg/Image",
                            ros.Qos(durability=ros.TRANSIENT_LOCAL, depth=1)) is None
-    assert ros.backends_of(ros.PUBLISHER, "sensor_msgs/msg/Image", ros.STREAM_QOS) is None
+    assert ros.backends_of(ros.PUBLISHER, "xblick_msgs/msg/Rays", ros.Qos(durability=ros.TRANSIENT_LOCAL),
+                           "pc") is None
     assert ros.backends_of(ros.SERVICE, "rcl_interfaces/srv/GetParameters", ros.PARAMETERS_QOS) is None
     for plain in ("sensor_msgs/msg/CameraInfo", "tf2_msgs/msg/TFMessage", "rcl_interfaces/msg/ParameterEvent"):
         assert ros.backends_of(ros.SUBSCRIPTION, plain, ros.STREAM_QOS) is None
@@ -133,6 +192,80 @@ def test_buffer_types_say_cpu_backends():
         ros.backends_of(ros.SUBSCRIPTION, "sensor_msgs/msg/Range", ros.STREAM_QOS)
     key = ros.data_key(77, "/lyrg/image_raw", "sensor_msgs/msg/Image", ros.hash_of("sensor_msgs/msg/Image"))
     assert ros.cpu_group_key(key) == key + "/_buf_cpu"
+
+
+def test_keys_patterns_and_addresses():
+    """Spec 3.5, 3.6, 6, 12.2."""
+    image = ros.hash_of("sensor_msgs/msg/Image")
+    key = ros.data_key(0, "/test/camera/color/image_raw", "sensor_msgs/msg/Image", image)
+    assert key == ("0/test/camera/color/image_raw/sensor_msgs::msg::dds_::Image_/RIHS01_d31d41a9a4c4bc8eae9be757b0beed"
+                   "306564f7526c88ea6a4588fb9582527d47")
+    pattern = ros.data_pattern(0, "/test/camera/color/image_raw", "sensor_msgs/msg/Image")
+    assert pattern == key.rsplit("/", 1)[0] + "/*"
+    assert [ros.address(key, g) for g in ros.ADDRESSES] == [key, key + "/_buf_cpu", key + "/_buf_xblick_shm",
+                                                            key + "/_buf_xblick_cuda"]
+    assert (ros.shm_group_key(key), ros.cuda_group_key(key)) == (key + "/_buf_xblick_shm", key + "/_buf_xblick_cuda")
+    assert ros.buffer_key(key, bytes(range(16))) == key + "/_buf/000102030405060708090a0b0c0d0e0f"
+    for k in (key, key + "/_buf_cpu", key + "/_buf_xblick_shm"):
+        assert ros.hash_of_key(k) == image
+        parts = ros.parse_key(k)
+        assert (parts.domain, parts.topic, parts.type_name, parts.type_hash) == (
+            0, "/test/camera/color/image_raw", "sensor_msgs/msg/Image", image)
+    assert ros.parse_key(key + "/_buf_xblick_shm").group == ros.SHM_GROUP
+    assert ros.hash_of_key("xblick/0/test/camera/color/info") is None and ros.parse_key("a/b") is None
+    with pytest.raises(ros.RosError, match="at most 247"):
+        ros.check_ros_name("/" + "a" * 247)
+    ros.check_ros_name("/" + "a" * 246)
+
+
+def test_rows_of_section_9_name_their_topics():
+    """Spec 9: the topics and our keys of 0.6 (``topics``)."""
+    base = "test/camera/color"
+    assert (topics.image_raw(base), topics.compressed(base), topics.compressed_depth(base), topics.camera_info(base)) == (
+        "/test/camera/color/image_raw", "/test/camera/color/image_raw/compressed",
+        "/test/camera/color/image_raw/compressedDepth", "/test/camera/color/camera_info")
+    assert (topics.cloud(base), topics.cloud_compressed(base), topics.cloud_rays(base)) == (
+        "/test/camera/color/cloud", "/test/camera/color/cloud/compressed", "/test/camera/color/cloud/rays")
+    assert (topics.tf("test/camera"), topics.tf_static("test/camera"), topics.diagnostics("test/camera")) == (
+        "/tf", "/tf_static", "/diagnostics")
+    assert topics.imu("test/camera") == "/test/camera/imu"
+    assert topics.clock("sim") == "/sim/clock" and topics.events(3, "sim") == "xblick/3/sim/events"
+    assert topics.controller_command("robot", "arms") == "/robot/controller/arms/command"
+    assert topics.command("robot", "joints") == "/robot/command/joints"
+    assert topics.info(3, base) == "xblick/3/test/camera/color/info"
+    assert topics.alive(3, base, "pc", "id") == "xblick/3/test/camera/color/info/pc/id"
+    assert topics.want(3, base, "pc", "id") == "xblick/3/test/camera/color/want/pc/id"
+    assert topics.wanted_stream(3, topics.want(3, base, "pc", "id")) == base
+    assert topics.sent(3, "robot/joint_states") == "xblick/3/robot/joint_states/sent"
+    assert topics.base_of_info(3, topics.info(3, base)) == base
+
+
+def test_name_helper():
+    """Spec 14.4."""
+    assert topics.ros_part(16282) == "t_3f9a" and topics.ros_part(0) == "t_0"
+    assert topics.ros_part("mask") == "mask" and topics.ros_part("3d-box") == "t_3d_box" and topics.ros_part("") == "t_"
+    assert topics.ros_part("a.b c") == "a_b_c"
+    assert topics.ros_topic("track", 16282, "mask") == "/track/t_3f9a/mask"
+    for bad in (-1, True, 1.5, None):
+        with pytest.raises(ros.RosError):
+            topics.ros_part(bad)
+    with pytest.raises(ros.RosError):
+        topics.ros_topic(*["abcdefghij"] * 30)
+    with pytest.raises(ros.RosError):
+        topics.ros_topic()
+
+
+def test_removed_switch_and_commands(monkeypatch):
+    """Spec 15: XBLICK_ROS ends a program with one line; spec 9.9: command topics, and the one place of the rule for
+    a command without our object."""
+    monkeypatch.setenv("XBLICK_ROS", "0")
+    with pytest.raises(ros.RosError, match="removed in xblick 0.6"):
+        ros.check_environment()
+    monkeypatch.delenv("XBLICK_ROS")
+    ros.check_environment()
+    assert ros.commanding("/robot/controller/arms/command") and ros.commanding("/robot/command/joints")
+    assert not ros.commanding("/robot/controller/arms/status")
+    assert ros.accepts_plain_command() is False
 
 
 def _has_uint8_sequence(type_name: str, lookup) -> bool:
@@ -153,6 +286,13 @@ def test_buffer_fields_holds_every_message_type():
 
 
 def test_qos_strings():
+    """Spec 13.1, 13.2: the QoS part of every endpoint of ours."""
+    assert ros.STREAM_QOS.key() == "::,1:,:,:,,"
+    assert ros.TF_QOS.key() == "::,100:,:,:,,"
+    assert ros.TF_STATIC_READ_QOS.key() == ":1:,100:,:,:,,"
+    from xblick import camera, points
+    assert points.RAYS_QOS.key() == ":1:,1:,:,:,,"
+    assert camera.blocking_qos().key() == "::2,1:,:,:,,"
     assert ros.Qos(depth=7).key() == "::,7:,:,:,,"
     assert ros.TF_STATIC_QOS.key() == ":1:,1:,:,:,,"
     assert ros.PARAMETERS_QOS.key() == "::,1000:,:,:,,"
@@ -183,9 +323,47 @@ def test_hash_of_msgdefs_types_is_the_table():
         assert ros.message_hash(t, ros.msgdefs_lookup(t, MSGDEFS[t])) == ros.TYPE_HASHES[t], t
 
 
-def test_unknown_type_is_not_offered():
-    with pytest.raises(ros.RosError, match="not offered to ROS"):
-        ros.hash_of("xblick_msgs/msg/ShmImage")
+def test_unknown_type_has_no_hash():
+    with pytest.raises(ros.RosError, match="no type hash"):
+        ros.hash_of("xblick_msgs/msg/Unknown")
+
+
+# spec 8: the hashes both implementations give
+SPEC_HASHES = {
+    "xblick_msgs/msg/ShmImage": "RIHS01_1bb0d18e6867c519bba51bbdcb6c37aa98b4b73d8040e2cf95e30fa315796b1e",
+    "xblick_msgs/msg/CudaImage": "RIHS01_f3bb3377002180bbe17396199728a4cf519b140ce721067c35b0f8b1c69563f6",
+    "xblick_msgs/msg/ShmPointCloud2": "RIHS01_7416bea9a82942ee441c5bd24374104387c2ba9e85ac11cd69d567b934677ba2",
+    "xblick_msgs/msg/CudaPointCloud2": "RIHS01_93413df7997edec69a7b4c292ca88af30e38381f9fb30cfb5e887e59c2b78654",
+    "xblick_msgs/msg/CompressedPointCloud2": "RIHS01_4bf028eda97b77d5ecfa61321c5552fb02a6eb3bcf1845998d9227c5748007b1",
+    "xblick_msgs/msg/Rays": "RIHS01_fb27c0a96089442b3cf85289402b194a7a3bd300800eca6ba0be0c8dcf904ddb",
+    "xblick_msgs/srv/TorqueStep": "RIHS01_bec2df1879558c3293f3c801ee3a4b743a51e70f408a9daa9045092616248908",
+    "xblick_msgs/srv/CreateController": "RIHS01_a35cb2f8fc1e2892a653c74e83be36d9995ff9cc54adba79c87271f518cfbd27",
+    "xblick_msgs/srv/GetControllerConfig": "RIHS01_5e93a401067be8f1b67f6bffaba5189d62a727933f619978e2973ea3e3bbf8f1",
+    "xblick_msgs/srv/GetConfigFile": "RIHS01_f72d342dc0d297c924ad249fc0dee0315aab43b39c09ef0fd91cf626e9a8eb7e",
+    "moveit_msgs/msg/RobotState": "RIHS01_7c516dc15713e545cb2836c5ca745fbdcfcc10de4855a41c83e6b4bf1afc3f83",
+    "sensor_msgs/msg/PointCloud2": "RIHS01_9198cabf7da3796ae6fe19c4cb3bdd3525492988c70522628af5daa124bae2b5",
+    "rcl_interfaces/srv/ListParameters": "RIHS01_3e6062bfbb27bfb8730d4cef2558221f51a11646d78e7bb30a1e83afac3aad9d",
+}
+_TIME = "int32 sec\nuint32 nanosec\n"
+
+
+def _service_lookup(name: str) -> str:
+    return {"service_msgs/msg/ServiceEventInfo": SERVICE_EVENT_INFO, "builtin_interfaces/msg/Time": _TIME,
+            **CONTROLLER_MANAGER_MSGS}[name]
+
+
+def test_hashes_of_section_8():
+    """Our texts (msgdefs.XBLICK_MSGS, XBLICK_SRVS) give the hashes of spec 8, and the table holds them; so do
+    moveit_msgs' RobotState and the controller manager's services of our definitions (spec 8.7)."""
+    for t, (request, response) in XBLICK_SRVS.items():
+        assert ros.service_hash(t, request, response, _service_lookup) == SPEC_HASHES[t] == ros.TYPE_HASHES[t], t
+    for t in XBLICK_MSGS:
+        assert ros.message_hash(t, ros.msgdefs_lookup(t, MSGDEFS[t])) == SPEC_HASHES[t] == ros.TYPE_HASHES[t], t
+    for t in ("moveit_msgs/msg/RobotState", "sensor_msgs/msg/PointCloud2"):
+        assert ros.message_hash(t, ros.msgdefs_lookup(t, MSGDEFS[t])) == SPEC_HASHES[t] == ros.TYPE_HASHES[t], t
+    for t, (request, response) in CONTROLLER_MANAGER_SRVS.items():
+        assert ros.service_hash(t, request, response, _service_lookup) == ros.TYPE_HASHES[t], t
+    assert ros.TYPE_HASHES["rcl_interfaces/srv/ListParameters"] == SPEC_HASHES["rcl_interfaces/srv/ListParameters"]
 
 
 def _jazzy_lookup(name: str) -> str:
@@ -205,7 +383,7 @@ def test_table_holds_ros_own_hashes():
     ros-jazzy-vision-msgs) checked when installed."""
     for t, h in ros.TYPE_HASHES.items():
         path = JAZZY / f"{t}.json"
-        if t.startswith("vision_msgs/") and not path.exists():
+        if t.startswith(OURS) or (t.startswith("vision_msgs/") and not path.exists()):
             continue
         assert _ros_hash(path) == h, t
 
@@ -224,7 +402,7 @@ def test_vision_msgs_definitions_are_ros_own():
 @needs_ros
 def test_buffer_fields_by_the_definitions_of_ros():
     for t, buffer in ros.BUFFER_FIELDS.items():
-        if not t.startswith("vision_msgs/"):
+        if not t.startswith(("vision_msgs/", *OURS)):
             assert _has_uint8_sequence(t, _jazzy_lookup) == buffer, t
 
 

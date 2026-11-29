@@ -1,74 +1,74 @@
 # Durchblick and ROS 2
 
-Durchblick uses the message types and conventions of ROS 2, and it needs no ROS installation. Every program also
-takes part in ROS 2 on `rmw_zenoh_cpp` (Jazzy and Lyrical), unless you turn it off with `--no-ros`. This page states
-what is compatible, what the part in ROS 2 adds, how you try it with ROS 2's own tools, and how ROS 2 nodes on DDS
-read the topics through a bridge.
+Durchblick uses the message types, the conventions and the wire format of ROS 2, and it needs no ROS installation.
+Every program is a ROS 2 node on `rmw_zenoh_cpp` (ROS 2 Lyrical). This page states what is compatible, what our
+programs add to ROS's format, how you try it with ROS 2's own tools, and how ROS 2 nodes on DDS read the topics
+through a bridge. The exact format is in the [wire specification](../project/one-wire-format-spec.md).
 
 ## What is identical
 
 | Aspect | State |
 | --- | --- |
 | Message definitions and bytes on the wire | identical. Tests compare every message type with an independent CDR implementation ([protocol](../concepts/protocol.md)). |
-| Topic layout of a camera stream | identical to `image_transport`: `image_raw`, `image_raw/compressed`, `camera_info` |
-| Transforms, diagnostics, clock | the types and roles of `/tf`, `/tf_static`, `/diagnostics` and `/clock` |
-| Parameters | the messages and services of `rcl_interfaces`, with the same bytes ([parameters](../reference/parameters.md)) |
+| Keys, attachment and announcements | `rmw_zenoh_cpp`'s: a topic's key holds the domain, the topic, the type and the type hash, and each publisher, reader and service has a liveliness token |
+| Topic layout of a camera stream | `image_transport`'s: `image_raw`, `image_raw/compressed`, `image_raw/compressedDepth` (RVL), `camera_info` |
+| Transforms, diagnostics, clock | ROS's `/tf`, `/tf_static` and `/diagnostics`; a world's clock on `/<world>/clock`, and on `/clock` with `--ros-clock` |
+| Parameters | the six services of `rcl_interfaces` on the program's node ([parameters](../reference/parameters.md)) |
 | Calibration files | the YAML format of `camera_calibration`. `CameraInfo.read_file` reads it and `write_file` writes it. |
 | Recordings | MCAP files with ROS 2 schemas, which ROS 2 tools open. `ros2 bag play` of a recording feeds tf2 from its `/tf_static`, and `xblick play` plays bags of `ros2 bag record` ([recording](../guides/recording.md)). |
 
-Durchblick's own keys differ from the keys of `rmw_zenoh`. A ROS 2 node therefore sees nothing of a program that
-is started with `--no-ros`.
-
 ## Take part in ROS 2
 
-Every command and every node takes part in ROS 2. The program sends on our keys as before and also on the keys of
-`rmw_zenoh_cpp`. It needs `rmw_zenoh_cpp` 0.2.13 (ROS 2 Jazzy) or 0.10.6 or newer (ROS 2 Lyrical) on the ROS side.
-A publisher sends the ROS form only while a ROS subscriber is there, that is a subscriber whose session announces it
-in ROS's graph, as every ROS 2 node does. A Zenoh subscriber on `**`, such as a storage or `z_sub`, announces
-nothing and switches no ROS form on.
+Every command and every node is a ROS node. It needs `rmw_zenoh_cpp` 0.10.6 or newer on the ROS side. A publisher
+sends a form only while a subscriber of its address exists. Any Zenoh subscriber counts, also one on `**`.
 
-Without a ROS subscriber the part in ROS 2 costs the following:
+Our programs add these parts to ROS's format. A ROS node ignores them or does not see them.
 
-- the ROS node's announcements;
-- two threads that look for work 20 times a second: one watches for a second node of the same name, and one answers
-  ROS's parameter services until the program's first parameters take them over;
-- once any Zenoh subscriber covers one of the program's ROS keys, a third such thread that follows the
-  announcements of ROS's subscribers on the domain;
-- with `--ros-clock`, one check one second after the start;
-- in a program that publishes static transforms, a subscription to `/tf_static`, which asks the other publishers
-  for their latched transforms;
-- in a program that reads a ROS topic, or waits with `auto` for a publisher, a thread that follows ROS's publishers
-  and our programs' announcements on the domain, 20 times a second.
+| Addition | Where |
+| --- | --- |
+| Frame number, source, publish time | A JSON object after ROS's 33 bytes of the attachment. Stock Lyrical readers accept it. |
+| Program record and a stream's info record | Our keys below `xblick/<domain>/`. |
+| Ring notes of the host ring and the GPU ring | The addresses `_buf_xblick_shm` and `_buf_xblick_cuda` below an image's or a cloud's key. |
+| Types that ROS lacks | `xblick_msgs` on keys of ROS's format, with the hashes of our definitions. |
 
 The keys and the attachment are `rmw_zenoh_cpp`'s format, which ROS 2 itself does not define. Nodes on another RMW,
 such as one on DDS, do not use Zenoh and see nothing of it. For them see
-[ROS 2 on DDS through a bridge](#ros-2-on-dds-through-a-bridge). Humble's `rmw_zenoh_cpp` puts no type hash into its
-keys, so a Humble node never matches ours. Jazzy's releases 0.2.0 to 0.2.3 used another attachment
-([ROS 2 by default](../project/ros-roadmap.md#which-versions-use-these-33-bytes)).
+[ROS 2 on DDS through a bridge](#ros-2-on-dds-through-a-bridge). A Jazzy node gets no images, compressed images or
+clouds from our publishers. Other types work.
 
 | Option | Meaning |
 | --- | --- |
-| `--no-ros` | take no part in ROS 2. The program sends nothing on ROS's keys and is no ROS node. |
-| `--ros` | accepted for older command lines. It does nothing. |
 | `--ros-domain ID` | the ROS domain id. The default is `ROS_DOMAIN_ID`, else 0. |
 | `--ros-node NAME` | the ROS node, as `NAME` or `/namespace/NAME`. The default is described in [One node per program](#one-node-per-program). |
-| `--ros-params-writable` | ROS clients may set the program's parameters. Without it they read them, and their sets are refused. A ROS set is unchecked and uncounted: see [Parameters and services](#parameters-and-services). |
-| `--ros-clock KEY` | the program's clock key goes to ROS's `/clock`: see [The clock](#the-clock). |
+| `--ros-params-writable` | stock ROS clients may set the program's parameters. Without it they read them, and their sets are refused. Such a set is unchecked and uncounted: see [Parameters and services](#parameters-and-services). |
+| `--ros-clock KEY` | the program's clock topic `/KEY` also goes to ROS's `/clock`: see [The clock](#the-clock). |
+| `--strict-hash` | every reader of the program stops at a sample of another type hash. |
 
-The environment variable `XBLICK_ROS` turns the part off for a whole shell. `XBLICK_ROS=0` acts as `--no-ros`, and
-`XBLICK_ROS=1` or no variable leaves it on. Any other value ends the program with one line. While the part is off,
-`--ros-domain`, `--ros-node`, `--ros-params-writable` and `--ros-clock` end the program with one line.
+`--no-ros`, `--ros` and the variable `XBLICK_ROS` are removed. Each ends a program with one line.
 
 The options work in every `xblick` command and in every node that opens its session with `session.open_from_args`.
-`session.open_session` takes part as `XBLICK_ROS` says, and `ros_options=False` turns it off. In C++ the options
-come with `Options::add_session_options()` and in the C++ programs `xblick-cpp-camera`, `xblick-cpp-probe` and
-`xblick-points` ([C++ and ROS 2](#c-and-ros-2)). A node also shows them as read-only parameters. With `--no-ros` the
-program sends nothing for ROS. A test checks this on the wire.
+In C++ the options come with `Options::add_session_options()` and in the C++ programs `xblick-cpp-camera`,
+`xblick-cpp-probe` and `xblick-points` ([C++ and ROS 2](#c-and-ros-2)). A node also shows them as read-only
+parameters.
 
-A key becomes a ROS topic by one rule: the key with a leading `/`. `test/camera/color/image_raw` is
+A name of ours becomes a ROS topic by one rule: the name with a leading `/`. `test/camera/color/image_raw` is
 `/test/camera/color/image_raw`. ROS allows letters, digits and `_` in each part of a name, and a part must not start
-with a digit. Our names follow the same rule. A key that breaks it, such as one of an older recording, stays on our
-keys only. It gives one warning line, and the program goes on.
+with a digit. `topics.ros_topic` makes such names from values, for example `/track/t_3f9a/mask`.
+
+### A different type hash
+
+A reader subscribes with a wildcard in place of the type hash. A publisher whose type has another hash gives one
+warning line, and the reader decodes its samples. A sample that does not decode then stops the reader with a
+`ProtocolError` that names both hashes. With `strict_hash=True` or `--strict-hash`, the first sample of another hash
+stops the reader. A stock ROS reader gets nothing from a publisher with another hash.
+
+### Commands
+
+A command topic has a part `command`: `/<robot>/controller/<instance>/command`, `/<robot>/command/joints` and
+`/<robot>/command/tf`. Its readers stop at a sample of another type hash. A command sample that lacks xblick's part
+of the attachment is refused with one line. A stock ROS node and `ros2 topic pub` send such samples. An option to
+accept them is [issue #52](https://github.com/xblick/xblick/issues/52). A command service, such as a parameter set or
+a controller switch, checks the node and the deadline that our caller puts after ROS's 33 bytes, as in 0.5.
 
 ### One node per program
 

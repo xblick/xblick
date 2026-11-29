@@ -3,52 +3,53 @@
 Every topic of Durchblick with its message type and its rate. [Streams and topics](../concepts/streams-and-topics.md)
 explains how the names are built.
 
-In the tables, `<base>` is the name of a stream, for example `test/camera/color`. "On request" means that
-the publisher sends only while a subscriber exists for this topic.
+Every topic is a ROS 2 topic on `rmw_zenoh`'s keys: `<domain>/<topic>/<type>/<type hash>`
+([wire specification](../project/one-wire-format-spec.md)). In the tables, `<base>` is the name of a stream, for
+example `test/camera/color`. "On request" means that the publisher sends only while a subscriber exists for this
+topic or address. Our own keys, marked "own key", are JSON without a message type and start with
+`xblick/<domain>/`.
 
 ## Camera stream
 
 | Topic | Type | Sent |
 | --- | --- | --- |
-| `<base>/image_raw` | `sensor_msgs/msg/Image` | on request |
-| `<base>/image_raw/compressed` | `sensor_msgs/msg/CompressedImage`. JPEG, PNG for lossless images, or RVL for 16-bit depth ([codecs](../concepts/transports.md#the-codecs-of-compressed)). | on request |
-| `<base>/image_raw/shm/<host>` | `xblick_msgs/msg/ShmImage@1`, the descriptor for a host ring on that host | on request |
-| `<base>/image_raw/cuda/<host>/<gpu>` | `xblick_msgs/msg/CudaImage@1`, the descriptor for a CUDA ring on that GPU of that host | on request, if the publisher has a `cuda_device` |
-| `<base>/camera_info` | `sensor_msgs/msg/CameraInfo` with the header of the frame | with every frame, on request |
-| `<base>/info` | queryable, JSON: kind (`image` or `points`), host, Durchblick version, transports, encoding or fields | answered when queried |
-| `<base>/info/<host>/<id>` as a liveliness token | none. It exists while the publisher runs. `<id>` is a random id of the publisher. | to the subscribers of the stream when a publisher comes or goes |
-| `<base>/want/<host>/<id>` as a liveliness token | none. A subscriber with `auto` on `<host>` holds it while the stream's source has no ring on that host. `<id>` is a random id of the subscriber. | to the relay of that host |
+| `/<base>/image_raw` | `sensor_msgs/msg/Image`, the bytes on the address `_buf_cpu` | on request |
+| `/<base>/image_raw/compressed` | `sensor_msgs/msg/CompressedImage`, JPEG or PNG ([codecs](../concepts/transports.md#the-codecs-of-compressed)) | on request |
+| `/<base>/image_raw/compressedDepth` | `sensor_msgs/msg/CompressedImage`, RVL for 16-bit depth, image_transport's `compressedDepth` message | on request |
+| the address `_buf_xblick_shm` of `/<base>/image_raw` | `xblick_msgs/msg/ShmImage`, the note of a frame in a host ring | on request |
+| the address `_buf_xblick_cuda` of `/<base>/image_raw` | `xblick_msgs/msg/CudaImage`, the note of a frame in a CUDA ring | on request, if the publisher has a `cuda_device` |
+| `/<base>/camera_info` | `sensor_msgs/msg/CameraInfo` with the header of the frame | with every frame, on request |
+| own key `<base>/info` | queryable, JSON: kind (`image` or `points`), host, version, transports, encoding or fields. Version 5. | answered when queried |
+| own key `<base>/info/<host>/<id>` as a liveliness token | none. It exists while the publisher runs. `<id>` is a random id of the publisher. | to the subscribers of the stream when a publisher comes or goes |
+| own key `<base>/want/<host>/<id>` as a liveliness token | none. A subscriber with `auto` on `<host>` holds it while the stream's source has no ring on that host. | to the relay of that host |
 
-`<host>` is the id of the publisher's host (`xblick._core.host_id()`, the boot id of the machine). `<gpu>` is the
-UUID of the ring's GPU with 32 hex digits. A reader subscribes to `<base>/image_raw/cuda/<host>/*` for the rings on
-every GPU of its host.
+`<host>` is the id of the publisher's PC (`xblick._core.host_id()`, the boot id of the machine). Every ring reader
+of every PC listens on the same ring address. A reader drops a note whose `host` is another PC.
 
 ## Point cloud stream
 
 | Topic | Type | Sent |
 | --- | --- | --- |
-| `<base>/cloud` | `sensor_msgs/msg/PointCloud2`, the whole cloud | on request |
-| `<base>/cloud/compressed` | `xblick_msgs/msg/CompressedPointCloud2@1`: the ranges of the points on their rays (RVL) and their colours (JPEG or PNG) ([compressed point clouds](../concepts/transports.md#compressed-point-clouds)) | on request, if the publisher has rays |
-| `<base>/cloud/rays` | queryable, `xblick_msgs/msg/Rays@1`: the direction of each point's ray | answered when queried |
-| `<base>/cloud/shm/<host>` | `xblick_msgs/msg/ShmPointCloud2@1`: the fields of the PointCloud2 without data, and the place in a host ring | on request |
-| `<base>/cloud/cuda/<host>/<gpu>` | `xblick_msgs/msg/CudaPointCloud2@1`: the same for a CUDA ring | on request, if the publisher has a `cuda_device` |
-| `<base>/info` | as for a camera stream, with kind `points` | answered when queried |
+| `/<base>/cloud` | `sensor_msgs/msg/PointCloud2`, the whole cloud | on request |
+| `/<base>/cloud/compressed` | `xblick_msgs/msg/CompressedPointCloud2`: the ranges of the points on their rays (RVL) and their colours (JPEG or PNG) ([compressed point clouds](../concepts/transports.md#compressed-point-clouds)) | on request, if the publisher has rays |
+| `/<base>/cloud/rays` | `xblick_msgs/msg/Rays`, transient local: the direction of each point's ray | once per set of rays, kept for later readers |
+| the addresses `_buf_xblick_shm` and `_buf_xblick_cuda` of `/<base>/cloud` | `xblick_msgs/msg/ShmPointCloud2`, `CudaPointCloud2`: the fields of the PointCloud2 without data, and the place in a ring | on request |
+| own key `<base>/info` | as for a camera stream, with kind `points` | answered when queried |
 
 ## Camera
 
 | Topic | Type | Content | Sent |
 | --- | --- | --- | --- |
-| `<camera>/tf_static` | `tf2_msgs/msg/TFMessage` | the fixed transforms between the camera's frames, for example depth to colour, and a fixed camera's pose in `world` (`xblick cam --pose`: `world` to the body frame to `<body>_optical`). Same role as `/tf_static` in ROS. | once, and answered when queried by later subscribers |
-| `<camera>/tf_static/@adv/pub/<zid>/**` | queryable: the same `tf2_msgs/msg/TFMessage`, replied on `<camera>/tf_static` | the answer to zenoh-ext's AdvancedSubscriber, which asks `<camera>/tf_static/@adv/**` with `_anyke`. `zenoh-bridge-ros2dds` asks it for a late transient-local ROS subscriber ([ROS 2 on DDS](../integrations/ros2.md#ros-2-on-dds-through-a-bridge)). `<zid>` is the publisher's session. No wildcard matches a chunk that starts with `@`, so Durchblick's own queries never reach it. | answered when queried with `_anyke` |
-| `<camera>/tf` | `tf2_msgs/msg/TFMessage` | the pose of the camera in the world. Parent frame `world`, child a frame of the camera's streams. | one message per image, with the stamp of the image |
-| `<camera>/imu` | `sensor_msgs/msg/Imu` | one message per sample | on request |
-| `<camera>/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | one status for each program that publishes for the camera. The attachment names the sending session (`zid`). | about once per second |
+| `/tf_static` | `tf2_msgs/msg/TFMessage`, transient local | the fixed transforms between the camera's frames, for example depth to colour, and a fixed camera's pose in `world` (`xblick cam --pose`). | once, and kept for later readers |
+| `/tf` | `tf2_msgs/msg/TFMessage` | the pose of the camera in the world. Parent frame `world`, child a frame of the camera's streams. | one message per image, with the stamp of the image |
+| `/<camera>/imu` | `sensor_msgs/msg/Imu` | one message per sample | on request |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | one status for each program that publishes for the camera, the camera in `hardware_id`. The attachment names the sending session (`zid`). | about once per second |
 
 ## Node results
 
 | Topic | Type | Content | Sent |
 | --- | --- | --- | --- |
-| `<camera>/<node>/<name>` | `vision_msgs/msg/Detection2DArray` | boxes in pixels | one message per processed image, with the stamp of the image |
+| `/<camera>/<node>/<name>` | `vision_msgs/msg/Detection2DArray` | boxes in pixels | one message per processed image, with the stamp of the image |
 | | `vision_msgs/msg/Detection3DArray` | box poses in a frame of the camera's `tf_static` | the same |
 | | `Classification` | classes without a place, for example the actions in a clip | the same. A clip uses the stamp of its newest image. |
 | `<camera>/<node>/overlay` | an image stream, rgb8 | the colour frame with the node's results drawn on it, its size, stamp, frame id and camera_info | only when the node was started with `--overlay`, drawn only while somebody subscribes |
@@ -57,14 +58,13 @@ Example: `test/camera/boxer/boxes_3d`. Each node repository lists its topics in 
 
 ## Parameters
 
-A node with parameters has a key `<namespace>/<name>`, for example `test/camera`. It answers the parameter
-services of ROS 2 below this key. See [parameters](parameters.md).
+A node with parameters is a ROS node, for example `/test/camera/boxer`. It answers the parameter services of ROS 2.
+See [parameters](parameters.md).
 
 | Topic | Type | Sent |
 | --- | --- | --- |
-| `<node>/list_parameters`, `describe_parameters`, `get_parameters`, `get_parameter_types`, `set_parameters`, `set_parameters_atomically` | queryables: `rcl_interfaces/srv/<Service>_Request` in, `_Response` out | answered when queried |
-| `parameter_events` | `rcl_interfaces/msg/ParameterEvent` of every node. The field `node` is the full name of the node. | at each declaration and each change |
-| `<node>/parameters` | liveliness token | while the node offers parameters |
+| `/<node>/list_parameters`, `describe_parameters`, `get_parameters`, `get_parameter_types`, `set_parameters`, `set_parameters_atomically` | ROS services: `rcl_interfaces/srv/<Service>` | answered when called |
+| `/parameter_events` | `rcl_interfaces/msg/ParameterEvent` of every node. The field `node` is the full name of the node. | at each declaration and each change |
 
 ## Programs
 
@@ -72,8 +72,8 @@ Every program on Durchblick's library declares itself. See [the protocol](../con
 
 | Topic | Type | Sent |
 | --- | --- | --- |
-| `xblick/sessions/<zid>/program` | liveliness token | while the session is open |
-| `xblick/sessions/<zid>/program` | queryable: the program record, JSON | answered when queried |
+| own key `sessions/<zid>/program` | liveliness token | while the session is open |
+| own key `sessions/<zid>/program` | queryable: the program record, JSON | answered when queried |
 
 ## Robot state
 
@@ -82,10 +82,10 @@ stamped with the robot's time.
 
 | Topic | Type | Content |
 | --- | --- | --- |
-| `<robot>/joint_states` | `sensor_msgs/msg/JointState` | position (rad, m), velocity and effort (Nm, N) of every joint. A quantity that the source lacks is an empty sequence. |
-| `<robot>/tf` | `tf2_msgs/msg/TFMessage` | the chain `world` → `map` → `odom` → root, each link as its own transform, and every robot frame relative to the root |
-| `<robot>/odom` | `nav_msgs/msg/Odometry` | the platform in `odom`, and its velocity in the root frame |
-| `<robot>/wrench/<sensor>` | `geometry_msgs/msg/WrenchStamped` | a force-torque sensor in its frame |
+| `/<robot>/joint_states` | `sensor_msgs/msg/JointState` | position (rad, m), velocity and effort (Nm, N) of every joint. A quantity that the source lacks is an empty sequence. |
+| `/tf` | `tf2_msgs/msg/TFMessage` | the chain `world` → `map` → `odom` → root, each link as its own transform, and every robot frame relative to the root |
+| `/<robot>/odom` | `nav_msgs/msg/Odometry` | the platform in `odom`, and its velocity in the root frame |
+| `/<robot>/wrench/<sensor>` | `geometry_msgs/msg/WrenchStamped` | a force-torque sensor in its frame |
 
 Each link of the localisation chain is a transform of its own, so a consumer can replace `world` → `map` with its
 own localisation. On a robot, a bridge from the robot's software publishes these topics.
@@ -102,11 +102,11 @@ does this. Every sample carries the simulated time.
 
 | Topic | Type | Content | Default rate |
 | --- | --- | --- | --- |
-| `<world>/tf` | `tf2_msgs/msg/TFMessage` | the pose of every simulated body in `world`. The child frame is the name of the body. | with every frame of the fastest camera, or `state_hz` |
-| `<world>/clock` | `rosgraph_msgs/msg/Clock` | the simulated time, as `/clock` in ROS | the control rate (1 kHz) |
-| `<world>/events` | JSON | task events: `start`, `phase`, `success`, `failure` with `reason`, `end`, or others | one sample per event |
-| `<robot>/command/joints` | `sensor_msgs/msg/JointState` | the command per joint: position, velocity or effort. The closure of a hand is its position. | the control rate |
-| `<robot>/command/tf` | `tf2_msgs/msg/TFMessage` | commanded poses, such as the TCP target of a hand, in `header.frame_id` | the control rate |
+| `/tf` | `tf2_msgs/msg/TFMessage` | the pose of every simulated body in `world`. The child frame is the name of the body. | with every frame of the fastest camera, or `state_hz` |
+| `/<world>/clock` | `rosgraph_msgs/msg/Clock` | the simulated time, as `/clock` in ROS | the control rate (1 kHz) |
+| own key `<world>/events` | JSON | task events: `start`, `phase`, `success`, `failure` with `reason`, `end`, or others | one sample per event |
+| `/<robot>/command/joints` | `sensor_msgs/msg/JointState` | the command per joint: position, velocity or effort. The closure of a hand is its position. | the control rate |
+| `/<robot>/command/tf` | `tf2_msgs/msg/TFMessage` | commanded poses, such as the TCP target of a hand, in `header.frame_id` | the control rate |
 
 An event is a JSON object such as `{"v":1,"stamp_ns":…,"event":"phase","phase":"grasp"}`. We chose JSON over
 `std_msgs/String` because MCAP readers show a typed, versioned object directly.

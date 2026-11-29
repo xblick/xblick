@@ -13,8 +13,8 @@ GitHub release. The rule is in [Development](docs/project/development.md#release
 
 ## Branch ros2 (not released)
 
-Every program also takes part in ROS 2 Jazzy or Lyrical on `rmw_zenoh` (`--no-ros` turns it off): ROS nodes see its
-streams, transforms and parameters, and it reads theirs.
+Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the only wire format: ROS nodes see its
+streams, transforms and parameters, and it reads theirs ([wire specification](docs/project/one-wire-format-spec.md)).
 
 ### Added
 
@@ -45,7 +45,18 @@ streams, transforms and parameters, and it reads theirs.
 
 ### Changed
 
-- **ROS 2 is on by default** in every program, Python and C++; `--ros` is still accepted and does nothing.
+- **One wire format (Python):** every topic is on ROS's keys with ROS's attachment and our fields after it; our own keys of 0.5 and the second publication are gone; 0.5 and 0.6 programs do not exchange data.
+- **Commands on ROS topics:** command topics and services use ROS's keys, their readers stop at another type hash, and a command without xblick's attachment part is refused with one line ([issue #52](https://github.com/xblick/xblick/issues/52)).
+- Ring notes go on the image's and the cloud's addresses `_buf_xblick_shm` and `_buf_xblick_cuda`; a reader drops a note of another PC.
+- Transforms and diagnostics are ROS's `/tf`, `/tf_static` and `/diagnostics` (the camera in `hardware_id`); a world's clock is `/<world>/clock`, and `--ros-clock` also sends it on `/clock`.
+- RVL depth is on `<base>/image_raw/compressedDepth`; transport `compressed_depth` reads it, and `remote="compressed"` takes it for an RVL stream.
+- A cloud's rays are a transient-local topic; a stream's info record has version 5.
+- Our own keys start with `xblick/<domain>/`.
+- Parameters are the six ROS services only; our callers' sets carry node and deadline in the attachment, a stock client's set is refused unless `--ros-params-writable`.
+- `xblick play` plays recordings of 0.5 on the topics of 0.6; new recordings name each typed channel by its topic.
+- Removed: `--no-ros`, `--ros` and `XBLICK_ROS` (each ends a program with one line), `ros_options=False`, `--via-ros`, `ros=True` of the transform readers and `ParameterClient`, the transports `ros`, `ros_compressed` and `ros_compressed_depth`, `CountedPublisher.ros_matched`.
+- New: `--strict-hash` and `strict_hash=True` stop a reader at a sample of another type hash; `topics.ros_part` and `topics.ros_topic` make ROS names from values.
+- ROS 2 is on in every program, Python and C++.
 - A program is one ROS node that carries its publishers, subscribers and parameter services; it takes the name of its parameters (`/test/camera/yolox`), else the program's name in the namespace of its `--camera`; `--ros-node` also takes `/namespace/NAME`.
 - `xblick test-camera` names its frame after the stream (`test_camera_color`, was `TestCamera`); `xblick-cpp-probe --tf-static` reads ROS's `/tf_static` with `--via-ros` (was `--ros`).
 - A key that is no ROS name is left out of ROS with one warning line instead of stopping the program.
@@ -73,14 +84,12 @@ streams, transforms and parameters, and it reads theirs.
 ### Known limit
 
 - With `--ros-params-writable` a ROS client's set is unchecked and uncounted: no node check, no deadline, and every node of the name executes it.
-- Keys with a part `command` never go to ROS.
+- C++ still speaks the format of 0.5 on this branch; both languages exchange data again once its part is merged.
 - A Jazzy subscriber gets no images, compressed images or clouds from a Lyrical publisher, between ROS nodes as well.
 - C++: a ROS subscriber that starts late may get a `/tf_static` message twice (zenoh-c's standalone build has no advanced publisher).
 - A ROS publisher with the CUDA buffer backend decides once per subscriber: one that starts after our GPU subscriber and is on another GPU with the same CUDA ordinal sends buffers that the subscriber drops (one line says so).
 
-Compatible with 0.5.18: our own keys are unchanged, and with `--no-ros` no sample or payload changes; a `tf_static`
-is also answered on zenoh-ext's advanced-history key, for zenoh-bridge-ros2dds. New recordings hold one more
-channel, `/tf_static`, which 0.5.18 plays as the key `tf_static`.
+Not compatible with 0.5: all programs of a setup change together; `xblick play` plays recordings of 0.5.
 
 ## 0.5.19
 
