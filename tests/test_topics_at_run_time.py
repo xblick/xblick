@@ -1,6 +1,6 @@
 """Topics at run time (docs/project/one-wire-format-spec.md, section 14): one program declares and removes many
 publishers and readers while a reader of ours watches ROS's graph; every token appears and goes, and a session that
-closes leaves nothing behind. The same with ``ros2 topic list`` of a stock Lyrical install runs in
+closes leaves nothing behind. The same with ``ros2 topic list`` of a stock Lyrical install is in
 tests/test_ros_lyrical.py (``test_ros2_topic_list_sees_topics_come_and_go``)."""
 
 import time

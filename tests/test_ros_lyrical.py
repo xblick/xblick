@@ -266,7 +266,7 @@ def _sending(publish, period: float = 0.05):
 
 
 def _alive(box) -> bool:
-    """The container's router still runs: no stock process took it down (a wrong attachment aborts readers)."""
+    """The container's router is still alive: no stock process took it down (a wrong attachment aborts readers)."""
     return "rmw_zenohd" in box.run("ps -eo args", 20)
 
 
