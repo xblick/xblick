@@ -248,10 +248,12 @@ class Node:
     def label(self) -> str:
         """A name from what it declared: the common prefix of its publishers' and queryables' keys (its
         ``<camera>/diagnostics`` only if it has nothing else, since nodes share it); of a session that only
-        subscribes, ``subscribes <prefix>``; a router is ``router``."""
+        subscribes, ``subscribes <prefix>``; a router is ``router``. The keys are named as ``key_name`` names them
+        (ours without ``xblick/<domain>/``), so the declaration's key is ``sessions/<zid>/program`` here."""
         if self.whatami == "router":
             return "router"
-        own = {k for k in self.publishes | self.queryables | self.tokens if not declaration.zid_of(k)}
+        own = {k for k in self.publishes | self.queryables | self.tokens
+               if not declaration.zid_of(k) and not declaration.zid_of(topics.own(0, k))}
         named = {k for k in own if not k.endswith("/" + topics.DIAGNOSTICS)} or own
         if named:
             return common_prefix(named) or f"{len(named)} keys"

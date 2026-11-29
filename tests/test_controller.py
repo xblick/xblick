@@ -143,7 +143,7 @@ def test_records_typed_state_hands_and_diagnostics(sessions):
     joints, tf, wrench = [], [], []
     key = topics.controller("robot", "arms")
     readers = [RobotStateSubscriber(b, topics.joint_states(key), JointState, joints.append),
-               RobotStateSubscriber(b, topics.tf(key), TFMessage, tf.append),
+               RobotStateSubscriber(b, topics.controller("robot", "arms", topics.TF), TFMessage, tf.append),  # its own
                RobotStateSubscriber(b, topics.wrench(key, "left"), WrenchStamped, wrench.append)]
     client = ControllerSubscriber(b, "robot", "arms", lambda r, f: batches.append(r.copy()),
                                   on_hands=lambda n, p: hands.append((n, p)), on_diagnostics=statuses.append,

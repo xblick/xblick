@@ -175,9 +175,10 @@ def cases_types():
             (CreateControllerRequest(), None, "xblick_msgs/srv/CreateController_Request")]
 
 
-def test_xblick_types_are_versioned():
-    assert CreateControllerRequest.SCHEMA == "xblick_msgs/srv/CreateController_Request@1"
-    assert TorqueStepRequest.SCHEMA == "xblick_msgs/srv/TorqueStep_Request@1"
+def test_xblick_types_have_no_version():
+    """0.6: the type hash takes the place of 0.5's ``@1`` (spec 8.4)."""
+    assert CreateControllerRequest.SCHEMA == "xblick_msgs/srv/CreateController_Request"
+    assert TorqueStepRequest.SCHEMA == "xblick_msgs/srv/TorqueStep_Request"
     assert ListControllersRequest.SCHEMA == "controller_manager_msgs/srv/ListControllers_Request"
 
 

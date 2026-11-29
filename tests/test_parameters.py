@@ -134,9 +134,11 @@ def test_services_and_events_over_zenoh(sessions):  # noqa: F811
     assert params["threshold"] == 0.35
     assert client.set_atomically({"threshold": 0.4, "max_boxes": 50}).successful
     assert (params["threshold"], params["max_boxes"]) == (0.4, 50)
-    client.close()
     params.close()
-    wait_until(lambda: f"{NS}/{NAME}" not in find_nodes(b, 0.3), timeout=10)
+    # 0.6: the program's ROS node keeps the six services without parameters (ros.Ros.release_parameters), so
+    # find_nodes still names it; it serves no parameter
+    wait_until(lambda: client.list() == [], timeout=10)
+    client.close()
 
 
 def test_read_only_access(sessions):  # noqa: F811
@@ -277,11 +279,11 @@ def test_xblick_param(capsys, tmp_path):
     a.close()
 
 
-def test_xblick_param_refuses_nodes_with_via_ros():
-    """--nodes lists our nodes only: with --via-ros it is refused, not --via-ros left unheeded."""
+def test_xblick_param_has_no_via_ros():
+    """--via-ros is removed in 0.6 (spec 15): every parameter call goes through ROS's services; argparse refuses it."""
     from xblick import cli
 
-    with pytest.raises(SystemExit, match="--nodes lists the nodes of ours, not ROS's: leave out --via-ros"):
+    with pytest.raises(SystemExit, match="2"):
         cli.main(["param", "--nodes", "--via-ros"])
 
 
@@ -348,10 +350,10 @@ def test_a_nodes_options_as_parameters():
                                                         "max_hz": {"default": 0.0, "unit": "frames/s"}})
     params.check_overrides()
     # every option but argparse's, the parameters' own and the connection's; the ROS options too (read-only: they
-    # say whether and how the node takes part in ROS 2)
+    # say how the node takes part in ROS 2; --ros and --no-ros are removed in 0.6)
     assert set(names) == {"camera", "threshold", "words", "checkpoint", "gpu", "mode", "out", "no_depth", "max_hz",
-                          "ros", "no_ros", "ros_domain", "ros_node", "ros_params_writable", "ros_clock"}
-    assert params["ros"] is False and params.descriptor("ros").read_only
+                          "ros_domain", "ros_node", "ros_params_writable", "ros_clock", "strict_hash"}
+    assert params["strict_hash"] is False and params.descriptor("strict_hash").read_only
     # a value given at the start reaches args, with the option's type
     assert (args.gpu, args.threshold, args.checkpoint, args.out) == (3, 0.7, "/w.pt", Path("/tmp/out"))
     assert args.max_hz is None  # the live stand-in for None given back as None

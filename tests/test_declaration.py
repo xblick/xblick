@@ -19,7 +19,7 @@ import pytest
 import zenoh
 from test_camera import free_port, wait_until
 
-from xblick import _core, declaration, router, survey
+from xblick import _core, declaration, router, survey, ros
 from xblick.session import close, open_session, replies, timed_out
 
 BUILD = os.environ.get("XBLICK_CPP_BUILD")
@@ -122,10 +122,10 @@ def test_a_node_declares_its_name_and_a_killed_one_disappears(network, tmp_path)
     port, z = network
     script = tmp_path / "mini-node.py"
     script.write_text(textwrap.dedent(NODE))
-    node = start([sys.executable, str(script), "--camera", "dt/cam", "--connect", f"tcp/127.0.0.1:{port}",
-                  "--no-ros"])  # its own lines alone
+    node = start([sys.executable, str(script), "--camera", "dt/cam", "--connect", f"tcp/127.0.0.1:{port}"])
     try:
-        assert node.stdout.readline().strip().endswith("ready")
+        lines = [node.stdout.readline().strip() for _ in range(2)]  # its ROS node's line (session.py), then its own
+        assert lines[-1].endswith("ready"), lines
         wait_until(lambda: program_of(z, node.pid).names == ["dt/cam/mini"], timeout=10)
         p = program_of(z, node.pid)
         check_common(p, node)
@@ -166,7 +166,7 @@ def test_a_session_that_does_not_declare_has_no_record(network):
         assert declaration.of(old) is None and not declaration.add_name(old, "x/y")
         assert programs[str(new.info.zid())].program == "new"
         # the declaration's keys do not name a session (Node.label)
-        assert survey.query_network(z, 1.0).nodes[str(new.info.zid())].label == "nothing declared"
+        assert survey.query_network(z, 1.0).nodes[str(new.info.zid())].label == "new"  # its parameters services
 
 
 def test_the_router_carries_its_record_in_its_metadata(network):
@@ -184,8 +184,10 @@ def test_a_record_of_another_kind_or_version_is_refused():
         declaration.Program.from_record({**record, "v": 2})
     with pytest.raises(ValueError, match="not a program record"):
         declaration.Program.from_record({"v": 4, "kind": "image"})
-    assert declaration.zid_of("xblick/sessions/abc/program") == "abc"
-    assert declaration.zid_of("xblick/sessions/a/b/program") is None and declaration.zid_of("x/program") is None
+    assert declaration.zid_of("xblick/0/sessions/abc/program") == "abc"
+    assert declaration.zid_of("xblick/7/sessions/abc/program") == "abc"
+    assert declaration.zid_of("xblick/sessions/abc/program") is None  # 0.5's key
+    assert declaration.zid_of("xblick/0/sessions/a/b/program") is None and declaration.zid_of("x/program") is None
     assert "PATH" not in json.dumps(record)  # nothing of the environment
 
 
@@ -215,7 +217,7 @@ def test_zenoh_query_of_the_declaration_is_answered_at_once(network):
     """The receiver rule: a reply and the query dropped at once (no "Timeout" reply on a short timeout)."""
     port, z = network
     with open_session(connect=[f"tcp/127.0.0.1:{port}"], listen=["127.0.0.1:0"], program="quick") as s:
-        key = declaration.key(str(s.info.zid()))
+        key = declaration.key(str(s.info.zid()), ros.of(s).domain)
         wait_until(lambda: declaration.query(z, 0.3)[0], timeout=10)
         answers = replies(z, key, 1.0)
         assert len([r for r in answers if r.ok is not None]) == 1 and not any(timed_out(r) for r in answers)

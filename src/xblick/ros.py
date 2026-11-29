@@ -203,6 +203,16 @@ def address(key: str, group: str) -> str:
     return f"{key}/{group}" if group else key
 
 
+def address_pattern(session, topic: str, type_name: str, group: str | None = None) -> str:
+    """The key expression of a topic's address on the session's domain, every type hash (``*``), for a plain Zenoh
+    subscriber (a tool, a test): ``group`` (CPU_GROUP, SHM_GROUP, CUDA_GROUP, KEY), or None for the address of the
+    bytes from our publishers (``K/_buf_cpu`` for a buffer type, else ``K``; spec 6)."""
+    pattern = data_pattern(of(session).domain, topic, type_name)
+    if group is None:
+        group = CPU_GROUP if is_buffer(type_name, STREAM_QOS) else KEY
+    return address(pattern, group)
+
+
 def cpu_group_key(key: str) -> str:
     """``K/_buf_cpu``: the bytes of a buffer type, for every byte reader."""
     return address(key, CPU_GROUP)

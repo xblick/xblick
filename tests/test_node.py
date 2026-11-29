@@ -89,7 +89,7 @@ def test_tensors():
 def test_reporter(sessions, capsys):  # noqa: F811
     a, b = sessions
     got = []
-    subscriber = b.declare_subscriber("robot/x/diagnostics",
+    subscriber = b.declare_subscriber(__import__("xblick.diagnostics").diagnostics.pattern(b),
                                       lambda s: got.append(DiagnosticArray.deserialize(s.payload.to_bytes())))
     report = node.Reporter(a, "robot/x", "nemo", "xblick-nemo", log_prefix="robot/x: ", every=0.05,
                            log_every=0.0)
@@ -129,19 +129,20 @@ def test_pose_conversions_round_trip():
 
 
 def test_diagnostics_name_their_session(sessions):  # noqa: F811
-    """Two sessions on one camera's diagnostics key: each sample says which session sent it (the attachment's zid),
-    and a sample without an attachment (a publisher before 0.3.29) has no sender."""
-    from xblick import diagnostics
+    """Two sessions on ROS's /diagnostics: each sample says which session sent it (the zid in our object after ROS's
+    33 bytes), and a sample with the 33 bytes alone (a stock ROS node's) has no sender."""
+    from xblick import diagnostics, ros
 
     a, b = sessions
     got = []
-    subscriber = b.declare_subscriber("robot/x/diagnostics", got.append)
+    subscriber = b.declare_subscriber(diagnostics.pattern(b), got.append)
     ours, theirs = DiagnosticsPublisher(a, "robot/x", "nemo"), DiagnosticsPublisher(b, "robot/x", "boxer")
     time.sleep(0.3)
     ours.publish(DiagnosticsPublisher.OK, "fine", {})
     theirs.publish(DiagnosticsPublisher.WARN, "waiting", {})
-    a.put("robot/x/diagnostics", bytes(DiagnosticArray(Header(Time(1, 0), ""), []).serialize()),
-          encoding=diagnostics.cdr_encoding(DiagnosticArray))
+    a.put(ros.data_key(ros.of(a).domain, "/diagnostics", DiagnosticArray.TYPE, ros.hash_of(DiagnosticArray.TYPE)),
+          bytes(DiagnosticArray(Header(Time(1, 0), ""), []).serialize()),
+          attachment=ros.encode_attachment(1, time.time_ns(), bytes(16)))
     wait_until(lambda: len(got) == 3)
     senders = {diagnostics.read(s)[1].status[0].name if diagnostics.read(s)[1].status else "old":
                diagnostics.sender(s) for s in got}

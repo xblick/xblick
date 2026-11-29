@@ -146,7 +146,7 @@ def test_mps_announces_itself_on_zenoh(fake_tools, tmp_path):
     process, lines = start_mps(fake_tools, pipe, "--connect", f"127.0.0.1:{port}", "--listen", "127.0.0.1:0")
     try:
         lines.wait_for(mps.READY)
-        assert any(line == "xblick mps: on Zenoh as xblick/mps/testpc (status xblick/mps/testpc/status)"
+        assert any(line == "xblick mps: on Zenoh as xblick/0/mps/testpc (status xblick/0/mps/testpc/status)"
                    for line in lines.lines), lines.lines
         daemon_pid = int((pipe / "fake.pid").read_text())
         with open_session(connect=[f"127.0.0.1:{port}"], listen=["127.0.0.1:0"]) as z:
@@ -159,9 +159,9 @@ def test_mps_announces_itself_on_zenoh(fake_tools, tmp_path):
             [server] = status["servers"]
             assert server["pid"] == 4242 and [c["pid"] for c in server["clients"]] == [daemon_pid]
             assert "1 clients" in tui._status_line(status) and "Fake GPU" in tui._status_line(status)
-            assert "xblick/mps/testpc" in survey.liveliness_tokens(z)
+            assert "xblick/0/mps/testpc" in survey.liveliness_tokens(z)
             network = survey.query_network(z)
-            assert "xblick/mps/testpc" in {n.label for n in network.nodes.values()}
+            assert "mps/testpc" in {n.label for n in network.nodes.values()}
         stop_mps(process, lines)
     finally:
         if process.poll() is None:

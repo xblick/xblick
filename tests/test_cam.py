@@ -16,10 +16,10 @@ import numpy as np
 import pytest
 from test_camera import free_port, sessions, wait_until  # noqa: F401 - sessions is a fixture
 
-from xblick import _core, cam, topics
+from xblick import _core, cam, diagnostics, ros, topics
 from xblick.camera import ImageSubscriber, query_info
 from xblick.history import FrameHistory
-from xblick.msg import CompressedImage, ShmImage
+from xblick.msg import CompressedImage, Image, ShmImage
 from xblick.parameters import ParameterClient, find_nodes
 
 av = pytest.importorskip("av")  # the extra xblick[cam]
@@ -200,7 +200,8 @@ def test_the_command_its_parameters_and_ctrl_c(tmp_path):
     segments = set()
     try:
         # the shm descriptors name the ring; subscribing to them makes the publisher write it
-        subscriber = session.declare_subscriber(topics.shm(base, _core.host_id()),
+        subscriber = session.declare_subscriber(ros.address_pattern(session, topics.image_raw(base), Image.TYPE,
+                                                                    ros.SHM_GROUP),
                                                 lambda s: segments.add(ShmImage.deserialize(s.payload.to_bytes())
                                                                        .segment))
         wait_until(lambda: segments, timeout=20.0)
@@ -375,7 +376,7 @@ def test_reconnect_after_the_stream_ended_and_while_the_camera_is_away(sessions,
     mjpeg_clip(tmp_path / "cam.mkv")
     server = HttpCamera(tmp_path)
     statuses = []
-    sub = b.declare_subscriber("cam/camera/diagnostics", lambda s: statuses.append(diagnostics.read(s)[1].status[0]))
+    sub = b.declare_subscriber(diagnostics.pattern(b), lambda s: statuses.append(diagnostics.read(s)[1].status[0]))
     camera = cam.LiveCamera(a, server.url("cam.mkv"), reconnect=0.3, timeout=2.0)
     thread, errors = run_in_thread(camera)
     try:
@@ -554,7 +555,8 @@ def test_mjpeg_passthrough_end_to_end(sessions, tmp_path):  # noqa: F811
     server = HttpCamera(tmp_path)
     a, b = sessions
     got, ring = [], []
-    compressed = b.declare_subscriber("cam/camera/color/image_raw/compressed",
+    compressed = b.declare_subscriber(ros.address_pattern(b, topics.compressed("cam/camera/color"),
+                                                          CompressedImage.TYPE),
                                       lambda s: got.append(CompressedImage.deserialize(s.payload.to_bytes())))
     shm = ImageSubscriber(b, "cam/camera/color", transport="shm")
     camera = cam.LiveCamera(a, server.url("cam.mjpeg"), fmt="mjpeg", mjpeg="passthrough", reconnect=0.5,

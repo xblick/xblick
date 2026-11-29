@@ -1,5 +1,7 @@
 import logging
 import time
+
+from xblick.diagnostics import pattern as diagnostics_pattern
 import warnings
 
 import numpy as np
@@ -34,9 +36,9 @@ def test_describe_and_waiting(sessions):  # noqa: F811
     a, b = sessions
     spec = CameraSpec.parse("robot/camera:depth=depth_to_color")
     inputs = RGBDInputs(b, spec, 4, "shm", __import__("threading").Event())
-    assert inputs.waiting() == ("robot/camera/color: no publisher answers robot/camera/color/info yet; "
+    assert inputs.waiting() == ("robot/camera/color: no publisher answers xblick/0/robot/camera/color/info yet; "
                                 "robot/camera/depth_to_color: no publisher answers "
-                                "robot/camera/depth_to_color/info yet")
+                                "xblick/0/robot/camera/depth_to_color/info yet")  # our keys (spec 11)
     info = CameraInfo.pinhole(64, 48, 50.0, 50.0, 31.5, 23.5, frame_id="cam")
     color = CameraPublisher(a, "robot/camera/color", encoding="rgb8", frame_id="cam", camera_info=info)
     wait_until(lambda: "shm" in inputs.readers["color"].subscriber.describe())
@@ -55,14 +57,14 @@ def test_describe_and_waiting(sessions):  # noqa: F811
     color.close()
     depth.close()
     sub = ImageSubscriber(b, "robot/nobody/color", transport="auto")
-    assert sub.describe() == "no publisher answers robot/nobody/color/info yet"
+    assert sub.describe() == "no publisher answers xblick/0/robot/nobody/color/info yet"
     sub.close()
 
 
 def test_diagnostics_publisher(sessions):  # noqa: F811
     a, b = sessions
     got = []
-    subscriber = b.declare_subscriber("robot/camera/diagnostics",
+    subscriber = b.declare_subscriber(diagnostics_pattern(b),  # ROS's /diagnostics (spec 9.3)
                                       lambda s: got.append(DiagnosticArray.deserialize(s.payload.to_bytes())))
     diagnostics = DiagnosticsPublisher(a, "robot/camera", "nemo")
     time.sleep(0.3)
