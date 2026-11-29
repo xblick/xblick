@@ -983,12 +983,60 @@ def test_camera_in_the_world(sessions):  # noqa: F811
     assert np.allclose(fields["translation"], [1.0 - 0.032, 2.0, 3.0])
     assert np.allclose(fields["mat3x3"], turned.T)
     assert ("/", "ViewCoordinates", {"xyz": "RFU"}, None) in rr.logged
-    # a pose that is not in the world
-    world.publish([TransformStamped(Header(Time.from_ns(stamp), "base_link"), "color_cam", Transform())])
-    wait_until(lambda: bridge._error is not None)
-    with pytest.raises(ProtocolError, match="not in 'world'"):
-        bridge.check()
-    for closable in (bridge, world, transforms, color, depth):
+    # /tf carries every program's transforms (spec 9.3): a robot's frames, a second camera's pose and its static
+    # transforms, a link from a robot frame to a frame of the camera: none of them moves this camera, none stops the
+    # bridge (it raised at the first parent other than the world)
+    robot, other = TransformPublisher(a, "test/robot"), TransformPublisher(a, "test/other")
+    other_static = StaticTransformPublisher(a, "test/other", [TransformStamped(
+        Header(Time.from_ns(stamp), "other_link"), "other_optical",
+        Transform(Vector3(0.1, 0.0, 0.0), Quaternion(0.0, 0.0, 0.0, 1.0)))])
+    moved = len([x for x in rr.logged if x[0] == CAMERA and x[1] == "Transform3D"])
+    for i in range(3):
+        robot.publish([TransformStamped(Header(Time.from_ns(stamp + i), "world"), "map", Transform()),
+                       TransformStamped(Header(Time.from_ns(stamp + i), "map"), "base_link", Transform()),
+                       TransformStamped(Header(Time.from_ns(stamp + i), "base_link"), "depth_cam", Transform())])
+        other.publish([TransformStamped(Header(Time.from_ns(stamp + i), "world"), "other_link",
+                                        Transform(Vector3(9.0, 9.0, 9.0), Quaternion(0.0, 0.0, 0.0, 1.0)))])
+    time.sleep(0.5)
+    bridge.check()
+    assert len([x for x in rr.logged if x[0] == CAMERA and x[1] == "Transform3D"]) == moved
+    wait_until(lambda: "other_optical" in bridge._tf[CAMERA])
+    assert "color_cam" in bridge._tf[CAMERA]  # every program's static transforms in one tree, none replaced
+    world.publish([TransformStamped(Header(Time.from_ns(stamp + 5), "world"), "color_cam",
+                                    Transform(Vector3(4.0, 2.0, 3.0), Quaternion(0.0, 0.0, 0.0, 1.0)))])
+    wait_until(lambda: len([x for x in rr.logged if x[0] == CAMERA and x[1] == "Transform3D"]) == moved + 1)
+    bridge.check()
+    for closable in (bridge, world, robot, other, other_static, transforms, color, depth):
+        closable.close()
+
+
+def test_a_cameras_own_path_from_tf(sessions, monkeypatch):  # noqa: F811
+    """The entry "tf (path)" (``<camera>/tf``, rerun_bridge.camera_path): ROS's /tf, of it only the camera's poses in
+    the world, to its stream's frame (its info record) or to a frame that frame hangs off on /tf_static, as
+    poses.CameraPoses keeps them; a robot's frames and another camera's pose on /tf are left out, and stop nothing."""
+    monkeypatch.setattr(rerun_bridge, "TRAIL_PERIOD_S", 0.0)
+    a, b = sessions
+    key, entity = f"{CAMERA}/tf", f"trajectories/{CAMERA}/tf"
+    color = CameraPublisher(a, f"{CAMERA}/color", encoding="rgb8", frame_id="color_cam")
+    static = StaticTransformPublisher(a, CAMERA, depth_to_color(parent="cam_link"))  # color_cam hangs off cam_link
+    poses, robot = TransformPublisher(a, CAMERA), TransformPublisher(a, "test/robot")
+    rr = FakeRerun()
+    bridge = RerunBridge(b, rr, [], trajectories=[key])
+    time.sleep(0.5)
+    stamp = time.time_ns()
+    for i, x in enumerate((1.0, 1.1)):
+        robot.publish([TransformStamped(Header(Time.from_ns(stamp + i), "world"), "map", Transform(
+                           Vector3(7.0, 0.0, 0.0), Quaternion(0.0, 0.0, 0.0, 1.0))),
+                       TransformStamped(Header(Time.from_ns(stamp + i), "world"), "other_cam", Transform(
+                           Vector3(8.0, 0.0, 0.0), Quaternion(0.0, 0.0, 0.0, 1.0)))])
+        poses.publish([TransformStamped(Header(Time.from_ns(stamp + i), "world"), "cam_link", Transform(
+            Vector3(x, 2.0, 3.0), Quaternion(0.0, 0.0, 0.0, 1.0)))])
+        wait_until(lambda: bridge.frames[entity] == i + 1)
+    time.sleep(0.3)
+    bridge.check()
+    logged = [f["translation"][0] for e, kind, f, _ in rr.logged if e == f"{entity}/pose" and kind == "Transform3D"]
+    assert logged == [1.0, 1.1] and bridge.frames[entity] == 2
+    for closable in (bridge, poses, robot, static, color):
         closable.close()
 
 

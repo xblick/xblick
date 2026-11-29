@@ -618,6 +618,9 @@ def rerun_entries(streams: list[tuple[str, dict]], network: survey.Network | Non
         with_any = {topics.TF_STATIC, topics.TF} & (published | answered)
         entries.append(rerun_entry(TRANSFORMS, camera, "places the camera in 3D" + (
             "" if with_any or network is None else ", none published now")))
+        # the camera's own path, "tf (path)": its poses in the world on ROS's /tf (rerun_bridge.camera_path)
+        if not any(e.kind == "trajectories" and e.key == f"{camera}/{topics.TF}" for e in entries):
+            entries.append(rerun_entry("trajectories", f"{camera}/{topics.TF}", "the camera's path in the world"))
     return entries
 
 

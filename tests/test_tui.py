@@ -283,6 +283,24 @@ def kinect_network() -> tuple[list, survey.Network]:
     return streams, network
 
 
+def test_a_camera_has_the_entry_of_its_own_path():
+    """Every camera with something its transforms place has a "tf (path)" entry, ``<camera>/tf``: its poses in the
+    world from ROS's /tf, which the bridge reads for that camera only (rerun_bridge.camera_path); as an argument of
+    xblick rerun it is a --trajectory. A node's poses keep their own entries."""
+    streams, network = kinect_network()
+    network.nodes["k" * 32].publishes.add("test/camera/vslam/tf")
+    paths = [(e.camera, e.node, e.label, e.key) for e in tui.rerun_entries(streams, network)
+             if e.kind == "trajectories"]
+    assert paths == [("test/camera", "vslam", "tf (path)", "test/camera/vslam/tf"),
+                     ("cam/azurekinect", "", "tf (path)", "cam/azurekinect/tf"),
+                     ("test/camera", "", "tf (path)", "test/camera/tf")]
+    from xblick.rerun_bridge import camera_path
+    assert camera_path("cam/azurekinect/tf") and not camera_path("test/camera/vslam/tf")
+    selection = tui.RerunSelection(bases=["test/camera/color"], trajectories=["test/camera/tf"])
+    args = selection.check()  # the command's own parser takes it
+    assert args[args.index("--trajectory") + 1] == "test/camera/tf"
+
+
 def test_rerun_entries_tree_and_marks():
     """Everything the bridge can show as an entry of its own, by camera and node, with a note; the transforms marked
     with the first entry of their camera and unmarked with its last, unmarked alone into --no-transforms. The
@@ -292,14 +310,15 @@ def test_rerun_entries_tree_and_marks():
     groups = tui.rerun_groups(entries)
     assert list(groups) == ["cam/azurekinect", "test/camera"]
     kinect = {node: [(e.label, e.note) for e in es] for node, es in groups["cam/azurekinect"].items()}
+    path = ("tf (path)", "the camera's path in the world")
     assert kinect == {"": [("color", ""), ("depth_to_color", ""), ("tf, tf_static", "places the camera in 3D"),
-                           ("imu", "time series"), ("diagnostics", "a text log and time series")],
+                           ("imu", "time series"), ("diagnostics", "a text log and time series"), path],
                       "boxer": [("boxes", "boxes over the image of their frame")],
                       "k4abt": [("bodies", "skeletons in 3D and over the images")],
                       "sam3": [("instances", "drawn over color")]}
     assert [(e.label, e.note) for e in groups["test/camera"][""]] == [
-        ("color", ""), ("tf, tf_static", "places the camera in 3D")]
-    assert tui.rerun_counts(entries) == "3 streams, 3 results, 4 more"
+        ("color", ""), ("tf, tf_static", "places the camera in 3D"), path]
+    assert tui.rerun_counts(entries) == "3 streams, 3 results, 6 more"
     # nobody publishes on /tf or /tf_static
     network.nodes["k" * 32].publishes -= {"tf", "tf_static"}
     assert [e.note for e in tui.rerun_entries(streams, network) if e.kind == tui.TRANSFORMS] == [
@@ -319,7 +338,8 @@ def test_rerun_entries_tree_and_marks():
     for key in ("bases\tcam/azurekinect/color", "bodies\tcam/azurekinect/k4abt/bodies"):
         marks = tui.toggle_mark(marks, by[key], entries)
     assert marks == {"imu\tcam/azurekinect/imu"}
-    assert tui.rerun_entries(streams, None)[-1].note == "places the camera in 3D"  # no admin space: unknown
+    assert [e.note for e in tui.rerun_entries(streams, None) if e.kind == tui.TRANSFORMS][-1] == (
+        "places the camera in 3D")  # no admin space: unknown
     text = tui.entry_text(by["bodies\tcam/azurekinect/k4abt/bodies"], True, "drawn over color", 10).plain
     assert text == "[x] bodies      drawn over color"
 

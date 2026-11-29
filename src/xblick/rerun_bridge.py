@@ -88,15 +88,18 @@ transforms on ``<camera>/tf_static`` (tf2_msgs/TFMessage, e.g. the Azure Kinect'
 colour camera) place its streams and its bodies: each at its frame's pose relative to the root of the camera's
 transform tree, which is the camera's entity. Without them, or for a frame they do not name, a stream is drawn at
 the camera's origin. Everything is drawn in camera axes (x right, y down, z forward: the scene's up is -y), unless a
-camera's pose in the world comes on ``<camera>/tf`` (tf2_msgs/TFMessage, parent frame ``world``, e.g. from the
-simulation): then that camera's entity moves through the world with it, the root of its transform tree placed
+camera's pose in the world comes on ROS's ``/tf`` (a transform from ``world`` to a frame of the camera, its streams'
+or one they hang off on ``/tf_static``, e.g. from the simulation; /tf's other transforms, a robot's or another
+camera's, are left out): then that camera's entity moves through the world with it, the root of its transform tree placed
 where the pose of the named frame puts it, on the capture timeline, and the scene's up is the world's z. A fixed
 camera's pose in the world on its ``tf_static`` (``xblick cam --pose``) makes ``world`` the root of its tree: its
 streams sit at their poses in the world, z up.
 
 A node's poses of a camera in the world (``trajectories``, any key of tf2_msgs/TFMessage with parent frame ``world``,
-e.g. xblick-vslam's ``test/camera/vslam/tf``, or ``<camera>/tf`` to compare with) go to the entity
-``trajectories/<key>``, outside the moving camera: its path so far as a line, and ``pose`` with axes at the newest pose.
+e.g. xblick-vslam's ``test/camera/vslam/tf``) go to the entity ``trajectories/<key>``, outside the moving camera: its
+path so far as a line, and ``pose`` with axes at the newest pose. ``<camera>/tf`` (``camera_path``, the terminal
+interface's "tf (path)") is the camera's own path, to compare with: ROS's ``/tf``, of it only the transforms from the
+world to the camera's frames (its info records' and streams' frames and those they hang off on ``/tf_static``).
 
 The viewer has no way to tell the bridge which streams it shows: the bridge subscribes to every stream it bridges for
 as long as it is in the selection, and their publishers render and encode for it all that time (a publisher that
@@ -126,7 +129,7 @@ import zenoh
 from . import ros, topics
 from . import stamps
 from .camera import (ImageSubscriber, ProtocolError, StaticTransformSubscriber, TransformSubscriber, _check_encoding,
-                     parse_attachment, sample_reader)
+                     find_streams, parse_attachment, sample_reader)
 from .codecs import JPEG, decompress, parse_format
 from .encodings import EncodingError
 from .detections import DetectionSubscriber
@@ -254,6 +257,23 @@ def camera_of(base: str) -> str:
 
 
 TRAIL_POINTS = 2000  # a trajectory's line keeps this many points, its oldest going first
+PATH_QUERY_S = 1.0  # a camera's path (camera_path): how long its streams' info records are asked for their frames
+
+
+def camera_path(key: str) -> bool:
+    """An entry ``<camera>/tf`` (``<namespace>/<camera>/tf``): the camera's own path, read from ROS's ``/tf``. A
+    node's poses are ``<camera>/<node>/tf``, a topic of their own."""
+    return key.count("/") == 2 and key.endswith("/" + topics.TF)
+
+
+def _hung_off(frames: set[str], parents: dict[str, str]) -> set[str]:
+    """``frames`` and every frame they hang off (``parents``: child -> parent)."""
+    own = set()
+    for frame in frames:
+        while frame is not None and frame not in own:
+            own.add(frame)
+            frame = parents.get(frame)
+    return own
 TRAIL_STEP_M = 0.005  # a new point of the line once the pose moved this far
 TRAIL_PERIOD_S = 0.2  # the line goes to the viewer this often
 TRAIL_RADIUS_M = 0.005
@@ -408,6 +428,8 @@ class RerunBridge:
         self.layout_sent = False
         self._trails: dict[str, collections.deque] = {}  # trajectory key -> the points of its path
         self._trail_logged_at: dict[str, float] = {}  # trajectory key -> when its line went to the viewer (monotonic s)
+        self._path_frames: dict[str, set] = {}  # a camera's path (camera_path) -> the frames its info records name
+        self._path_parents: dict[str, dict] = {}  # a camera's path -> child -> parent on /tf_static
         self._detections_frame: dict[str, str] = {}  # 3D detections key -> frame of its boxes
         self.frames = Counter()
         self._calibration: dict[str, tuple] = {}
@@ -634,6 +656,18 @@ class RerunBridge:
             camera = camera_of(key)
             subs.append(sample_reader(session, topics.diagnostics(), DiagnosticArray.TYPE,
                                       lambda sample, c=camera: self._on_diagnostics_of(c, sample)))
+        elif kind == "trajectories" and camera_path(key):
+            # the camera's own path (the entry "tf (path)"): ROS's /tf, of it only the transforms from the world to
+            # the camera's frame and to the frames it hangs off on /tf_static, as poses.CameraPoses keeps them
+            camera = key.rpartition("/")[0]
+            self._trails[key] = collections.deque(maxlen=TRAIL_POINTS)
+            self._path_frames[key] = {r["frame_id"] for _, r in find_streams(session, camera, timeout=PATH_QUERY_S)
+                                      if r.get("frame_id")}
+            self._path_parents[key] = {}
+            static = StaticTransformSubscriber(session, camera, partial(self._on_path_static, key))
+            reader = _TfSubscriber(session, topics.TF, partial(self._on_camera_path, key, camera))
+            self._world_readers.append(reader)
+            subs += [static, reader]
         elif kind == "trajectories":
             self._trails[key] = collections.deque(maxlen=TRAIL_POINTS)
             reader = _TfSubscriber(session, key, partial(self._on_trajectory, key))
@@ -864,12 +898,15 @@ class RerunBridge:
             self._error = error
 
     def _log_world(self, camera: str, message: TFMessage):
+        """The camera's pose in the world from ROS's ``/tf``, which carries the transforms of every program (a robot's
+        frames, the poses of other cameras): of them only those from the world to a frame of this camera (``_own``),
+        as poses.CameraPoses keeps them."""
         rr = self.rr
         with self._lock:
+            own = self._own(camera)
             for t in message.transforms:
-                if t.header.frame_id != topics.WORLD:
-                    raise ProtocolError(f"{topics.tf(camera)}: a pose in {t.header.frame_id!r}, not in "
-                                        f"{topics.WORLD!r}")
+                if t.header.frame_id != topics.WORLD or t.child_frame_id not in own:
+                    continue  # another program's transform
                 # the named frame in the world, and in the root of the camera's static transforms
                 r_wc = rotation_of(t.transform.rotation)
                 t_wc = np.array([t.transform.translation.x, t.transform.translation.y, t.transform.translation.z])
@@ -881,7 +918,7 @@ class RerunBridge:
                     self._in_world = True
                 rr.set_time(TIMELINE, timestamp=np.datetime64(t.header.stamp.to_ns(), "ns"))
                 rr.log(camera, rr.Transform3D(translation=translation, mat3x3=rotation))
-            self.frames[topics.tf(camera)] += 1
+                self.frames[topics.tf(camera)] += 1
 
     def _on_trajectory(self, key: str, message: TFMessage):
         if self._error is not None:
@@ -1201,13 +1238,41 @@ class RerunBridge:
                                              t.transform.translation.z]))
                 for t in message.transforms}
         with self._lock:
-            self._tf[camera] = tree
+            # /tf_static carries the transforms of every program, each in messages of its own: kept together, as a tf
+            # buffer keeps them (a message of another program does not take the place of this camera's)
+            self._tf.setdefault(camera, {}).update(tree)
+            tree = self._tf[camera]
             # a fixed camera's pose in the room (xblick cam --pose): the root of its tree is the world, drawn z up
             if not self._in_world and any(parent == topics.WORLD for parent, _, _ in tree.values()):
                 self.rr.log("/", self.rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
                 self._in_world = True
             self._place(camera)
             self._update_blueprint()
+
+    def _own(self, camera: str) -> set[str]:
+        """The frames of a camera: those of its streams, bodies and boxes, and every frame they hang off on
+        /tf_static. Called with the lock held."""
+        frames = {f for b, f in self._frame_id.items() if f is not None and not ros.is_topic(b)
+                  and (camera_of(b) if b in self.bases else cloud_camera(b)) == camera}
+        frames |= {f for c, f in self._bodies_frame.values() if c == camera}
+        frames |= {f for k, f in self._detections_frame.items() if camera_of(camera_of(k)) == camera}
+        return _hung_off(frames, {child: parent for child, (parent, _, _) in self._tf.get(camera, {}).items()})
+
+    def _on_path_static(self, key: str, message: TFMessage):
+        with self._lock:
+            self._path_parents[key].update({t.child_frame_id: t.header.frame_id for t in message.transforms})
+
+    def _on_camera_path(self, key: str, camera: str, message: TFMessage):
+        """A message on ROS's ``/tf`` for the path of a camera (``camera_path``): its transforms from the world to the
+        camera's frames (those of its info records and of its bridged streams, and the frames they hang off on
+        /tf_static), the others left out."""
+        if self._error is not None:
+            return
+        with self._lock:
+            own = _hung_off(self._path_frames[key] | self._own(camera), self._path_parents[key])
+        mine = [t for t in message.transforms if t.header.frame_id == topics.WORLD and t.child_frame_id in own]
+        if mine:
+            self._on_trajectory(key, TFMessage(transforms=mine))
 
     def _pose(self, camera: str, frame: str) -> tuple[str, np.ndarray, np.ndarray]:
         """(root frame, rotation, translation) of a frame in the root of the camera's transform tree."""

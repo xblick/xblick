@@ -75,8 +75,13 @@ The 3D view then has z up.
 trajectories compare two pose sources:
 
 ```bash
-xblick rerun --trajectory <camera>/vslam/tf
+xblick rerun --trajectory <camera>/vslam/tf --trajectory <camera>/tf
 ```
+
+`<camera>/tf` is the camera's own path. It is not a topic: the bridge reads ROS's `/tf` and keeps only the
+transforms from the world to the camera's frame or to a frame that the camera's frame hangs off on `/tf_static`.
+The other transforms on `/tf`, such as a robot's frames or another camera's pose, are left out. The terminal
+interface lists it under each camera as `tf (path)`.
 
 ## Change the selection while it runs
 
