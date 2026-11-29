@@ -29,7 +29,7 @@ Our programs add these parts to ROS's format. A ROS node ignores them or does no
 | --- | --- |
 | Frame number, source, publish time | A JSON object after ROS's 33 bytes of the attachment. Stock Lyrical readers accept it. |
 | Program record and a stream's info record | Our keys below `xblick/<domain>/`. |
-| Ring notes of the host ring and the GPU ring | The addresses `_buf_xblick_shm` and `_buf_xblick_cuda` below an image's or a cloud's key. |
+| Ring notes of the host ring and the GPU ring | The addresses `_buf_xblick_shm/<PC id>` and `_buf_xblick_cuda/<PC id>` below an image's or a cloud's key, one pair per PC. |
 | Types that ROS lacks | `xblick_msgs` on keys of ROS's format, with the hashes of our definitions. |
 
 The keys and the attachment are `rmw_zenoh_cpp`'s format, which ROS 2 itself does not define. Nodes on another RMW,

@@ -179,12 +179,26 @@ With `K` the key of a topic:
 | --- | --- | --- |
 | `K` | a full message | every stock reader, and our byte readers |
 | `K/_buf_cpu` | a full message, CDR, the same bytes as on `K` | stock readers whose token says `backends:cpu:`, our byte readers, plain Zenoh tools |
-| `K/_buf_xblick_shm` | a ring note for a host ring ([section 7](#7-ring-notes)) | our host ring readers |
-| `K/_buf_xblick_cuda` | a ring note for a GPU ring | our GPU ring readers |
+| `K/_buf_xblick_shm/<PC id>` | a ring note for a host ring of that PC ([section 7](#7-ring-notes)) | our host ring readers on that PC |
+| `K/_buf_xblick_cuda/<PC id>` | a ring note for a GPU ring of that PC | our GPU ring readers on that PC |
 | `K/_buf/<gid>` | a full message, or NVIDIA's CUDA descriptor, for one reader | the reader with that gid |
 
 `<gid>` is the reader's gid as 32 lowercase hex digits, in byte order (`buffer_endpoint_helpers.hpp:36-44`,
 `:73-78`).
+
+The rules 6.5 and 6.6 below are numbered so that they do not share a number with sections 6.1 to 6.3. Rule 6.6 takes
+the place of the decision of the same number of an earlier draft, by which the ring addresses carried no PC id.
+
+5. **Choice of the spec:** `<PC id>` in a ring address is the PC id of the ring's PC (section 1), the same as in the
+   publisher token's `xblick:<PC id>`. It is one key chunk: `%`, `;`, `:`, `/`, `*`, `$`, `#` and `?` are written as
+   `%25`, `%3B`, `%3A`, `%2F`, `%2A`, `%24`, `%23` and `%3F`. The first four are rule 4.8's escapes, so the chunk
+   equals the token's metadata for every PC id without the last four characters. A boot id stays as it is. This is
+   `ros.pc_chunk` and `ros::pc_chunk`. `ros.ring_address` and `ros::address_key` make the address, and an address
+   without a PC id is refused.
+6. **Decided 2026-11-29:** the ring addresses carry the PC id: `K/_buf_xblick_shm/<PC id>` and
+   `K/_buf_xblick_cuda/<PC id>`. A publisher declares and puts on the ring addresses of its own PC only. A ring
+   reader subscribes to the ring address of its own PC only. So a publisher sees only the ring readers of its PC
+   (rule 6.1.6), and a reader on another PC never makes it write a ring. A relay's ring is under the relay's PC id.
 
 ### 6.1 Rules for a publisher of ours
 
@@ -203,8 +217,8 @@ With `K` the key of a topic:
    exception (**choice of the spec**, as C++ does).
 5. Its token's 14th part is `backends:cpu:;xblick:<PC id>`, with the PC id escaped by rule 4.8. A probe of
    2026-11-29 confirmed that stock readers accept this part.
-6. It writes a ring and puts a ring note only while its ring address has a subscriber (rule 2). This is the rule of
-   0.5 for the ring keys.
+6. It writes a ring and puts a ring note only while its ring address, the one of its own PC (rule 6.6), has a
+   subscriber (rule 2). This is the rule of 0.5 for the ring keys.
 7. A reader whose token has no 14th part (13 parts, as Jazzy's) gets no data of a buffer type from our publishers,
    because they never put on `K`. **Decided by David.**
 
@@ -213,8 +227,8 @@ With `K` the key of a topic:
 1. It selects one form before it subscribes ([section 7.3](#73-how-a-reader-selects-a-form)).
 2. A byte reader subscribes to `K*` and `K*/_buf_cpu`, where `K*` is the key pattern of rule 3.6. A stock
    publisher puts on `K` while it has not discovered every matched reader (`rmw_publisher_data.cpp:500-512`).
-3. A host ring reader subscribes to `K*/_buf_xblick_shm` only. A GPU ring reader subscribes to
-   `K*/_buf_xblick_cuda` only.
+3. A host ring reader subscribes to `K*/_buf_xblick_shm/<its PC id>` only. A GPU ring reader subscribes to
+   `K*/_buf_xblick_cuda/<its PC id>` only (rule 6.6).
 4. A reader that takes NVIDIA's CUDA descriptors from a stock publisher subscribes to `K*` and to
    `K*/_buf/<its own gid>`. Its token's 14th part is `backends:cuda:`. This is `ros.CUDA_BACKENDS` and
    `ros_cuda.GpuReceiver` of today.
@@ -225,7 +239,10 @@ With `K` the key of a topic:
    2026-11-29). A stock publisher sends a ring reader bytes on `K/_buf_cpu`
    (`rmw_publisher_data.cpp:786`, `:834-836`), which it does not read. This costs nothing on the network.
 6. A reader of a type that is no buffer type has no 14th part and subscribes to `K*` only.
-7. A ring reader drops a note whose `host` is not its own PC id ([section 7](#7-ring-notes)).
+7. A ring reader drops a note whose `host` is not its own PC id ([section 7](#7-ring-notes)). It drops it as it
+   arrives, before the note can take the place of a note of its own PC. By rule 6.6 such a note is no normal case:
+   it comes from a publisher that puts it on the wrong address. The reader counts these notes (`other_pc_notes` in
+   Python, `other_pc_notes()` in C++) and writes one warning line.
 
 ### 6.3 What a stock publisher does
 
@@ -243,10 +260,6 @@ These facts decide the rules above. They are not ours to change.
    publishers it gets the bytes on `K/_buf_cpu`.
 7. Its sequence number counts its puts and starts at 1 at the first put (probe of 2026-11-29).
 
-6. **Decided 2026-11-29:** the ring addresses carry no PC id. They are `K/_buf_xblick_shm` and `K/_buf_xblick_cuda`
-   for the readers of every PC. A ring reader drops a note whose `host` is another PC (rule 6.2.7). A reader on
-   another PC makes a publisher write its ring only where a relay of ours works on that PC, because a reader selects a
-   ring only on its publisher's PC.
 
 ## 7. Ring notes
 
@@ -254,7 +267,7 @@ These facts decide the rules above. They are not ours to change.
 
 A ring note is the ring descriptor of 0.5 in CDR, unchanged. The address states its type.
 
-| Address of a topic of type | `_buf_xblick_shm` | `_buf_xblick_cuda` |
+| Address of a topic of type | `_buf_xblick_shm/<PC id>` | `_buf_xblick_cuda/<PC id>` |
 | --- | --- | --- |
 | `sensor_msgs/msg/Image` | `xblick_msgs/msg/ShmImage` | `xblick_msgs/msg/CudaImage` |
 | `sensor_msgs/msg/PointCloud2` | `xblick_msgs/msg/ShmPointCloud2` | `xblick_msgs/msg/CudaPointCloud2` |
@@ -321,15 +334,15 @@ uint64 seq
 2. The ring layouts and their handshake stay as in 0.5 (`ring.hpp`, `cuda_ring.hpp`). Their own versions stay.
 3. A note has the attachment of [section 5](#5-the-attachment): ROS's 33 bytes with the publisher entity's gid
    and our JSON object. Its `seq` is the frame number.
-4. One note goes out per frame and per ring address, for all ring readers of all PCs together. A publisher with a
-   GPU ring puts one note for its one GPU. The reader compares `device_uuid` with its own GPU.
+4. One note goes out per frame and per ring address, for all ring readers of the publisher's PC together. A
+   publisher with a GPU ring puts one note for its one GPU. The reader compares `device_uuid` with its own GPU.
 
 ### 7.2 Host rings and GPU rings
 
 1. A host ring note says where the frame is in `/dev/shm`: `segment`, `slot` and `seq`.
 2. A GPU ring note says where the frame is in GPU memory: `endpoint`, `device_uuid`, `slot` and `seq`.
-3. A publisher writes a host ring while `K/_buf_xblick_shm` has a subscriber. It writes a GPU ring while
-   `K/_buf_xblick_cuda` has a subscriber and it has a `cuda_device`.
+3. A publisher writes a host ring while `K/_buf_xblick_shm/<its PC id>` has a subscriber. It writes a GPU ring
+   while `K/_buf_xblick_cuda/<its PC id>` has a subscriber and it has a `cuda_device`.
 4. Compressed images and the compressed clouds have no rings. They go as bytes.
 
 ### 7.3 How a reader selects a form
@@ -476,8 +489,8 @@ controller `<robot>/controller/<instance>`. `K(T)` is the key of topic `T` with 
 | `<base>/image_raw` | `/<base>/image_raw` | `sensor_msgs/msg/Image` | `K/_buf_cpu` |
 | `<base>/image_raw/compressed`, JPEG or PNG | `/<base>/image_raw/compressed` | `sensor_msgs/msg/CompressedImage` | `K/_buf_cpu` |
 | `<base>/image_raw/compressed`, RVL | `/<base>/image_raw/compressedDepth` | `sensor_msgs/msg/CompressedImage` | `K/_buf_cpu` |
-| `<base>/image_raw/shm/<host>` | none: a note below `/<base>/image_raw` | `xblick_msgs/msg/ShmImage` | `K(/<base>/image_raw)/_buf_xblick_shm` |
-| `<base>/image_raw/cuda/<host>/<gpu>` | none: a note below `/<base>/image_raw` | `xblick_msgs/msg/CudaImage` | `K(/<base>/image_raw)/_buf_xblick_cuda` |
+| `<base>/image_raw/shm/<host>` | none: a note below `/<base>/image_raw` | `xblick_msgs/msg/ShmImage` | `K(/<base>/image_raw)/_buf_xblick_shm/<PC id>` |
+| `<base>/image_raw/cuda/<host>/<gpu>` | none: a note below `/<base>/image_raw` | `xblick_msgs/msg/CudaImage` | `K(/<base>/image_raw)/_buf_xblick_cuda/<PC id>` |
 | `<base>/camera_info` | `/<base>/camera_info` | `sensor_msgs/msg/CameraInfo` | `K` |
 | `<base>/info`, queryable | own key `<base>/info` | JSON | own key |
 | `<base>/info/<host>/<id>`, token | own key `<base>/info/<host>/<id>` | token | own key |
@@ -496,8 +509,8 @@ in a record of ours. The record's `v` becomes 5, because `transports` changes:
 | `<base>/cloud` | `/<base>/cloud` | `sensor_msgs/msg/PointCloud2` | `K/_buf_cpu` |
 | `<base>/cloud/compressed` | `/<base>/cloud/compressed` | `xblick_msgs/msg/CompressedPointCloud2` | `K/_buf_cpu` |
 | `<base>/cloud/rays`, queryable | `/<base>/cloud/rays`, transient local | `xblick_msgs/msg/Rays` | `K` |
-| `<base>/cloud/shm/<host>` | none: a note below `/<base>/cloud` | `xblick_msgs/msg/ShmPointCloud2` | `K(/<base>/cloud)/_buf_xblick_shm` |
-| `<base>/cloud/cuda/<host>/<gpu>` | none: a note below `/<base>/cloud` | `xblick_msgs/msg/CudaPointCloud2` | `K(/<base>/cloud)/_buf_xblick_cuda` |
+| `<base>/cloud/shm/<host>` | none: a note below `/<base>/cloud` | `xblick_msgs/msg/ShmPointCloud2` | `K(/<base>/cloud)/_buf_xblick_shm/<PC id>` |
+| `<base>/cloud/cuda/<host>/<gpu>` | none: a note below `/<base>/cloud` | `xblick_msgs/msg/CudaPointCloud2` | `K(/<base>/cloud)/_buf_xblick_cuda/<PC id>` |
 | `<base>/info` | own key `<base>/info` | JSON, kind `points` | own key |
 
 **Choice of the spec:** the rays become a transient-local topic with a cache of 1 message. A reader gets the

@@ -142,11 +142,14 @@ def python_wire(case: list[str]) -> str:
             return ros.data_pattern(int(f[0]), f[1], f[2])
         if op == "hash_in_key":
             return ros.hash_of_key(f[0]) or ""
-        if op == "addresses":
+        if op == "addresses":  # domain topic type gid PC id
             key = ros.data_key(int(f[0]), f[1], f[2], ros.hash_of(f[2]))
-            gid = bytes.fromhex(f[3] if len(f) > 3 else "00" * 16)
-            return "\t".join([key, ros.cpu_group_key(key), ros.shm_group_key(key), ros.cuda_group_key(key),
-                              ros.buffer_key(key, gid), "1" if ros.is_buffer(f[2], ros.STREAM_QOS) else "0"])
+            gid = bytes.fromhex(f[3])
+            return "\t".join([key, ros.cpu_group_key(key), ros.shm_group_key(key, f[4]),
+                              ros.cuda_group_key(key, f[4]), ros.buffer_key(key, gid),
+                              "1" if ros.is_buffer(f[2], ros.STREAM_QOS) else "0"])
+        if op == "pc_chunk":
+            return ros.pc_chunk(f[0])
         if op == "escape":
             return ros.escape_backend_field(f[0])
         if op == "unescape":
@@ -248,7 +251,9 @@ CASES = (
     + [["entity_pc", 93, ZID, 0, *e, PC_ID] for e in ENTITIES]
     # case 3: the key and the addresses of every row of section 9, own keys
     + [["data_pattern", 0, t, typ] for t, typ in ROW_TOPICS]
-    + [["addresses", 0, t, typ, GID] for t, typ in ROW_TOPICS if "/srv/" not in typ]  # a service has no addresses
+    # a service has no addresses; the ring addresses name the PC id (spec 6.6)
+    + [["addresses", 0, t, typ, GID, pc] for t, typ in ROW_TOPICS if "/srv/" not in typ for pc in (PC_ID, "")]
+    + [["pc_chunk", p] for p in (PC_ID, _core.host_id(), "a*b$c#d?e", "")]
     + [["hash_in_key", k] for k in (ros.data_key(0, "/a/b", "sensor_msgs/msg/Image", ros.hash_of("sensor_msgs/msg/Image"))
                                     + "/_buf_cpu", "xblick/0/a/info", "0/a/x::y_/RIHS01_1", "0/a/x::y_")]
     + [["own_key", d, k] for d, k in ((0, "test/camera/color/info"), (7, "sessions/" + ZID + "/program"))]
@@ -281,9 +286,15 @@ def test_the_wire_cases_hold_the_values_of_the_spec():
                                              "parameters=::,1000:,:,:,,;blocking=::2,1:,:,:,,")
     assert python_wire(["ros_topic", "track", "i:16282", "mask"]) == "/track/t_3f9a/mask"
     assert python_wire(["publisher_backends", PC_ID]) == "backends:cpu:;xblick:4c5d%3A6e%2F7f-0001%25%3Bx"
-    key, cpu, shm, cuda, private, buffered = python_wire(["addresses", 0, "/a/image_raw", Image.TYPE, GID]).split("\t")
-    assert (cpu, shm, cuda, private, buffered) == (key + "/_buf_cpu", key + "/_buf_xblick_shm",
-                                                   key + "/_buf_xblick_cuda", key + "/_buf/" + GID, "1")
+    key, cpu, shm, cuda, private, buffered = python_wire(["addresses", 0, "/a/image_raw", Image.TYPE, GID,
+                                                          PC_ID]).split("\t")
+    chunk = "4c5d%3A6e%2F7f-0001%25%3Bx"  # the PC id as the token's metadata writes it (spec 6.5)
+    assert (cpu, shm, cuda, private, buffered) == (key + "/_buf_cpu", key + "/_buf_xblick_shm/" + chunk,
+                                                   key + "/_buf_xblick_cuda/" + chunk, key + "/_buf/" + GID, "1")
+    assert python_wire(["addresses", 0, "/a/image_raw", Image.TYPE, GID, ""]) == "ERROR"  # a ring names a PC
+    assert python_wire(["pc_chunk", "a*b$c#d?e"]) == "a%2Ab%24c%23d%3Fe"
+    host = _core.host_id()
+    assert python_wire(["pc_chunk", host]) == host  # a boot id is a key chunk as it is
     assert python_wire(["decode_tail", HEAD + b"{broken".hex()]).endswith("\t")  # kept, without our fields
 
 
@@ -409,7 +420,8 @@ def python_read(line: dict) -> dict:
         except ros.RosError:
             out["attachment"] = "dropped"
     payload = bytes.fromhex(line["payload"])
-    shm, cuda = key.endswith("/" + ros.SHM_GROUP), key.endswith("/" + ros.CUDA_GROUP)
+    group = (ros.parse_key(key) or ros.KeyParts(0, "", "", "", "")).group
+    shm, cuda = group == ros.SHM_GROUP, group == ros.CUDA_GROUP
     try:
         if type_name == Image.TYPE and shm:
             d = ShmImage.deserialize(payload)

@@ -16,15 +16,16 @@ topic or [address](../concepts/addresses.md). Our own keys, marked "own key", ar
 | `/<base>/image_raw` | `sensor_msgs/msg/Image`, the bytes on the address `_buf_cpu` | on request |
 | `/<base>/image_raw/compressed` | `sensor_msgs/msg/CompressedImage`, JPEG or PNG ([codecs](../concepts/transports.md#the-codecs-of-compressed)) | on request |
 | `/<base>/image_raw/compressedDepth` | `sensor_msgs/msg/CompressedImage`, RVL for 16-bit depth, image_transport's `compressedDepth` message | on request |
-| the address `_buf_xblick_shm` of `/<base>/image_raw` | `xblick_msgs/msg/ShmImage`, the note of a frame in a host ring | on request |
-| the address `_buf_xblick_cuda` of `/<base>/image_raw` | `xblick_msgs/msg/CudaImage`, the note of a frame in a CUDA ring | on request, if the publisher has a `cuda_device` |
+| the address `_buf_xblick_shm/<host>` of `/<base>/image_raw` | `xblick_msgs/msg/ShmImage`, the note of a frame in a host ring | on request |
+| the address `_buf_xblick_cuda/<host>` of `/<base>/image_raw` | `xblick_msgs/msg/CudaImage`, the note of a frame in a CUDA ring | on request, if the publisher has a `cuda_device` |
 | `/<base>/camera_info` | `sensor_msgs/msg/CameraInfo` with the header of the frame | with every frame, on request |
 | own key `<base>/info` | queryable, JSON: kind (`image` or `points`), host, version, transports, encoding or fields. Version 5. | answered when queried |
 | own key `<base>/info/<host>/<id>` as a liveliness token | none. It exists while the publisher runs. `<id>` is a random id of the publisher. | to the subscribers of the stream when a publisher comes or goes |
 | own key `<base>/want/<host>/<id>` as a liveliness token | none. A subscriber with `auto` on `<host>` holds it while the stream's source has no ring on that host. | to the relay of that host |
 
-`<host>` is the id of the publisher's PC (`xblick._core.host_id()`, the boot id of the machine). Every ring reader
-of every PC listens on the same ring address. A reader drops a note whose `host` is another PC.
+`<host>` is the id of the publisher's PC (`xblick._core.host_id()`, the boot id of the machine). A ring reader
+listens on the ring address of its own PC only. A reader drops a note whose `host` is another PC, which only a
+publisher that puts its notes on the wrong address sends.
 
 ## Point cloud stream
 
@@ -33,7 +34,7 @@ of every PC listens on the same ring address. A reader drops a note whose `host`
 | `/<base>/cloud` | `sensor_msgs/msg/PointCloud2`, the whole cloud | on request |
 | `/<base>/cloud/compressed` | `xblick_msgs/msg/CompressedPointCloud2`: the ranges of the points on their rays (RVL) and their colours (JPEG or PNG) ([compressed point clouds](../concepts/transports.md#compressed-point-clouds)) | on request, if the publisher has rays |
 | `/<base>/cloud/rays` | `xblick_msgs/msg/Rays`, transient local: the direction of each point's ray | once per set of rays, kept for later readers |
-| the addresses `_buf_xblick_shm` and `_buf_xblick_cuda` of `/<base>/cloud` | `xblick_msgs/msg/ShmPointCloud2`, `CudaPointCloud2`: the fields of the PointCloud2 without data, and the place in a ring | on request |
+| the addresses `_buf_xblick_shm/<host>` and `_buf_xblick_cuda/<host>` of `/<base>/cloud` | `xblick_msgs/msg/ShmPointCloud2`, `CudaPointCloud2`: the fields of the PointCloud2 without data, and the place in a ring | on request |
 | own key `<base>/info` | as for a camera stream, with kind `points` | answered when queried |
 
 ## Camera

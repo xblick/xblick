@@ -267,15 +267,21 @@ namespace
                 {
                     out = ros::hash_in_key(f.at(1));
                 }
-                else if (op == "addresses")  // domain topic type: K, its four addresses and the private one of gid
-                {
+                else if (op == "addresses")  // domain topic type gid PC id: K, its four addresses (the rings of
+                {                            // that PC) and the private one of gid
                     const std::string k = ros::data_key(std::stoi(f.at(1)), f.at(2), f.at(3), ros::hash_of(f.at(3)));
                     ros::Gid gid{};
-                    const std::vector<std::uint8_t> g = unhex(f.size() > 4 ? f.at(4) : std::string(32, '0'));
+                    const std::vector<std::uint8_t> g = unhex(f.at(4));
                     std::copy(g.begin(), g.end(), gid.begin());
+                    const std::string& pc = f.at(5);
                     out = k + "\t" + ros::address_key(k, ros::Address::Cpu) + "\t" +
-                          ros::address_key(k, ros::Address::Shm) + "\t" + ros::address_key(k, ros::Address::Cuda) +
-                          "\t" + ros::private_address(k, gid) + "\t" + (ros::buffered(f.at(3), ros::kStreamQos) ? "1" : "0");
+                          ros::address_key(k, ros::Address::Shm, pc) + "\t" +
+                          ros::address_key(k, ros::Address::Cuda, pc) + "\t" + ros::private_address(k, gid) + "\t" +
+                          (ros::buffered(f.at(3), ros::kStreamQos) ? "1" : "0");
+                }
+                else if (op == "pc_chunk")
+                {
+                    out = ros::pc_chunk(f.at(1));
                 }
                 else if (op == "escape")
                 {
@@ -645,8 +651,14 @@ namespace
                 }
             }
             const std::vector<std::uint8_t> payload = bytes_of(field_of(text, "payload").value_or(""));
-            const bool shm = key.ends_with("/" + std::string(protocol::kBufShm));
-            const bool cuda = key.ends_with("/" + std::string(protocol::kBufCuda));
+            // a ring address: K/_buf_xblick_shm/<PC id> or K/_buf_xblick_cuda/<PC id> (rule 6.6)
+            const auto ring = [&key](std::string_view group) {
+                const std::size_t last = key.rfind('/');
+                return last != std::string::npos and std::string_view(key).substr(0, last).ends_with(
+                                                         "/" + std::string(group));
+            };
+            const bool shm = ring(protocol::kBufShm);
+            const bool cuda = ring(protocol::kBufCuda);
             try
             {
                 if (type == "sensor_msgs/msg/Image" and shm)

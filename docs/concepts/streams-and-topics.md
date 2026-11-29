@@ -33,8 +33,9 @@ Below the name of a stream, Durchblick uses the topic layout of ROS 2's `image_t
 | `/<stream>/camera_info` | the calibration, with the same header as the frame | subscribers with `camera_info=True` |
 | own key `xblick/<domain>/<stream>/info` | a record of the publisher: host, version, transports, encoding | `auto` subscribers, `xblick list` |
 
-The ring notes have no topic of their own. They travel on two addresses below the key of `image_raw`, which every
-ring reader of every PC shares. A note names its PC and its GPU, and a reader drops a note of another PC.
+The ring notes have no topic of their own. They travel on two addresses below the key of `image_raw`, and each of
+the two addresses ends in the publisher's PC id. A ring reader listens on the addresses of its own PC only. A note
+names its PC and its GPU.
 [Addresses](addresses.md) explains the addresses, and [Transports](transports.md) explains how a subscriber selects
 one.
 

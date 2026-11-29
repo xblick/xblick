@@ -214,6 +214,8 @@ namespace xblick
         std::uint64_t received() const;
         std::uint64_t overwritten() const;
         std::uint64_t stale() const;
+        // Ring notes that named another PC, dropped as they came (rule 6.2.7; said once): no normal case.
+        std::uint64_t other_pc_notes() const;
         std::uint64_t skipped_max_hz() const;  // clouds left out for CloudSubscriberOptions::max_hz
 
     private:

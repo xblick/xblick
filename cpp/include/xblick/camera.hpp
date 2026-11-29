@@ -627,6 +627,8 @@ namespace xblick
         // available to at() until they leave the kept window).
         std::uint64_t overwritten() const;
         std::uint64_t stale() const;
+        // Ring notes that named another PC, dropped as they came (rule 6.2.7; said once): no normal case.
+        std::uint64_t other_pc_notes() const;
         std::uint64_t skipped_max_hz() const;  // frames left out for SubscriberOptions::max_hz
         // Of the samples kept (SubscriberOptions::keep_recent): the one nearest to stamp_ns, at most max_offset away,
         // decoded now (the others never are); empty if there is none (yet), or its ring slot was overwritten.

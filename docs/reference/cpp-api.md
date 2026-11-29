@@ -76,6 +76,11 @@ once, and a frame pushed out of the queue before it was taken counts in `overwri
 newest frame. `xblick-cpp-probe --queue-depth N` reads with it.
 `frame->age_at_send_ns()` returns the age at send.
 
+A ring reader listens on the ring address of its own PC only ([Addresses](../concepts/addresses.md)).
+`other_pc_notes()` of `ImageSubscriber` and `PointCloudSubscriber` counts the ring notes that named another PC and
+were dropped. A count above 0 points to a publisher that puts its notes on the wrong address. The reader writes one
+line for the first.
+
 A partner stream pairs its samples with the frames of a primary stream, as Python's `PartnerHistory` does
 ([pairing streams](../guides/pairing-streams.md)). `xblick/pairing.hpp` has the rule, in `xblick::core`.
 

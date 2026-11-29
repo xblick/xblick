@@ -470,7 +470,8 @@ def test_a_note_of_another_hash_that_does_not_decode_stops_the_reader(sessions):
     a, b = sessions
     sub = ImageSubscriber(b, "t/v/color", "shm")
     foreign = "RIHS01_" + "cd" * 32
-    key = ros.shm_group_key(ros.data_key(ros.of(a).domain, "/t/v/color/image_raw", xblick.Image.TYPE, foreign))
+    key = ros.shm_group_key(ros.data_key(ros.of(a).domain, "/t/v/color/image_raw", xblick.Image.TYPE, foreign),
+                            ros.of(a).pc_id)
     pub = a.declare_publisher(key)
     end = time.monotonic() + 10
     with pytest.raises(xblick.ProtocolError, match=foreign):

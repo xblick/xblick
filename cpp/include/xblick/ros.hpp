@@ -7,8 +7,8 @@
 //              a reader subscribes with '*' in place of the hash (data_pattern, rule 3.6) and checks the hash of
 //              each sample (section 12)
 //   addresses  a volatile entity of a buffer type (buffer_fields()) never puts on its key K: K/_buf_cpu (bytes),
-//              K/_buf_xblick_shm and K/_buf_xblick_cuda (ring notes), K/_buf/<gid> (one stock reader with a backend
-//              plugin) (section 6)
+//              K/_buf_xblick_shm/<PC id> and K/_buf_xblick_cuda/<PC id> (ring notes of that PC), K/_buf/<gid> (one
+//              stock reader with a backend plugin) (section 6)
 //   attachment int64 sequence number, int64 source timestamp (ns since the epoch), a length byte 16 and the gid
 //              (33 bytes), then on some samples our JSON object (section 5; encode_attachment writes every one)
 //   tokens     @ros2_lv/<domain>/<zid>/<node id>/<node id>/NN/<enclave>/<namespace>/<node> (a node);
@@ -146,12 +146,18 @@ namespace xblick::ros
     {
         Key,   // K: a message of a type that is no buffer type, or a transient-local one
         Cpu,   // K/_buf_cpu: the message's bytes, for every byte reader
-        Shm,   // K/_buf_xblick_shm: a host ring's note
-        Cuda,  // K/_buf_xblick_cuda: a GPU ring's note
+        Shm,   // K/_buf_xblick_shm/<PC id>: a host ring's note, for the readers of that PC
+        Cuda,  // K/_buf_xblick_cuda/<PC id>: a GPU ring's note, for the readers of that PC
     };
     const char* to_string(Address address);
-    // K, K/_buf_cpu, K/_buf_xblick_shm, K/_buf_xblick_cuda (also of a pattern: data_pattern's K*).
-    std::string address_key(const std::string& key, Address address);
+    // A PC id as one key chunk of a ring address (rule 6.5): '%', ';', ':', '/', '*', '$', '#' and '?' written as
+    // %25, %3B, %3A, %2F, %2A, %24, %23 and %3F (a boot id stays as it is); RosError for an empty one. Python's
+    // ros.pc_chunk.
+    std::string pc_chunk(std::string_view pc_id);
+    // K, K/_buf_cpu, K/_buf_xblick_shm/<pc_chunk(pc_id)>, K/_buf_xblick_cuda/<pc_chunk(pc_id)> (also of a pattern:
+    // data_pattern's K*). A ring address names a PC: RosError without `pc_id`. A publisher puts its notes on the
+    // address of its own PC (Ros::pc_id), a reader subscribes to the address of its own PC.
+    std::string address_key(const std::string& key, Address address, std::string_view pc_id = {});
     // K/_buf/<gid as 32 lowercase hex digits>: one reader's private address.
     std::string private_address(const std::string& key, const Gid& gid);
 
@@ -506,6 +512,8 @@ namespace xblick::ros
         bool put(std::vector<std::uint8_t>&& payload, const Tail& tail = {});
 
         const std::string& key() const { return entity_.key; }  // K
+        // The key it puts on for `address`: a ring address is that of its own PC (rule 6.1.6).
+        std::string address_key(Address address) const { return ros::address_key(entity_.key, address, pc_id_); }
         const std::string& topic() const { return *entity_.token.topic; }
         const std::string& type_name() const { return *entity_.token.type_name; }
         const Qos& qos() const { return *entity_.token.qos; }
@@ -528,6 +536,7 @@ namespace xblick::ros
         void send(zenoh::Publisher& out, zenoh::Bytes&& payload, std::int64_t seq, const Tail& tail);
         Entity entity_;
         bool buffered_ = false;
+        std::string pc_id_;       // the PC of its ring addresses (Ros::pc_id at its start)
         std::weak_ptr<Ros> ros_;  // enrolled: on the program's node
         std::uint64_t enrolled_ = 0;
         std::int64_t seq_ = 0;

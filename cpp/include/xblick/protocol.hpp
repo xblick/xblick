@@ -10,8 +10,8 @@
 // key K, and a publisher of ours never puts on K itself (volatile endpoints; a transient-local one uses K only):
 //
 //   K/_buf_cpu            the full message (CDR), for every byte reader together (kBufCpu)
-//   K/_buf_xblick_shm     a ring note: where the frame is in a host ring of the PC that the note names (kBufShm)
-//   K/_buf_xblick_cuda    a ring note: where the frame is in a GPU ring (kBufCuda)
+//   K/_buf_xblick_shm/<PC id>   a ring note: where the frame is in a host ring of that PC (kBufShm; ros::pc_chunk)
+//   K/_buf_xblick_cuda/<PC id>  a ring note: where the frame is in a GPU ring of that PC (kBufCuda)
 //   K/_buf/<gid>          for one stock ROS reader with a backend plugin (NVIDIA's CUDA backend; kBuf)
 //
 // A stream "<namespace>/<camera>/<stream>" (e.g. test/camera/color) has these topics below /<stream base>:

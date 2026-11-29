@@ -13,7 +13,8 @@ sample and decode it only when it is read.
 
 On one PC, frames can stay in shared memory instead (a host ring, or a ring in device memory, CUDA virtual memory
 management). The publisher then writes each frame once, however many readers there are, and sends only a ring note
-(msg.ShmImage, msg.CudaImage) on image_raw's addresses ``_buf_xblick_shm`` and ``_buf_xblick_cuda``; the rings are
+(msg.ShmImage, msg.CudaImage) on image_raw's ring addresses of its PC, ``_buf_xblick_shm/<PC id>`` and
+``_buf_xblick_cuda/<PC id>``; the rings are
 the C++ core (xblick._core, cpp/include/xblick/ring.hpp). A frame overwritten before a reader got to it is dropped
 (``stale``), never shown torn.
 
@@ -470,7 +471,7 @@ class CameraPublisher:
             if want["cuda"]:
                 out.put(ros.CUDA_GROUP,
                         self._descriptor(CudaImageMsg, header, cuda_slot[2], cuda_slot[:2]).serialize(), tail)
-                sent.append(ros.cuda_group_key(self._raw.key))
+                sent.append(self._raw.address_of(ros.CUDA_GROUP))
         compressed = encode and want["compressed"]
         private = self._raw.private
         # the GPU link (ros_cuda.py): a frame in the CUDA ring goes as a CUDA descriptor to the stock readers on
@@ -492,7 +493,7 @@ class CameraPublisher:
             if want["shm"]:
                 written = self._write_host(host)
                 out.put(ros.SHM_GROUP, self._descriptor(ShmImage, header, host, written).serialize(), tail)
-                sent.append(ros.shm_group_key(self._raw.key))
+                sent.append(self._raw.address_of(ros.SHM_GROUP))
             if raw:
                 payload = numpy_to_image(host, self.encoding, header).serialize()
                 if self._raw.matched:
@@ -1065,6 +1066,7 @@ class Subscription:
         self._rings = {}  # transport -> (name, reader)
         self._gone: set[str] = set()  # rings of notes that could not be opened (their publisher stopped)
         self._other_pc_said = False
+        self.other_pc_notes = 0  # ring notes that named another PC, dropped (_moved)
         self._latest = _Latest(depth=self.queue_depth)
         self._using: tuple[str, str] | None = None  # (transport, gpu of its CUDA ring) of the reader in use
         self._route = 0  # the readers declared so far (numbers the routes of _Latest)
@@ -1149,8 +1151,8 @@ class Subscription:
             ring = transport in RING_FORMS
 
             def offer(payload, sample):
-                # a note of another PC's ring is dropped before it is kept: kept, it replaced the note of the ring
-                # here (a relay's) of the same frame, and the frame was lost
+                # a note that names another PC is dropped before it is kept: kept, it would replace the note of the
+                # ring here of the same frame, and the frame would be lost
                 if ring and self._other_pc_note(payload, transport):
                     return
                 latest.offer((payload, sample, sample.key, time.time_ns(), transport), route)
@@ -1464,15 +1466,17 @@ class Subscription:
         return self._moved(message, transport)
 
     def _moved(self, message, transport: str) -> bool:
-        """True if the ring note ``message`` is of another PC: the reader drops it as it arrives (spec 6.2.7). The
-        ring addresses are shared by the readers of every PC, so a publisher on another PC whose ring a relay reads
-        sends its notes here too."""
+        """True if the ring note ``message`` names another PC: the reader drops it as it arrives, counts it
+        (``other_pc_notes``) and says it once (spec 6.2.7). The reader subscribes to the ring address of its own PC
+        only, so such a note is no normal case: a publisher that puts a note of another PC on this PC's address."""
         if message.host == self._host:
             return False
-        if not self._other_pc_said and self.requested != AUTO:
+        self.other_pc_notes += 1
+        if not self._other_pc_said:
             self._other_pc_said = True
-            log.info(f"{self.base}: a ring note of PC {str(message.host)[:8]} dropped: the {transport} transport "
-                     f"works on one PC only (use auto or {' or '.join(self.REMOTE)} for a publisher elsewhere)")
+            log.warning(f"{self.base}: a ring note that names PC {str(message.host)[:8]} came on the {transport} "
+                        f"address of this PC ({str(self._host)[:8]}), dropped (and every further one, counted): its "
+                        "publisher puts notes on the address of a PC other than its ring's")
         return True
 
     def _open(self, name: str, transport: str):

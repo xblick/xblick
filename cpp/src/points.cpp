@@ -207,7 +207,7 @@ namespace xblick
 
         static void note(std::vector<std::string>& sent, const ros::Publisher& p, ros::Address a)
         {
-            sent.push_back(ros::address_key(p.key(), a));
+            sent.push_back(p.address_key(a));
         }
 
         template <typename Descriptor>
@@ -708,6 +708,11 @@ namespace xblick
     std::uint64_t PointCloudSubscriber::overwritten() const
     {
         return impl_->subscription.overwritten();
+    }
+
+    std::uint64_t PointCloudSubscriber::other_pc_notes() const
+    {
+        return impl_->subscription.other_pc_notes();
     }
 
     std::uint64_t PointCloudSubscriber::stale() const

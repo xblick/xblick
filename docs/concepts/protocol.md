@@ -165,7 +165,8 @@ These rules decide how the parts work together:
   only complete queryables. Our own queryables are never complete, and our keys never match ROS's keys.
 - A message type with a `uint8[]` field, its own or one of a type it uses, is a buffer type. Image, CompressedImage,
   PointCloud2 and our compressed clouds and rays are buffer types. Our publisher of a buffer type puts the bytes on
-  `<key>/_buf_cpu` and its ring notes on `<key>/_buf_xblick_shm` and `<key>/_buf_xblick_cuda`, never on the key
+  `<key>/_buf_cpu` and its ring notes on `<key>/_buf_xblick_shm/<PC id>` and `<key>/_buf_xblick_cuda/<PC id>` of its
+  own PC, never on the key
   itself. Its token ends in `backends:cpu:;xblick:<PC id>`. Our readers of a buffer type end their token in exactly
   `backends:cpu:`. A byte reader reads the key and `<key>/_buf_cpu`, because a stock publisher uses the key until it
   has seen every reader. A stock reader with another backends part, such as `backends:cuda:`, gets its data on

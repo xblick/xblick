@@ -114,6 +114,9 @@ namespace xblick::detail
         std::size_t depth = 1;
         std::deque<std::shared_ptr<const Item>> queue;
         std::uint64_t duplicates = 0;
+        // ring notes that named another PC, dropped as they came (stream_reader; rule 6.2.7), and said once
+        std::atomic<std::uint64_t> other_pc_notes{0};
+        std::atomic<bool> other_pc_said{false};
         std::optional<std::int64_t> newest_stamp;
         int route = 0;           // the route whose samples are kept
         std::optional<int> old;  // the route moved from, read until the new one delivers
@@ -250,6 +253,7 @@ namespace xblick::detail
         std::string transport_reason() const;
         std::uint64_t received() const;
         std::uint64_t overwritten() const;
+        std::uint64_t other_pc_notes() const { return latest_->other_pc_notes.load(); }  // (Latest's)
         const std::string& base() const { return base_; }
         const std::string& host() const { return host_; }
         const Forms& forms() const { return forms_; }

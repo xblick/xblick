@@ -49,8 +49,8 @@ Lyrical calls a type with a byte array a buffer type. Such a topic has more than
 ```
 K                         the topic's own key. Our publishers never send here.
 K/_buf_cpu                bytes, for all byte readers together
-K/_buf_xblick_shm         ring note, for all of our host ring readers together
-K/_buf_xblick_cuda        ring note, for all of our GPU ring readers together
+K/_buf_xblick_shm/<PC>    ring note, for all of our host ring readers on that PC together
+K/_buf_xblick_cuda/<PC>   ring note, for all of our GPU ring readers on that PC together
 K/_buf/<id of a reader>   private: for one stock ROS reader with a backend plugin
                             (NVIDIA's CUDA backend now, a plugin of ours later)
 ```

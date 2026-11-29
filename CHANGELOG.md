@@ -18,7 +18,7 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 ### Added
 
 - One wire format, Python and C++: every topic is on `rmw_zenoh`'s keys (`<domain>/<topic>/<type>/RIHS01_<hash>`) with ROS's 33 attachment bytes and our JSON object after them, and every program is one ROS node with liveliness tokens for its node, publishers, subscribers and services.
-- Images, compressed images and clouds on Lyrical's buffer addresses: the bytes on `<key>/_buf_cpu`, the ring notes on `<key>/_buf_xblick_shm` and `<key>/_buf_xblick_cuda`, never on the key itself ([Addresses](docs/concepts/addresses.md)); a stock reader with a backend gets them on its private address `<key>/_buf/<gid>`.
+- Images, compressed images and clouds on Lyrical's buffer addresses: the bytes on `<key>/_buf_cpu`, the ring notes on `<key>/_buf_xblick_shm/<PC id>` and `<key>/_buf_xblick_cuda/<PC id>`, never on the key itself ([Addresses](docs/concepts/addresses.md)); a stock reader with a backend gets them on its private address `<key>/_buf/<gid>`.
 - `--ros-domain`, `--ros-node`, `--ros-params-writable` and `--ros-clock` in every command, in every node that opens its session with `open_from_args` and in the C++ programs, also as read-only node parameters; a program prints its node and domain at the start.
 - A queue depth for stream readers: C++ `SubscriberOptions::queue_depth` and `CloudSubscriberOptions::queue_depth`, `xblick-cpp-probe --queue-depth N`, and in Python `ImageSubscriber(queue_depth=N)` and `PointCloudSubscriber(queue_depth=N)` (`ros.stream_qos` and `ros.SampleQueue` beneath). The reader's token states the depth; above 1, `latest(consume)` hands out the queued frames oldest first, each once, and a frame pushed out of the queue counts as overwritten. The default 1 is the newest frame, as before.
 - C++: the type hashes are constants (`ros::type_hashes()`), Python's values for ROS's types and ours; `tests/test_cpp_hashes.py` compares the two tables.
@@ -36,7 +36,7 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 ### Changed
 
 - **Not compatible with 0.5:** programs of 0.5 and 0.6 do not exchange data. Our own keys of 0.5 and the second publication on ROS's keys are gone.
-- Ring notes travel on the addresses `_buf_xblick_shm` and `_buf_xblick_cuda` of the image's and the cloud's topic, shared by the ring readers of every PC; a reader drops a note of another PC. The notes are the types `xblick_msgs/msg/ShmImage`, `CudaImage`, `ShmPointCloud2` and `CudaPointCloud2`; the rings themselves are unchanged.
+- Ring notes travel on the addresses `_buf_xblick_shm/<PC id>` and `_buf_xblick_cuda/<PC id>` of the image's and the cloud's topic, one pair per PC, as the ring keys of 0.5: a publisher sends on those of its own PC and a ring reader listens on those of its own PC; a note that names another PC is dropped, counted (`other_pc_notes`) and said once. The notes are the types `xblick_msgs/msg/ShmImage`, `CudaImage`, `ShmPointCloud2` and `CudaPointCloud2`; the rings themselves are unchanged.
 - Transforms are ROS's global `/tf` and `/tf_static` (transient local); a reader of transforms keeps every transform, as a tf buffer does. Diagnostics are ROS's `/diagnostics`, with the camera or controller in `hardware_id`.
 - A world's clock is `/<world>/clock`; `--ros-clock` also sends it on `/clock`.
 - RVL depth is on `/<base>/image_raw/compressedDepth`; `remote="compressed"` takes it for an RVL stream. A cloud's rays are a transient-local topic. A stream's info record has version 5.

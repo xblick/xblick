@@ -106,7 +106,7 @@ def key_records() -> list[dict]:
     records = []
     for topic, type_name in rows:
         key = ros.data_key(0, topic, type_name, ros.hash_of(type_name))
-        addresses = [ros.address(key, g) for g in ros.ADDRESSES] if "/msg/" in type_name and ros.is_buffer(
+        addresses = [ros.address(key, g, PC_ID) for g in ros.ADDRESSES] if "/msg/" in type_name and ros.is_buffer(
             type_name, ros.STREAM_QOS) and topic != topics.cloud_rays(base) else [key]
         records.append({"case": 3, "key": key, "fields": {"topic": topic, "pattern": ros.data_pattern(
             0, topic, type_name), "addresses": addresses}})

@@ -203,16 +203,25 @@ def test_keys_patterns_and_addresses():
                    "306564f7526c88ea6a4588fb9582527d47")
     pattern = ros.data_pattern(0, "/test/camera/color/image_raw", "sensor_msgs/msg/Image")
     assert pattern == key.rsplit("/", 1)[0] + "/*"
-    assert [ros.address(key, g) for g in ros.ADDRESSES] == [key, key + "/_buf_cpu", key + "/_buf_xblick_shm",
-                                                            key + "/_buf_xblick_cuda"]
-    assert (ros.shm_group_key(key), ros.cuda_group_key(key)) == (key + "/_buf_xblick_shm", key + "/_buf_xblick_cuda")
+    pc = "2f1c6a0e-8d4b-4f57-9c1a-0b3e5d7f9a11"  # a boot id is a key chunk as it is (spec 6.5)
+    assert [ros.address(key, g, pc) for g in ros.ADDRESSES] == [key, key + "/_buf_cpu", key + "/_buf_xblick_shm/" + pc,
+                                                                key + "/_buf_xblick_cuda/" + pc]
+    assert (ros.shm_group_key(key, pc), ros.cuda_group_key(key, pc)) == (key + "/_buf_xblick_shm/" + pc,
+                                                                         key + "/_buf_xblick_cuda/" + pc)
+    assert ros.shm_group_key(key, "a:b/c%d;*$#?") == key + "/_buf_xblick_shm/a%3Ab%2Fc%25d%3B%2A%24%23%3F"
+    for wrong in (lambda: ros.address(key, ros.SHM_GROUP), lambda: ros.shm_group_key(key, ""),
+                  lambda: ros.ring_address(key, ros.CPU_GROUP, pc)):
+        with pytest.raises(ros.RosError):
+            wrong()  # a ring address names one PC; no other address does
     assert ros.buffer_key(key, bytes(range(16))) == key + "/_buf/000102030405060708090a0b0c0d0e0f"
-    for k in (key, key + "/_buf_cpu", key + "/_buf_xblick_shm"):
+    for k in (key, key + "/_buf_cpu", key + "/_buf_xblick_shm/" + pc):
         assert ros.hash_of_key(k) == image
         parts = ros.parse_key(k)
         assert (parts.domain, parts.topic, parts.type_name, parts.type_hash) == (
             0, "/test/camera/color/image_raw", "sensor_msgs/msg/Image", image)
-    assert ros.parse_key(key + "/_buf_xblick_shm").group == ros.SHM_GROUP
+    parts = ros.parse_key(ros.cuda_group_key(key, "a:b/c"))
+    assert (parts.group, parts.pc_id) == (ros.CUDA_GROUP, "a:b/c")
+    assert ros.parse_key(key + "/_buf_cpu").pc_id is None
     assert ros.hash_of_key("xblick/0/test/camera/color/info") is None and ros.parse_key("a/b") is None
     with pytest.raises(ros.RosError, match="at most 247"):
         ros.check_ros_name("/" + "a" * 247)

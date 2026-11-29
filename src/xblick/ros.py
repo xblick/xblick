@@ -13,8 +13,9 @@ Lyrical). Every program is one ROS node. Its payloads are CDR (protocol.md).
   id>/<kind>/<enclave>/<namespace>/<node>/<topic>/<type>/RIHS01_<hash>/<qos>[/<backends>]``, every ``/`` inside a
   name written as ``%`` (spec 4);
 * buffer types (``BUFFER_FIELDS``: a ``uint8[]`` field of their own or of a type they use): a volatile topic of such
-  a type has the addresses ``K/_buf_cpu`` (the bytes), ``K/_buf_xblick_shm`` and ``K/_buf_xblick_cuda`` (our ring
-  notes) and ``K/_buf/<gid>`` (one stock reader with a backend). Our publishers never put on ``K`` itself (spec 6);
+  a type has the addresses ``K/_buf_cpu`` (the bytes), ``K/_buf_xblick_shm/<PC id>`` and ``K/_buf_xblick_cuda/<PC
+  id>`` (our ring notes of one PC, ``ring_address``) and ``K/_buf/<gid>`` (one stock reader with a backend). Our
+  publishers never put on ``K`` itself (spec 6);
 * a transient-local publisher (``/tf_static``, a cloud's rays) is zenoh-ext's AdvancedPublisher with a cache of
   ``depth`` samples, a transient-local reader an AdvancedSubscriber (spec 13.4);
 * a service is a queryable declared ``complete``; a client queries with target ALL_COMPLETE.
@@ -68,8 +69,8 @@ KEEP_LAST, KEEP_ALL = 1, 2
 # the addresses below a buffer type's key K (spec 6)
 KEY = ""                        # K itself: a full message; our publishers never put there
 CPU_GROUP = _protocol.BUF_CPU       # K/_buf_cpu: the bytes, for every byte reader
-SHM_GROUP = _protocol.BUF_SHM       # K/_buf_xblick_shm: our host ring notes, for our host ring readers of every PC
-CUDA_GROUP = _protocol.BUF_CUDA     # K/_buf_xblick_cuda: our GPU ring notes
+SHM_GROUP = _protocol.BUF_SHM       # K/_buf_xblick_shm/<PC id>: our host ring notes, for the readers of that PC
+CUDA_GROUP = _protocol.BUF_CUDA     # K/_buf_xblick_cuda/<PC id>: our GPU ring notes, for the readers of that PC
 BUFFER_GROUP = _protocol.BUF        # K/_buf/<gid>: one stock reader with a backend
 ADDRESSES = (KEY, CPU_GROUP, SHM_GROUP, CUDA_GROUP)
 
@@ -199,19 +200,25 @@ def data_pattern(domain: int, name: str, type_name: str) -> str:
     return data_key(domain, name, type_name, "*")
 
 
-def address(key: str, group: str) -> str:
-    """The address ``group`` (KEY, CPU_GROUP, SHM_GROUP, CUDA_GROUP) below a key or key expression (spec 6)."""
+def address(key: str, group: str, pc_id: str | None = None) -> str:
+    """The address ``group`` (KEY, CPU_GROUP, SHM_GROUP, CUDA_GROUP) below a key or key expression (spec 6); a ring
+    address names the PC ``pc_id`` (``ring_address``), which it needs."""
+    if group in RING_GROUPS:
+        if pc_id is None:
+            raise RosError(f"the ring address {group} names a PC: give its pc_id")
+        return ring_address(key, group, pc_id)
     return f"{key}/{group}" if group else key
 
 
 def address_pattern(session, topic: str, type_name: str, group: str | None = None) -> str:
     """The key expression of a topic's address on the session's domain, every type hash (``*``), for a plain Zenoh
-    subscriber (a tool, a test): ``group`` (CPU_GROUP, SHM_GROUP, CUDA_GROUP, KEY), or None for the address of the
-    bytes from our publishers (``K/_buf_cpu`` for a buffer type, else ``K``; spec 6)."""
-    pattern = data_pattern(of(session).domain, topic, type_name)
+    subscriber (a tool, a test): ``group`` (CPU_GROUP, SHM_GROUP, CUDA_GROUP, KEY; a ring address of this PC), or
+    None for the address of the bytes from our publishers (``K/_buf_cpu`` for a buffer type, else ``K``; spec 6)."""
+    taking_part = of(session)
+    pattern = data_pattern(taking_part.domain, topic, type_name)
     if group is None:
         group = CPU_GROUP if is_buffer(type_name, STREAM_QOS) else KEY
-    return address(pattern, group)
+    return address(pattern, group, taking_part.pc_id)
 
 
 def cpu_group_key(key: str) -> str:
@@ -219,14 +226,46 @@ def cpu_group_key(key: str) -> str:
     return address(key, CPU_GROUP)
 
 
-def shm_group_key(key: str) -> str:
-    """``K/_buf_xblick_shm``: our host ring notes."""
-    return address(key, SHM_GROUP)
+RING_GROUPS = (SHM_GROUP, CUDA_GROUP)
+# a PC id as a key chunk (spec 6.5): rule 4.8's escapes, and Zenoh's special characters of a chunk; % first
+_CHUNK_ESCAPES = (("%", "%25"), (";", "%3B"), (":", "%3A"), ("/", "%2F"), ("*", "%2A"), ("$", "%24"), ("#", "%23"),
+                  ("?", "%3F"))
 
 
-def cuda_group_key(key: str) -> str:
-    """``K/_buf_xblick_cuda``: our GPU ring notes."""
-    return address(key, CUDA_GROUP)
+def pc_chunk(pc_id: str) -> str:
+    """A PC id as one key chunk of a ring address (spec 6.5): ``%``, ``;``, ``:``, ``/``, ``*``, ``$``, ``#`` and
+    ``?`` written as ``%25``, ``%3B``, ``%3A``, ``%2F``, ``%2A``, ``%24``, ``%23`` and ``%3F``; a boot id stays as it
+    is. RosError for an empty one."""
+    if not pc_id:
+        raise RosError("a ring address needs a PC id, not an empty one")
+    for raw, escaped in _CHUNK_ESCAPES:
+        pc_id = pc_id.replace(raw, escaped)
+    return pc_id
+
+
+def pc_of_chunk(chunk: str) -> str:
+    for raw, escaped in reversed(_CHUNK_ESCAPES):
+        chunk = chunk.replace(escaped, raw)
+    return chunk
+
+
+def ring_address(key: str, group: str, pc_id: str) -> str:
+    """The ring address ``group`` (SHM_GROUP, CUDA_GROUP) of the PC ``pc_id`` below a key or key expression:
+    ``K/_buf_xblick_shm/<PC id>``, ``K/_buf_xblick_cuda/<PC id>`` (spec 6.6). A publisher puts its notes on the
+    address of its own PC, a reader subscribes to the address of its own PC."""
+    if group not in RING_GROUPS:
+        raise RosError(f"{group!r} is no ring address ({', '.join(RING_GROUPS)})")
+    return f"{key}/{group}/{pc_chunk(pc_id)}"
+
+
+def shm_group_key(key: str, pc_id: str) -> str:
+    """``K/_buf_xblick_shm/<PC id>``: our host ring notes of that PC."""
+    return ring_address(key, SHM_GROUP, pc_id)
+
+
+def cuda_group_key(key: str, pc_id: str) -> str:
+    """``K/_buf_xblick_cuda/<PC id>``: our GPU ring notes of that PC."""
+    return ring_address(key, CUDA_GROUP, pc_id)
 
 
 def buffer_key(key: str, gid_: bytes) -> str:
@@ -253,10 +292,12 @@ class KeyParts:
     type_name: str
     type_hash: str
     group: str  # KEY, CPU_GROUP, SHM_GROUP, CUDA_GROUP, or "_buf/<gid>"
+    pc_id: str | None = None  # the PC of a ring address (SHM_GROUP, CUDA_GROUP), unescaped
 
 
 def parse_key(key: str) -> KeyParts | None:
-    """The parts of a key ``<domain>/<topic>/<DDS type>/<hash>[/<address>]`` (spec 3, 6); None for another key."""
+    """The parts of a key ``<domain>/<topic>/<DDS type>/<hash>[/<address>]`` (spec 3, 6); None for another key. A
+    ring address's PC id is ``pc_id``, its group SHM_GROUP or CUDA_GROUP."""
     parts = str(key).split("/")
     at = next((i for i, part in enumerate(parts) if "::" in part), None)
     if at is None or at < 2 or not parts[0].isdigit() or len(parts) < at + 2:
@@ -265,7 +306,11 @@ def parse_key(key: str) -> KeyParts | None:
         type_name = type_of_dds(parts[at])
     except RosError:
         return None
-    return KeyParts(int(parts[0]), "/" + "/".join(parts[1:at]), type_name, parts[at + 1], "/".join(parts[at + 2:]))
+    rest = parts[at + 2:]
+    pc_id = None
+    if len(rest) == 2 and rest[0] in RING_GROUPS:
+        rest, pc_id = rest[:1], pc_of_chunk(rest[1])
+    return KeyParts(int(parts[0]), "/" + "/".join(parts[1:at]), type_name, parts[at + 1], "/".join(rest), pc_id)
 
 
 def mangle(name: str) -> str:
@@ -693,6 +738,31 @@ def hash_of(type_name: str) -> str:
         return TYPE_HASHES[type_name]
     except KeyError:
         raise RosError(f"{type_name}: no type hash known for it (ros.TYPE_HASHES)") from None
+
+
+def add_message_type(type_name: str, lookup: Callable[[str], str]):
+    """Makes a message type that TYPE_HASHES lacks known for this process (a channel of another program's recording
+    that ``xblick play`` plays, from the definitions in its MCAP schema): its hash ``message_hash`` over ``lookup``
+    and its buffer status (an unbounded ``uint8[]`` field of its own or of a type it uses, spec 6.1) from the same
+    definitions. RosError for a definition it cannot read, or for a type that is known with another hash."""
+    dds_type(type_name)
+    found = message_hash(type_name, lookup)
+    known = TYPE_HASHES.get(type_name)
+    if known is not None and known != found:
+        raise RosError(f"{type_name}: its definition gives the hash {found}, this program knows it as {known}")
+    seen, queue, buffer = set(), [type_name], False
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for field in parse_fields(lookup(name), name.split("/")[0]):
+            kind = field["type"]
+            buffer = buffer or kind["type_id"] == _PRIMITIVE_IDS["uint8"] + _UNBOUNDED_SEQUENCE
+            if kind["nested_type_name"]:
+                queue.append(kind["nested_type_name"])
+    TYPE_HASHES.setdefault(type_name, found)
+    BUFFER_FIELDS.setdefault(type_name, buffer)
 
 
 # rosidl's type ids (type_description_interfaces/msg/FieldType.msg); a .msg's char is uint8, byte is octet
@@ -1439,7 +1509,8 @@ class RosNode:
                 self._entities.remove(entity)
 
     def publisher(self, topic: str, type_name: str, qos: Qos = STREAM_QOS, rings: tuple = ()) -> RosPublisher:
-        """A publisher of ``topic``; ``rings``: the ring addresses it puts notes on (SHM_GROUP, CUDA_GROUP). The
+        """A publisher of ``topic``; ``rings``: the ring addresses it puts notes on (SHM_GROUP, CUDA_GROUP), those of
+        this PC. The
         session's ``--ros-clock`` topic gets a second publisher on ROS's ``/clock`` (``RosPublisher.twin``)."""
         publisher = self._add(RosPublisher(self, topic, type_name, qos, rings))
         if self.ros.clock is not None and topic == self.ros.clock:
@@ -1598,6 +1669,7 @@ class RosPublisher(_Entity):
 
     def __init__(self, node: RosNode, topic: str, type_name: str, qos: Qos = STREAM_QOS, rings: tuple = ()):
         super().__init__(node, PUBLISHER, topic, type_name, qos)
+        self.pc_id = node.ros.pc_id  # the PC of its ring addresses, as at its start
         self.check = None  # called with each payload before it goes out (the transforms' parents: Ros.check_tf)
         self.twin: RosPublisher | None = None
         self._seq = itertools.count(1)
@@ -1618,9 +1690,10 @@ class RosPublisher(_Entity):
         else:
             self._outs = {self.bytes_group: self._raw.declare_publisher(address(self.key, self.bytes_group), **options)}
             for group in rings:
+                # the ring address of this PC only: the publisher sees the ring readers of its PC only (spec 6.1.6);
                 # a camera never waits for a slow ring reader (spec 13.3.4)
                 self._outs[group] = self._raw.declare_publisher(
-                    address(self.key, group), reliability=_reliability(qos),
+                    self.address_of(group), reliability=_reliability(qos),
                     congestion_control=zenoh.CongestionControl.DROP)
             self._declared = self._outs[self.bytes_group]
         self._private: dict[bytes, object] = {}  # gid -> its private address's publisher
@@ -1695,6 +1768,10 @@ class RosPublisher(_Entity):
         """``matched``, or a reader on a private address (``private``): the bytes have somebody to go to."""
         return self.matched or bool(self._private)
 
+    def address_of(self, group: str) -> str:
+        """The key it puts on for the address ``group``: a ring address is that of its own PC (spec 6.6)."""
+        return address(self.key, group, self.pc_id)
+
     def matches(self, group: str) -> bool:
         if self.qos.durability == TRANSIENT_LOCAL:
             return True
@@ -1753,9 +1830,9 @@ class RosSubscriber(_Entity):
     strict, and a sample on it without our part of the attachment is refused (``accepts_plain_command``). A sample
     without ROS's attachment is dropped with one warning line per topic.
 
-    ``form``: ``bytes`` (``K*``, and ``K*/_buf_cpu`` for a buffer type), ``shm`` or ``cuda`` (``K*/_buf_xblick_shm``,
-    ``K*/_buf_xblick_cuda`` only). Transient local: zenoh-ext's AdvancedSubscriber on the exact key, which asks
-    publishers it detects for their cache. ``daemon``: the samples in a daemon thread of its own (a subscription the
+    ``form``: ``bytes`` (``K*``, and ``K*/_buf_cpu`` for a buffer type), ``shm`` or ``cuda``
+    (``K*/_buf_xblick_shm/<PC id>``, ``K*/_buf_xblick_cuda/<PC id>`` only, of this PC). Transient local: zenoh-ext's
+    AdvancedSubscriber on the exact key, which asks publishers it detects for their cache. ``daemon``: the samples in a daemon thread of its own (a subscription the
     program did not ask for: zenoh-python's callback thread is no daemon and would keep a program alive that ends
     without closing its session). ``on_refused(reason)``: called for each command refused (for its attachment, or
     from a publisher of another type hash); ``refused`` counts them.
@@ -1800,8 +1877,9 @@ class RosSubscriber(_Entity):
         else:
             groups = {"bytes": [KEY] + ([CPU_GROUP] if buffer and cuda_device is None else []),
                       "shm": [SHM_GROUP], "cuda": [CUDA_GROUP]}[form]
-            for group in groups:
-                self._subscribers.append(self._raw.declare_subscriber(address(self._pattern, group), handler))
+            for group in groups:  # a ring address of this PC only (spec 6.2.3)
+                self._subscribers.append(self._raw.declare_subscriber(
+                    address(self._pattern, group, node.ros.pc_id), handler))
         if daemon:
             self._subscribers = [_Polled(d, self._on_sample, f"ros {topic}") for d in self._subscribers]
         self._declared = None

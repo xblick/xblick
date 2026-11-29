@@ -271,35 +271,49 @@ namespace xblick::detail
                 },
                 *cuda_device, publishers, qos, strict);
         }
-        // a ring note of another PC is dropped as it comes (rule 6.2.7), before it takes the place of this PC's note of
-        // the same frame: the source of a relay on another PC writes its ring too while this reader subscribes
+        // A ring note that names another PC is dropped as it comes (rule 6.2.7), before it takes the place of this PC's
+        // note of the same frame; counted (Latest::other_pc_notes) and said once. The reader subscribes to the ring
+        // address of its own PC only, so it is no normal case: a publisher that puts such a note on this PC's address.
         const bool image = std::string(type.name) == std::string(p::kImageType.name);
         // (a note that does not decode goes on: its frame's decoding says so, as for every other sample)
-        const auto other_pc = [reads, image, host = host_id()](const std::vector<std::uint8_t>& payload) {
+        const auto other_pc = [reads, image, host = host_id()](const std::vector<std::uint8_t>& payload)
+            -> std::optional<std::string> {
             try
             {
+                std::string named;
                 switch (reads)
                 {
                     case ros::Reads::Shm:
-                        return (image ? ShmImage::deserialize(payload).host
-                                      : ShmPointCloud2::deserialize(payload).host) != host;
+                        named = image ? ShmImage::deserialize(payload).host : ShmPointCloud2::deserialize(payload).host;
+                        break;
                     case ros::Reads::Cuda:
-                        return (image ? CudaImage::deserialize(payload).host
-                                      : CudaPointCloud2::deserialize(payload).host) != host;
-                    default: return false;
+                        named = image ? CudaImage::deserialize(payload).host
+                                      : CudaPointCloud2::deserialize(payload).host;
+                        break;
+                    default: return std::nullopt;
                 }
+                return named != host ? std::optional<std::string>(named) : std::nullopt;
             }
             catch (const std::exception&)
             {
-                return false;
+                return std::nullopt;
             }
         };
         return std::make_unique<ros::Subscriber>(
             session, *part, part->node(), topic, std::string(type.name),
-            [latest, route, transport, reader_hash, other_pc](std::vector<std::uint8_t>&& payload,
-                                                              const ros::Received& r) {
-                if (other_pc(payload))
+            [latest, route, transport, reader_hash, other_pc, topic](std::vector<std::uint8_t>&& payload,
+                                                                     const ros::Received& r) {
+                if (const std::optional<std::string> named = other_pc(payload))
                 {
+                    ++latest->other_pc_notes;
+                    if (not latest->other_pc_said.exchange(true))
+                    {
+                        std::fprintf(stderr,
+                                     "%s: a ring note that names PC %.8s came on the %s address of this PC (%.8s), "
+                                     "dropped (and every further one, counted): its publisher puts notes on the "
+                                     "address of a PC other than its ring's\n",
+                                     topic.c_str(), named->c_str(), to_string(transport), host_id().c_str());
+                    }
                     return;
                 }
                 auto made = item_of(std::move(payload), r, transport);

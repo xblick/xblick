@@ -162,6 +162,11 @@ if not frame.is_valid():        # the publisher replaced the slot meanwhile
 The frame is a view into the ring. Check `is_valid()` after your work. [Rings](../concepts/rings.md) explains when
 this is worth it.
 
+A ring reader listens on the ring address of its own PC only ([Addresses](../concepts/addresses.md)), so `shm` and
+`cuda` read only publishers on the reader's PC. `other_pc_notes` counts the ring notes that named another PC and were
+dropped. A count above 0 points to a publisher that puts its notes on the wrong address. The reader writes one
+warning line for the first.
+
 ## Keep frames on the GPU
 
 ```python

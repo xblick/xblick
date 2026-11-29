@@ -1,5 +1,6 @@
 """Publisher and subscriber over real Zenoh sessions (two peers on localhost)."""
 
+import logging
 import socket
 import struct
 import threading
@@ -480,24 +481,47 @@ def test_a_queue_depth_hands_out_the_newest_frames_oldest_first(sessions, transp
         p.close()
 
 
-def test_a_ring_reader_drops_the_notes_of_another_pc(sessions, monkeypatch):  # noqa: F811
-    """The ring addresses name no PC (spec 6.6): a publisher on another PC and one here both send their notes to a
-    reader here, which drops those of the other PC as they arrive (6.2.7) and gets only the frames of the ring
-    here; a note of the other PC also does not push out the frame here that came before it."""
+def test_a_ring_reader_sees_only_the_rings_of_its_pc(sessions, monkeypatch, caplog):  # noqa: F811
+    """The ring addresses name the PC (spec 6.6): a publisher on another PC sees no ring reader here, so it writes no
+    ring and sends no note, while one here does. A note that names another PC on this PC's address (no normal case,
+    a publisher that writes it wrongly) is dropped as it arrives (6.2.7), counted and said once, and does not push
+    out the frame here that came before it."""
     a, b = sessions
     far = _publisher_on_another_host(a, monkeypatch)
     near = CameraPublisher(a, BASE, encoding="rgb8", frame_id="cam", source="near")
     sub = ImageSubscriber(b, BASE, transport="shm")
-    wait_until(lambda: near.subscribed and far.subscribed)
-    for i in range(1, 6):
-        assert far.publish(pattern(i), stamp_ns=i) == [ros.shm_group_key(far._raw.key)]  # one note address
-    assert sub.latest(timeout=0.5) is None and sub.received == 0  # all five dropped
-    for i in range(6, 11):
-        assert near.publish(pattern(i), stamp_ns=i) == [ros.shm_group_key(near._raw.key)]
-        assert far.publish(pattern(i + 100), stamp_ns=i + 100) == [ros.shm_group_key(far._raw.key)]
+    wait_until(lambda: near.subscribed)
+    here = ros.of(a).pc_id
+    assert far._raw.address_of(ros.SHM_GROUP) == ros.shm_group_key(far._raw.key, OTHER_HOST)
+    assert near._raw.address_of(ros.SHM_GROUP) == ros.shm_group_key(near._raw.key, here)
+    time.sleep(0.3)
+    assert not far.subscribed and far.publish(pattern(1), stamp_ns=1) == []  # no reader on its PC: no ring
+    for i in range(2, 6):
+        assert near.publish(pattern(i), stamp_ns=i) == [ros.shm_group_key(near._raw.key, here)]
         frame = sub.latest(timeout=5.0)
         assert frame is not None and frame.source == "near" and frame.stamp_ns == i, (i, frame)
-        assert frame.key.endswith("/" + ros.SHM_GROUP)
+        assert ros.parse_key(frame.key).group == ros.SHM_GROUP and ros.parse_key(frame.key).pc_id == here
+    # the defence: notes that name another PC, put on this PC's address
+    original = near._descriptor
+
+    def foreign(kind, header, image, written):
+        note = original(kind, header, image, written)
+        note.host = OTHER_HOST
+        return note
+
+    with caplog.at_level(logging.WARNING, logger="xblick"):
+        near.publish(pattern(6), stamp_ns=6)
+        wait_until(lambda: sub.received == 5)  # frame 6 kept, not taken yet
+        near._descriptor = foreign
+        for i in range(7, 10):
+            near.publish(pattern(i), stamp_ns=i)
+        wait_until(lambda: sub.other_pc_notes == 3)
+        near._descriptor = original
+        assert sub.latest(timeout=1.0).stamp_ns == 6  # not replaced by a dropped note
+        near.publish(pattern(10), stamp_ns=10)
+        assert sub.latest(timeout=5.0).stamp_ns == 10
+    said = [r.getMessage() for r in caplog.records if "names PC" in r.getMessage()]
+    assert len(said) == 1 and OTHER_HOST[:8] in said[0], said
     for p in (sub, far, near):
         p.close()
 
@@ -525,7 +549,7 @@ def test_auto_moves_to_a_ring_that_appears_and_back(sessions, monkeypatch, lag):
                 relay.publish(pattern(stamp - lag), stamp_ns=stamp - lag)
         frame = sub.latest(timeout=0.5)  # one frame published, one read: the store keeps only the newest
         if frame is not None:
-            got.append((frame.stamp_ns, "ring" if frame.key.endswith("/" + ros.SHM_GROUP) else "network"))
+            got.append((frame.stamp_ns, "ring" if ros.parse_key(frame.key).group == ros.SHM_GROUP else "network"))
             np.testing.assert_array_equal(frame.image, pattern(frame.stamp_ns))
         if relay is None and relay_since is None and len(got) >= 30:
             # without a compressed form, as a relay: only the source sends on that key
@@ -535,6 +559,8 @@ def test_auto_moves_to_a_ring_that_appears_and_back(sessions, monkeypatch, lag):
             relay.close()
             relay, relay_until = None, stamp
     assert relay_until is not None, f"never read the ring: {sub.describe()}"
+    # the ring addresses name the PC (spec 6.6): the source on the other PC saw no ring reader of its PC
+    assert source._host_ring is None and sub.other_pc_notes == 0
     stamps = [s for s, _ in got]
     assert stamps == sorted(set(stamps)), "a frame twice, or out of order"
     routes = [how for i, (_, how) in enumerate(got) if i == 0 or got[i - 1][1] != how]

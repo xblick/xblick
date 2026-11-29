@@ -61,14 +61,16 @@ An image, a compressed image or a point cloud travels on [addresses](../concepts
 | --- | --- | --- |
 | raw image bytes | `<base>/image_raw` | `K(/<base>/image_raw)/_buf_cpu` |
 | compressed image | `<base>/image_raw/compressed` | `K(/<base>/image_raw/compressed)/_buf_cpu`, or `.../compressedDepth` for RVL |
-| host ring note | `<base>/image_raw/shm/<host>` | `K(/<base>/image_raw)/_buf_xblick_shm`, shared by the ring readers of every PC |
-| CUDA ring note | `<base>/image_raw/cuda/<host>/<gpu>` | `K(/<base>/image_raw)/_buf_xblick_cuda`, shared by the ring readers of every PC |
-| cloud, its rings | `<base>/cloud`, `<base>/cloud/shm/<host>`, `<base>/cloud/cuda/<host>/<gpu>` | `K(/<base>/cloud)/_buf_cpu`, `/_buf_xblick_shm`, `/_buf_xblick_cuda` |
+| host ring note | `<base>/image_raw/shm/<host>` | `K(/<base>/image_raw)/_buf_xblick_shm/<PC id>`, for the ring readers on that PC |
+| CUDA ring note | `<base>/image_raw/cuda/<host>/<gpu>` | `K(/<base>/image_raw)/_buf_xblick_cuda/<PC id>`, for the ring readers on that PC |
+| cloud, its rings | `<base>/cloud`, `<base>/cloud/shm/<host>`, `<base>/cloud/cuda/<host>/<gpu>` | `K(/<base>/cloud)/_buf_cpu`, `/_buf_xblick_shm/<PC id>`, `/_buf_xblick_cuda/<PC id>` |
 | rays of a cloud | the queryable `<base>/cloud/rays` | the transient-local topic `/<base>/cloud/rays`, on `K` |
 
-A ring note names its PC and its GPU. A reader drops a note of another PC. The rings in `/dev/shm` and their layouts
-stay as they were. The notes are the descriptors of 0.5 as the types `xblick_msgs/msg/ShmImage`, `CudaImage`,
-`ShmPointCloud2` and `CudaPointCloud2`.
+As in 0.5, the ring addresses name the PC: a publisher sends its notes on the addresses of its own PC, and a ring
+reader listens on those of its own PC. The PC id is the boot id, written into the key as it is. A ring note names its
+PC and its GPU. A reader drops a note that names another PC and writes one warning line. The rings in `/dev/shm` and
+their layouts stay as they were. The notes are the descriptors of 0.5 as the types `xblick_msgs/msg/ShmImage`,
+`CudaImage`, `ShmPointCloud2` and `CudaPointCloud2`.
 
 A plain Zenoh subscriber without a token, such as `z_sub` or a script of your own, gets nothing on `K`. For images
 and clouds it listens on `<key>/_buf_cpu`, or on `<key>/**`, which also gets the ring notes and makes the publisher

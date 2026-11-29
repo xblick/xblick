@@ -449,3 +449,32 @@ def test_auto_can_be_told_to_take_raw_from_another_host(sessions, monkeypatch):
     finally:
         sub.close()
         pub.close()
+
+
+def test_a_cloud_ring_reader_sees_only_the_rings_of_its_pc(sessions, monkeypatch):
+    """Spec 6.4 for clouds: a publisher on another PC sees no ring reader here and writes no ring; one here does, on
+    the ring address of this PC. A note that names another PC on this PC's address is dropped and counted (6.2.7)."""
+    a, b = sessions
+    with monkeypatch.context() as patched:
+        patched.setattr(_core, "host_id", lambda: OTHER_HOST)
+        patched.setattr(ros.of(a), "pc_id", OTHER_HOST)
+        far = PointCloudPublisher(a, "t/c4/points", fields=XYZRGB[0], point_step=16, frame_id="depth")
+    near = PointCloudPublisher(a, "t/c4/points", fields=XYZRGB[0], point_step=16, frame_id="depth", source="near")
+    sub = PointCloudSubscriber(b, "t/c4/points", "shm")
+    try:
+        got = publish_until(near, cloud(4), sub)
+        same(got.points, cloud(4))
+        parts = ros.parse_key(got.key)
+        assert (parts.group, parts.pc_id) == (ros.SHM_GROUP, ros.of(b).pc_id)
+        assert not far.subscribed and far.publish(cloud(5)) == [] and far._host_ring is None
+        with monkeypatch.context() as patched:  # the defence: near's notes name another PC
+            patched.setattr(near, "_host", OTHER_HOST)
+            sent = near.publish(cloud(6))
+        assert sent == [ros.shm_group_key(near._raw.key, ros.of(a).pc_id)], sent
+        end = time.monotonic() + 5
+        while sub.other_pc_notes < 1 and time.monotonic() < end:
+            time.sleep(0.02)
+        assert sub.other_pc_notes == 1 and sub.latest(timeout=0.3) is None
+    finally:
+        for p in (sub, far, near):
+            p.close()

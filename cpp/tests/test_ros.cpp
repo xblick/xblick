@@ -384,9 +384,10 @@ namespace
             check(seen->samples.size() == 4 and seen->samples[0].second == 1 and seen->samples[1].second == 1 and
                       seen->samples[2].second == 2 and seen->samples[3].second == 2,
                   "one sequence number per message on both addresses, from 1 (rule 5.1.7)");
-            check(seen->samples.size() == 4 and seen->samples[0].first == k + "/_buf_xblick_shm" and
+            check(seen->samples.size() == 4 and
+                      seen->samples[0].first == k + "/_buf_xblick_shm/" + ros::pc_chunk(part.pc_id()) and
                       seen->samples[1].first == k + "/_buf_cpu",
-                  "the ring note's and the bytes' addresses");
+                  "the ring note's address of this PC (rule 6.6) and the bytes' address");
             check(seen->tails.size() == 4 and ros::tail_is_ours(seen->tails[0]) and seen->tails[1].empty(),
                   "the tail where given");
         }
@@ -696,10 +697,12 @@ int main()
     }
     const std::string k = "77/x/sensor_msgs::msg::dds_::Image_/RIHS01_0";
     check(ros::address_key(k, ros::Address::Cpu) == k + "/_buf_cpu" and
-              ros::address_key(k, ros::Address::Shm) == k + "/_buf_xblick_shm" and
-              ros::address_key(k, ros::Address::Cuda) == k + "/_buf_xblick_cuda" and
+              ros::address_key(k, ros::Address::Shm, "pc:1/a") == k + "/_buf_xblick_shm/pc%3A1%2Fa" and
+              ros::address_key(k, ros::Address::Cuda, "b00t-1d") == k + "/_buf_xblick_cuda/b00t-1d" and
               ros::address_key(k, ros::Address::Key) == k,
-          "the addresses (rule 6)");
+          "the addresses (rule 6), the ring addresses of one PC (rule 6.6)");
+    refused([&k] { ros::address_key(k, ros::Address::Shm); }, "a ring address without a PC id");
+    check(ros::pc_chunk("%;:/*$#?") == "%25%3B%3A%2F%2A%24%23%3F", "a PC id as a key chunk");
     ros::Gid g{};
     g[0] = 0x3d;
     g[15] = 0x81;

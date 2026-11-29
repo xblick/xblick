@@ -286,7 +286,7 @@ class PointCloudPublisher:
                                           device_uuid=self._cuda_ring.device_uuid, slot=cuda_slot[0],
                                           seq=cuda_slot[1])
                 out.put(ros.CUDA_GROUP, message.serialize(), tail)
-                sent.append(ros.cuda_group_key(self._raw.key))
+                sent.append(self._raw.address_of(ros.CUDA_GROUP))
         if want["raw"] or want["shm"] or want["compressed"]:
             host = array
             if gpu:  # one download for both host forms
@@ -299,7 +299,7 @@ class PointCloudPublisher:
                 slot, seq = self._host_ring.write(host)
                 message = ShmPointCloud2(**fields, segment=self._host_ring.name, slot=slot, seq=seq)
                 out.put(ros.SHM_GROUP, message.serialize(), tail)
-                sent.append(ros.shm_group_key(self._raw.key))
+                sent.append(self._raw.address_of(ros.SHM_GROUP))
             if want["raw"]:
                 payload = PointCloud2(header=header, height=height, width=width, fields=self.fields,
                                       point_step=self.point_step, row_step=width * self.point_step, data=host,

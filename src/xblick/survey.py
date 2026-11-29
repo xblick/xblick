@@ -170,7 +170,8 @@ class TrafficMeter:
 
 
 # where key_name finds a ring note's or a private address's name: the address below the topic's key
-_NAME_SUFFIXES = {"/shm": ros.SHM_GROUP, "/cuda": ros.CUDA_GROUP, "/private": f"{ros.BUFFER_GROUP}/*"}
+# (a ring address of every PC: K/_buf_xblick_shm/<PC id>)
+_NAME_SUFFIXES = {"/shm": f"{ros.SHM_GROUP}/*", "/cuda": f"{ros.CUDA_GROUP}/*", "/private": f"{ros.BUFFER_GROUP}/*"}
 
 
 def prefix_exprs(domain: int, prefix: str = "") -> list[str]:

@@ -68,8 +68,11 @@ Both kinds use the same slots, counters and notes. [Frames on the GPU](gpu-frame
 different for the CUDA ring.
 
 A ring exists on one host. Its notes travel on an [address](addresses.md) below the key of the stream's
-`image_raw` or `cloud`, which the ring readers of every PC share. Each note names the PC id of its ring, and a reader
-drops a note of another PC. A stock ROS reader never listens on that address. The note is the message
+`image_raw` or `cloud` that ends in the PC id of the ring's PC: `_buf_xblick_shm/<PC id>` or
+`_buf_xblick_cuda/<PC id>`. A ring reader listens on the address of its own PC only, so a publisher writes its ring
+only while a reader on its PC wants it. Each note also names the PC id of its ring. A reader drops a note that names
+another PC, counts it (`other_pc_notes`) and writes one warning line; only a publisher that puts its notes on the
+wrong address sends one. A stock ROS reader never listens on these addresses. The note is the message
 `xblick_msgs/msg/ShmImage` or `CudaImage`, and for a cloud `ShmPointCloud2` or `CudaPointCloud2`.
 
 ## Copy or view

@@ -447,7 +447,7 @@ namespace xblick
 
         static void note(std::vector<std::string>& sent, const ros::Publisher& p, ros::Address a)
         {
-            sent.push_back(ros::address_key(p.key(), a));
+            sent.push_back(p.address_key(a));
         }
 
         void check_jpeg(std::span<const std::uint8_t> jpeg) const
@@ -1746,6 +1746,11 @@ namespace xblick
     std::uint64_t ImageSubscriber::overwritten() const
     {
         return impl_->subscription.overwritten();
+    }
+
+    std::uint64_t ImageSubscriber::other_pc_notes() const
+    {
+        return impl_->subscription.other_pc_notes();
     }
 
     std::uint64_t ImageSubscriber::stale() const

@@ -810,6 +810,8 @@ def test_cpp_auto_moves_to_a_ring_that_appears_and_back(monkeypatch, lag):
                     relay = None
             time.sleep(1 / 30)
         out, err = proc.communicate(timeout=10)
+        # the ring addresses name the PC (spec 6.6): the source on the other PC saw no ring reader of its PC
+        assert source._host_ring is None, "the source on another PC wrote its ring"
     finally:
         if relay is not None:
             relay.close()

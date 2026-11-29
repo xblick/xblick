@@ -266,14 +266,46 @@ namespace xblick::ros
         return "?";
     }
 
-    std::string address_key(const std::string& key, Address address)
+    std::string pc_chunk(std::string_view pc_id)
     {
+        if (pc_id.empty())
+        {
+            throw RosError("a ring address needs a PC id, not an empty one");
+        }
+        std::string out;
+        for (const char c : pc_id)
+        {
+            switch (c)
+            {
+                case '%': out += "%25"; break;
+                case ';': out += "%3B"; break;
+                case ':': out += "%3A"; break;
+                case '/': out += "%2F"; break;
+                case '*': out += "%2A"; break;
+                case '$': out += "%24"; break;
+                case '#': out += "%23"; break;
+                case '?': out += "%3F"; break;
+                default: out += c;
+            }
+        }
+        return out;
+    }
+
+    std::string address_key(const std::string& key, Address address, std::string_view pc_id)
+    {
+        const auto ring = [&](std::string_view group) {
+            if (pc_id.empty())
+            {
+                throw RosError("the ring address " + std::string(group) + " names a PC: give its PC id");
+            }
+            return key + "/" + std::string(group) + "/" + pc_chunk(pc_id);
+        };
         switch (address)
         {
             case Address::Key: return key;
             case Address::Cpu: return key + "/" + std::string(protocol::kBufCpu);
-            case Address::Shm: return key + "/" + std::string(protocol::kBufShm);
-            case Address::Cuda: return key + "/" + std::string(protocol::kBufCuda);
+            case Address::Shm: return ring(protocol::kBufShm);
+            case Address::Cuda: return ring(protocol::kBufCuda);
         }
         throw std::logic_error("no such address");
     }
@@ -1406,7 +1438,8 @@ namespace xblick::ros
 
     Publisher::Publisher(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
                          const std::string& type_name, const Qos& qos, Addresses addresses)
-        : entity_(ros, node, kPublisher, topic, type_name, qos, ros.next_id()), buffered_(ros::buffered(type_name, qos))
+        : entity_(ros, node, kPublisher, topic, type_name, qos, ros.next_id()),
+          buffered_(ros::buffered(type_name, qos)), pc_id_(ros.pc_id())
     {
         const auto declare = [&](const std::string& key) {
             zenoh::Session::PublisherOptions options;
@@ -1421,15 +1454,16 @@ namespace xblick::ros
         {
             if (addresses.cpu)
             {
-                cpu_.emplace(declare(address_key(entity_.key, Address::Cpu)));
+                cpu_.emplace(declare(address_key(Address::Cpu)));
             }
+            // the ring addresses of this PC only: the publisher sees the ring readers of its PC only (rule 6.1.6)
             if (addresses.shm)
             {
-                shm_.emplace(declare(address_key(entity_.key, Address::Shm)));
+                shm_.emplace(declare(address_key(Address::Shm)));
             }
             if (addresses.cuda)
             {
-                cuda_.emplace(declare(address_key(entity_.key, Address::Cuda)));
+                cuda_.emplace(declare(address_key(Address::Cuda)));
             }
         }
         if (qos.durability == kTransientLocal)
@@ -2567,8 +2601,9 @@ namespace xblick::ros
                         subscribe(address_key(pattern, Address::Cpu));
                     }
                     break;
-                case Reads::Shm: subscribe(address_key(pattern, Address::Shm)); break;
-                case Reads::Cuda: subscribe(address_key(pattern, Address::Cuda)); break;
+                // a ring address of this PC only (rule 6.2.3)
+                case Reads::Shm: subscribe(address_key(pattern, Address::Shm, ros.pc_id())); break;
+                case Reads::Cuda: subscribe(address_key(pattern, Address::Cuda, ros.pc_id())); break;
             }
         }
         const auto declare_buffer = [this, &session, state, &ros] {
