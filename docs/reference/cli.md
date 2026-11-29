@@ -266,7 +266,8 @@ Sends commands to a running recorder. `xblick recorder --help` lists them.
 
 Plays MCAP files of `xblick record` one after another, also files of Durchblick 0.5, whose keys it maps to the
 topics of 0.6 ([upgrade to 0.6](../guides/upgrade-to-0.6.md#recordings)). It also plays rosbag2 bags in the MCAP storage: a bag's
-directory or its `.mcap` files ([recording guide](../guides/recording.md#files-of-ros2-bag-record)). Files that are
+directory or its `.mcap` files ([recording guide](../guides/recording.md#files-of-ros2-bag-record)). It plays every
+channel, as `ros2 bag play` does, but command channels only when asked (`--commands`). Files that are
 not MCAP are played as videos or image sequences, one stream each, on one clock.
 
 | Option | Meaning |
@@ -275,7 +276,8 @@ not MCAP are played as videos or image sequences, one stream each, on one clock.
 | `--rate R` | a multiple of the recorded pace |
 | `--pace wall\|step\|clock` | what drives the playback. `--clock KEY` names the clock for `--pace clock`. |
 | `--prefix P` | publish below this prefix. The default is the recorded names. |
-| `--key KEY_EXPR` | only topics that match this key expression |
+| `--key KEY_EXPR` | only topics that match this key expression. A pattern with a part `command`, or the exact name, also plays that command channel. |
+| `--commands` | also play the command channels without asking. Without it, `play` lists them and asks on a terminal, and leaves them out with one line when stdin is no terminal ([commands](../guides/recording.md#playback)). |
 | `--cuda-device N` | also offer the frames in a CUDA ring on this GPU |
 | `--dir DIR`, `--name NAME` | the directory and the name of the node, for its control keys |
 | `--exit` | end when the playback has ended |

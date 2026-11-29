@@ -806,9 +806,22 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
 | a channel without a Zenoh key (a ROS camera, `ros2 bag record`) | its topic as it is | its schema |
 
 1. A channel whose key is no ROS name (rule 2.1) is not played. `xblick play` writes one warning line for it.
-2. A channel of a command topic plays only with `--keys` naming it. **Choice of the spec:** a pattern names it when
-   it matches the channel and has a part `command` itself (`ros.commanding`), so `--keys 'robot/**'` plays no command
-   and `--keys 'robot/command/*'` does. `xblick play` writes one warning line for each command channel it leaves out.
+2. **Decided 2026-11-29:** `xblick play` plays every channel of a recording, ours (of 0.5 or 0.6) or a rosbag2 of
+   another program, as `ros2 bag play` does. A channel of a type that `ros.TYPE_HASHES` lacks takes its hash and its
+   buffer status from the definitions of its `ros2msg` schema (`ros.add_message_type`); without such a schema it is
+   not played, with one line. The exception are the command channels: a name with a part `command`
+   (`ros.commanding`) or a message type of commands (`recording.command_type`: `geometry_msgs/msg/Twist` and
+   `TwistStamped`, every type of `trajectory_msgs` and `control_msgs`, `moveit_msgs/msg/RobotState`). One rule holds
+   for recordings of ours and for foreign bags:
+   - `xblick play` with a terminal on stdin lists the command channels and asks `play them too? [y/N]`. Yes plays
+     everything, no everything except those channels.
+   - Without a terminal (a script, the record and play node) nothing is asked. The command channels are left out
+     with one line, unless `--commands` was given, or the node's checked `play` request carries `"commands": true`.
+   - A pattern of `--key` names a command channel when it matches the channel and has a part `command` itself, or
+     names the channel exactly. Such a pattern is the confirmation: `--key 'robot/**'` plays no command and
+     `--key 'robot/command/*'` does.
+   - A plain put of `play` on the node's control key that asks for command channels (by `commands` or by keys that
+     can name one) is refused, as review finding I4 asks. Only a checked request plays them.
 3. The player answers `<base>/info` from the channel's info record and sets `v` to 5.
 4. **Choice of the spec:** a recording of 0.6 names each typed channel by its topic, with its schema and no Zenoh
    key in the metadata. A JSON channel keeps its Zenoh key. `xblick play` tells the two versions apart by the

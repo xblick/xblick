@@ -174,6 +174,23 @@ recorder drops them, and the blocking key in the same recording is complete.
 `play` sends the recorded `camera_info`, answers the info records of streams and detections, and keeps
 `/tf_static` for readers that start later. `--rate` changes the pace, and `--key KEY_EXPR` selects topics by a key expression.
 
+**Commands.** `play` plays every channel of a recording, as `ros2 bag play` does, except its command channels. A
+command channel commands a robot: its name has a part `command`, such as `/robot/command/joints` or
+`/robot/controller/arms/command`, or its type is one of commands, such as `geometry_msgs/msg/Twist` on `/cmd_vel`,
+a type of `trajectory_msgs` or `control_msgs`, or `moveit_msgs/msg/RobotState`. The rule is the same for recordings
+of Durchblick and for bags of other programs.
+
+- On a terminal, `xblick play` lists the command channels and asks `play them too? [y/N]`. With `y` it plays
+  everything. Otherwise it plays everything else.
+- Without a terminal on stdin, such as in a script, nothing can be asked. `play` leaves the command channels out and
+  names them in one line. `--commands` plays them without asking.
+- A `--key` pattern that names a command channel plays it without asking: the pattern must match the channel and
+  have a part `command` itself, or name the channel exactly. `--key 'robot/**'` plays no command, and
+  `--key 'robot/command/*'` does.
+- The record and play node never asks. A checked `play` request (`xblick recorder play`) plays the command channels
+  with `--commands` or with a `--key` that names them. A plain put of `play` on the node's control key that asks for
+  command channels is refused.
+
 **Loops.** With `--loop`, each pass moves every stamp forward by the length of the recording plus one period of
 its slowest channel. This covers headers, transforms and `stamp_ns` of JSON samples, and it leaves `tf_static`
 unchanged. Time therefore goes on as with a camera, and nodes that accept only newer frames continue to work.
@@ -192,10 +209,12 @@ topic as it is.
 | `/<base>/image_raw/compressed` without `image_raw` | the stream `<base>` from the recorded JPEG or PNG |
 | `/<base>/image_raw/compressedDepth` alone | the stream `<base>` from the decoded depth, compressed again as a camera does |
 | `/<base>/cloud` (`sensor_msgs/PointCloud2`) | the point cloud stream `<base>`, raw, with its info record |
-| any other topic, such as `/tf`, `/tf_static` or `/resize/image` | the topic as recorded |
+| any other topic, such as `/tf`, `/tf_static`, `/clock` or `/resize/image` | the topic as recorded, also of a type that Durchblick does not know: its type hash comes from the definitions in the bag's schema |
+| a command channel, such as `/cmd_vel` | only when asked ([commands](#playback)) |
 
 A bag with both `image_raw` and `image_raw/compressed` of one stream plays `image_raw`. `play` says so in one line.
-The playback is a ROS node as every program is, so ROS nodes read its topics. rosbag2's sqlite3 storage (`.db3` files) is refused with a message, and so is a bag that
+A channel whose schema is not in rosbag2's `ros2msg` encoding, and whose type Durchblick does not know, is not
+played, with one line. The playback is a ROS node as every program is, so ROS nodes read its topics. rosbag2's sqlite3 storage (`.db3` files) is refused with a message, and so is a bag that
 rosbag2 compressed (`ros2 bag record --compression-mode file` or `message`). Convert such a bag to uncompressed MCAP:
 
 ```yaml

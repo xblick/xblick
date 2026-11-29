@@ -716,42 +716,153 @@ def test_a_ros_camera_is_recorded_in_the_form_that_keeps_its_encoding():
     assert form is None and "none of the offered forms" in why
 
 
-def test_a_rosbag2_plays_only_camera_and_tf_channels_by_default(sessions, tmp_path, caplog):  # noqa: F811
-    """Of a rosbag2 (a recording that is not ours) only images, compressed images, camera_info, clouds and tf play
-    without --keys; another channel (a clock) plays when a pattern names it, and a channel of a command type
-    (geometry_msgs/msg/Twist, /cmd_vel) only when named exactly or by a pattern with a part command (interim rule)."""
-    from xblick.msg import Clock, Time
-    a, _ = sessions
-    path = tmp_path / "bag.mcap"
-    write_rosbag(path, frames=2)
+TWIST = ("geometry_msgs/Vector3 linear\ngeometry_msgs/Vector3 angular\n" + "=" * 80
+         + "\nMSG: geometry_msgs/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n")
+ORDER = "string item\nuint32 count\nuint8[] blob\n"  # a type of another program, with a byte array (a buffer type)
+
+
+def write_foreign_bag(path, messages=10):
+    """A rosbag2 (library rosbag2, ros2msg schemas) with channels of every kind: a clock (a type of ours), a type
+    that xblick lacks (test_msgs/msg/Order), a command channel by type (/cmd_vel, geometry_msgs/msg/Twist) and one by
+    name (/r/command/joints), 10 Hz from 1 s."""
+    from xblick.msg import Clock, JointState, Time
     mcap = recording.import_mcap()
-    extra = tmp_path / "extra.mcap"
-    with open(extra, "wb") as stream:
+    with open(path, "wb") as stream:
         writer = mcap.writer.Writer(stream)
         writer.start(profile="ros2", library="rosbag2")
-        clock = writer.register_schema("rosgraph_msgs/msg/Clock", "ros2msg",
-                                       MSGDEFS["rosgraph_msgs/msg/Clock"].encode())
-        twist = writer.register_schema("geometry_msgs/msg/Twist", "ros2msg", b"float64 x")
-        channels = {"/clock": writer.register_channel("/clock", "cdr", clock),
-                    "/cmd_vel": writer.register_channel("/cmd_vel", "cdr", twist)}
-        payloads = {"/clock": bytes(Clock(Time.from_ns(10**9)).serialize()), "/cmd_vel": bytes(4) + bytes(8)}
-        for topic, channel in channels.items():
-            writer.add_message(channel, log_time=10**9, publish_time=10**9, data=payloads[topic])
+        schema = {"rosgraph_msgs/msg/Clock": MSGDEFS["rosgraph_msgs/msg/Clock"], "test_msgs/msg/Order": ORDER, "geometry_msgs/msg/Twist": TWIST,
+                  "sensor_msgs/msg/JointState": MSGDEFS["sensor_msgs/msg/JointState"]}
+        ids = {name: writer.register_schema(name, "ros2msg", text.encode()) for name, text in schema.items()}
+        topics_ = {"/clock": "rosgraph_msgs/msg/Clock", "/order": "test_msgs/msg/Order",
+                   "/cmd_vel": "geometry_msgs/msg/Twist", "/r/command/joints": "sensor_msgs/msg/JointState"}
+        channels = {t: writer.register_channel(t, "cdr", ids[n]) for t, n in topics_.items()}
+        for i in range(messages):
+            ns = 10**9 + i * 10**8
+            order = b"\x00\x01\x00\x00" + (4).to_bytes(4, "little") + b"cup\x00" + i.to_bytes(4, "little") + bytes(4)
+            payloads = {"/clock": bytes(Clock(Time.from_ns(ns)).serialize()), "/order": order,
+                        "/cmd_vel": b"\x00\x01\x00\x00" + bytes(48),
+                        "/r/command/joints": bytes(JointState(name=["j"], position=[0.1 * i]).serialize())}
+            for topic, channel in channels.items():
+                writer.add_message(channel, log_time=ns, publish_time=ns, data=payloads[topic])
         writer.finish()
+
+
+@pytest.fixture
+def own_types(monkeypatch):
+    """The type tables as they are: a test that plays a type xblick lacks leaves them unchanged."""
+    monkeypatch.setattr(ros, "TYPE_HASHES", dict(ros.TYPE_HASHES))
+    monkeypatch.setattr(ros, "BUFFER_FIELDS", dict(ros.BUFFER_FIELDS))
+
+
+def test_a_schema_gives_the_hash_of_ros(own_types):
+    """A ros2msg schema's definitions give a type's RIHS01 hash as ROS has it (rosgraph_msgs/msg/Clock, whose hash
+    TYPE_HASHES holds from a Lyrical install), and its buffer status."""
+    from types import SimpleNamespace
+    text = MSGDEFS["rosgraph_msgs/msg/Clock"]  # as rosbag2 writes it: the type, then the types it uses
+    found = recording.schema_definitions("rosgraph_msgs/msg/Clock", SimpleNamespace(encoding="ros2msg",
+                                                                                     data=text.encode()))
+    assert set(found) == {"rosgraph_msgs/msg/Clock", "builtin_interfaces/msg/Time"}
+    assert ros.message_hash("rosgraph_msgs/msg/Clock", found.__getitem__) == ros.TYPE_HASHES["rosgraph_msgs/msg/Clock"]
+    ros.add_message_type("test_msgs/msg/Order", {"test_msgs/msg/Order": ORDER}.__getitem__)
+    assert ros.BUFFER_FIELDS["test_msgs/msg/Order"] is True and ros.hash_of("test_msgs/msg/Order").startswith("RIHS01_")
+    with pytest.raises(ValueError, match="ros2msg"):
+        recording.schema_definitions("a/msg/B", SimpleNamespace(encoding="ros2idl", data=b""))
+
+
+def test_a_rosbag2_plays_every_channel_but_its_commands_unless_asked(sessions, tmp_path, caplog, own_types):  # noqa
+    """Spec 15.1.2: of a recording of another program every channel plays, as ros2 bag play plays it, a type that
+    xblick lacks too (its hash from the schema); a command channel (by type, /cmd_vel, or by name, a part command)
+    only with ``commands`` or a pattern of keys that asks for it, and one line lists those left out."""
+    a, b = sessions
+    path = tmp_path / "foreign.mcap"
+    write_foreign_bag(path)
+    assert recording.command_channels([path]) == ["cmd_vel", "r/command/joints"]
+    assert recording.command_channels([path], ["r/command/*"]) == []  # asked for by the pattern
+    assert recording.command_channels([path], ["order"]) == []  # not selected
     with caplog.at_level("WARNING", logger="xblick"):
-        player = recording.Player(a, [path, extra])
+        player = recording.Player(a, [path])
     try:
-        assert not player._wanted("clock") and not player._wanted("cmd_vel")
-        assert any("not played by default from a rosbag2" in r.getMessage() and "clock" in r.getMessage()
-                   for r in caplog.records)
-        assert any("cmd_vel: a command channel, not played" in r.getMessage() for r in caplog.records)
-        # the rule with --keys (set here: a playback of /cmd_vel would need geometry_msgs, which xblick lacks)
+        assert player._wanted("clock") and player._wanted("order")
+        assert not player._wanted("cmd_vel") and not player._wanted("r/command/joints")
+        said = [r.getMessage() for r in caplog.records if "command channels not played" in r.getMessage()]
+        assert len(said) == 1 and "cmd_vel, r/command/joints" in said[0] and "--commands" in said[0], said
+        got = []
+        reader = b.ros.node.subscriber("/order", "test_msgs/msg/Order", lambda payload, sample: got.append(payload))
+        time.sleep(0.5)
+        player.run()
+        wait_until(lambda: len(got) >= 5)
+        assert got[-1][8:12] == b"cup\x00"
+        reader.close()
         player.keys = ["*"]
         assert player._wanted("clock") and not player._wanted("cmd_vel")  # a wildcard never plays commands
         player.keys = ["cmd_vel"]
         assert player._wanted("cmd_vel") and not player._wanted("clock")
+        player.keys, player.commands = [], True
+        assert player._wanted("cmd_vel") and player._wanted("r/command/joints")
+        player.keys = ["clock"]
+        assert not player._wanted("cmd_vel")  # commands, but not selected by the keys
     finally:
         player.close()
+
+
+def _play_cli(path, port, *options, answer=None):
+    """``xblick play --exit`` of ``path`` as a program, connected to ``port``: with ``answer`` its stdin a terminal
+    that answers the question (b"y\\n"), else no terminal. (output, the samples of r/command/joints a reader got)."""
+    import os
+    import pty
+    import select
+    import subprocess
+    import sys
+
+    with open_session(listen=[f"tcp/127.0.0.1:{port}"]) as s:
+        got = []
+        tap = s.declare_subscriber(ros.address_pattern(s, "/r/command/joints", "sensor_msgs/msg/JointState"),
+                                   lambda sample: got.append(sample))
+        master = slave = None
+        if answer is not None:
+            master, slave = pty.openpty()
+        process = subprocess.Popen([sys.executable, "-m", "xblick.cli", "play", str(path), "--exit", "--report", "0.5",
+                                    "--connect", f"tcp/127.0.0.1:{port}", *options],
+                                   stdin=slave if slave is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT)
+        out, end = b"", time.monotonic() + 60
+        try:
+            while process.poll() is None and time.monotonic() < end:
+                ready, _, _ = select.select([process.stdout], [], [], 0.1)
+                if ready:
+                    out += os.read(process.stdout.fileno(), 4096)
+                if answer is not None and b"play them too? [y/N]" in out:
+                    os.write(master, answer)
+                    answer = None
+            out += process.stdout.read()
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(10)
+            for fd in (slave, master):
+                if fd is not None:
+                    os.close(fd)
+        tap.undeclare()
+        return out.decode(), len(got)
+
+
+@pytest.mark.parametrize("case", ["no terminal", "--commands", "--key", "terminal yes", "terminal no"])
+def test_xblick_play_asks_before_it_plays_commands(tmp_path, case):
+    """Spec 15.1.2 on the command line: ``xblick play`` lists the command channels and asks on a terminal; yes plays
+    them, no leaves them out; without a terminal it asks nothing and leaves them out with one line, unless
+    ``--commands``; a ``--key`` pattern that names a command channel is the confirmation."""
+    path = tmp_path / "foreign.mcap"
+    write_foreign_bag(path)
+    options = {"--commands": ["--commands"], "--key": ["--key", "r/command/*", "--key", "clock"]}.get(case, [])
+    answer = {"terminal yes": b"y\n", "terminal no": b"\n"}.get(case)
+    out, commands = _play_cli(path, free_port(), *options, answer=answer)
+    asked = "play them too? [y/N]" in out
+    assert asked == (answer is not None), out
+    if asked:
+        assert "  cmd_vel\n" in out.replace("\r", "") and "  r/command/joints" in out, out
+    played = case in ("--commands", "--key", "terminal yes")
+    assert (commands >= 5) == played and (commands == 0) != played, (commands, out)
+    assert ("command channels not played" in out) == (not played), out
 
 
 def test_a_put_of_a_play_with_command_keys_is_refused(sessions, tmp_path):  # noqa: F811
@@ -765,6 +876,8 @@ def test_a_put_of_a_play_with_command_keys_is_refused(sessions, tmp_path):  # no
         assert not reply["ok"] and "only as a checked command" in reply["refused"], reply
         reply = recorder._execute(json.dumps({"command": "play", "files": ["x.mcap"], "keys": ["cmd_vel"]}).encode())
         assert not reply["ok"] and "only as a checked command" in reply["refused"], reply
+        reply = recorder._execute(json.dumps({"command": "play", "files": ["x.mcap"], "commands": True}).encode())
+        assert not reply["ok"] and "only as a checked command" in reply["refused"], reply  # spec 15.1.2
         # a wildcard without a part command plays no command channel: not refused for that (here: no such file)
         reply = recorder._execute(json.dumps({"command": "play", "files": ["x.mcap"], "keys": ["robot/**"]}).encode())
         assert "only as a checked command" not in json.dumps(reply), reply
@@ -837,7 +950,8 @@ def test_a_recording_of_0_5_plays_on_the_topics_of_0_6(sessions, caplog):  # noq
         assert record["v"] == INFO_VERSION == 5 and "compressed_depth" in record["transports"]
         wait_until(lambda: all(got.get(n) for n in typed if n != "command") and got.get("events"), timeout=5.0)
         assert "command" not in got
-        assert any(f"{robot}/command/joints: a command channel, not played" in r.getMessage() for r in caplog.records)
+        assert any("command channels not played" in r.getMessage() and f"{robot}/command/joints" in r.getMessage()
+                   for r in caplog.records)
         tf = TFMessage.deserialize(got["tf"][0].payload.to_bytes())
         assert tf.transforms[0].child_frame_id == "cam_moving"
         diagnostics = DiagnosticArray.deserialize(got["diagnostics"][0].payload.to_bytes())
