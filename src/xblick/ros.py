@@ -37,6 +37,7 @@ import itertools
 import json
 import logging
 import math
+import secrets
 import os
 import re
 import struct
@@ -1245,6 +1246,7 @@ class Ros:
         self._graph: Graph | None = None
         self._clock_published = False
         self._clock_check = None
+        self._command_readers: dict[str, list] = {}  # command topic -> its RosSubscribers in this session (9.10.6)
         self.node = self.add_node(node, namespace)
         self._watch_duplicates()
         from .parameters import Parameters
@@ -1257,6 +1259,28 @@ class Ros:
     def next_id(self) -> str:
         with self._lock:
             return str(next(self._ids))
+
+    def _enter_command_reader(self, reader: RosSubscriber, entered: bool):
+        with self._lock:
+            readers = self._command_readers.setdefault(reader.topic, [])
+            if entered:
+                readers.append(reader)
+            elif reader in readers:
+                readers.remove(reader)
+            if not readers:
+                del self._command_readers[reader.topic]
+
+    def command_status(self, topic: str) -> dict:
+        """The values that this session's command readers of ``topic`` give their controller's status (spec 9.10.6):
+        per publisher gid its refusals (``refused/<gid hex>``: "<count> <last case>") and, once a reader stopped
+        taking commands, ``commands_stopped`` with its error; {} without a reader. ControllerPublisher.status adds
+        them, as the clock (clock_values)."""
+        with self._lock:
+            readers = list(self._command_readers.get(topic, ()))
+        values: dict = {}
+        for reader in readers:
+            values.update(reader.status_values())
+        return values
 
     def add_node(self, name: str, namespace: str = "/") -> RosNode:
         node = RosNode(self, check_node_name(name), namespace)
@@ -1805,17 +1829,20 @@ class RosPublisher(_Entity):
         """The attachment of a new message (its own sequence number)."""
         return Outgoing(self).attachment(tail)
 
-    def put(self, payload, tail=None):
-        """One message on the bytes' address (``tail``: our JSON object, a dict or a callable of the source time)."""
+    def put(self, payload, tail=None) -> bool:
+        """One message on the bytes' address (``tail``: our JSON object, a dict or a callable of the source time).
+        True when it went to somebody: the bytes' address was matched, or a private reader got it."""
         if self.check is not None:
             self.check(payload)
         outgoing = Outgoing(self)
-        if self.matched:
+        went = self.matched
+        if went:
             outgoing.put(self.bytes_group, payload, tail)
         for gid_ in self.private:
-            self.put_private(outgoing, gid_, payload, tail)
+            went = self.put_private(outgoing, gid_, payload, tail) or went
         if self.twin is not None:
             self.twin.put(payload, tail)
+        return went
 
     def close(self):
         twin, self.twin = self.twin, None
@@ -1867,29 +1894,105 @@ class CommandClock:
     reader session (``zid``) the offsets ``clock_ns`` minus this PC's command clock when the status came, kept for
     CLOCK_FRESH_S. Each is at most the true offset (the status was stamped before it came), so a deadline made with the
     largest of them is early, never late, but for the clocks' rate difference over CLOCK_FRESH_S (0.05 % with NTP:
-    1 ms)."""
+    1 ms).
 
-    def __init__(self, node: RosNode, status_topic: str):
+    A status counts only when its publisher is announced in ROS's graph on the status topic with the session that the
+    status names (its token's zid equals the status's ``zid``): a status of a publisher no token names (a raw put, a
+    playback of a recorded status) or of another session is ignored, counted (``ignored``) and said in one line per
+    publisher. ``own_gid()``: the sender's gid; the reader's refusals of it (``refused/<gid>`` in the status, spec
+    9.10.6) are kept (``refused_by_reader``) and said in one warning line per reader and case."""
+
+    def __init__(self, node: RosNode, status_topic: str, own_gid: Callable[[], bytes] | None = None):
         from .msg import DiagnosticArray
         self.topic = status_topic
+        self._own_gid = own_gid
         self._lock = threading.Lock()
         self._offsets: dict[str, collections.deque] = {}
+        self._announced: dict[bytes, str] = {}  # status publisher gid -> its token's zid
+        self._announced_keys: dict[str, bytes] = {}
+        self._said: set = set()
+        self.ignored = 0
+        self.last_ignored = ""
+        self.refused_by_reader = ""  # "<count> <case> (reader session <zid>)", the last a reader's status said
+        self._refusal_said: set = set()
+        pattern = "/".join([ADMIN_SPACE, str(node.ros.domain), "*", "*", "*", PUBLISHER, "*", "*", "*",
+                            mangle(status_topic), "**"])
+        # before the status reader, in Zenoh's thread (a token is known when it comes, before the status it puts)
+        self._publishers = _raw(node.ros.session).liveliness().declare_subscriber(pattern, self._on_publisher,
+                                                                                  history=True)
         self._reader = node.subscriber(status_topic, DiagnosticArray.TYPE, self._on_status)
+
+    def _on_publisher(self, sample):
+        key = str(sample.key_expr)
+        with self._lock:
+            if sample.kind != zenoh.SampleKind.PUT:
+                gid_ = self._announced_keys.pop(key, None)
+                if gid_ is not None and gid_ not in self._announced_keys.values():
+                    self._announced.pop(gid_, None)
+                return
+        try:
+            token = parse_token(key)
+        except RosError:
+            return
+        with self._lock:
+            self._announced_keys[key] = gid(key)
+            self._announced[self._announced_keys[key]] = token.zid
+
+    def _ignore(self, gid_: bytes, reason: str):
+        with self._lock:
+            self.ignored += 1
+            self.last_ignored = reason
+            say = gid_ not in self._said and len(self._said) < MAX_SAID
+            if say:
+                self._said.add(gid_)
+        if say:
+            log.warning(f"{self.topic}: a status of publisher {gid_.hex()} ignored as a command clock: {reason}; its "
+                        "later ones are ignored without a line")
 
     def _on_status(self, payload: bytes, sample: Sample):
         from .msg import DiagnosticArray
         from .session import command_clock_ns
         now_ns, at = command_clock_ns(), time.monotonic()
+        with self._lock:
+            token_zid = self._announced.get(sample.gid)
         for status in DiagnosticArray.deserialize(payload).status:
             values = {kv.key: kv.value for kv in status.values}
             zid, clock = values.get("zid"), values.get("clock_ns", "")
             if not zid or not re.fullmatch(r"[0-9]{1,18}", clock):
                 continue
+            if token_zid is None:
+                self._ignore(sample.gid, "no publisher token of the status topic in ROS's graph has its gid (a raw "
+                             "Zenoh put, a playback of a recorded status, or a publisher not announced yet)")
+                continue
+            if token_zid != zid:
+                self._ignore(sample.gid, f"it names session {zid}, its publisher's token session {token_zid}")
+                continue
             with self._lock:
                 kept = self._offsets.setdefault(zid, collections.deque())
                 kept.append((at, int(clock) - now_ns))
-                while kept and kept[0][0] < at - CLOCK_FRESH_S:
-                    kept.popleft()
+                for z in list(self._offsets):  # every clock: one that stopped is forgotten
+                    old = self._offsets[z]
+                    while old and old[0][0] < at - CLOCK_FRESH_S:
+                        old.popleft()
+                    if not old:
+                        del self._offsets[z]
+            if self._own_gid is not None:
+                self._refusals_of(zid, values.get(f"{REFUSED_PREFIX}{self._own_gid().hex()}"))
+
+    def _refusals_of(self, zid: str, value: str | None):
+        """The reader of session ``zid`` refused commands of this sender: kept and said (one line per reader and
+        case)."""
+        if value is None:
+            return
+        count, _, case = value.partition(" ")
+        with self._lock:
+            self.refused_by_reader = f"{value} (reader session {zid})"
+            say = (zid, case) not in self._refusal_said and len(self._refusal_said) < MAX_SAID
+            if say:
+                self._refusal_said.add((zid, case))
+        if say:
+            log.warning(f"{self.topic.rpartition('/')[0]}/command: the reader of session {zid} refused {count} "
+                        f"command(s) of this sender, the last as {case} (its status, spec 9.10.6)")
 
     def target(self, node: str | None = None) -> tuple[str, int] | str:
         """``(zid, offset_ns)`` of the reader that a command goes to: ``node``, or the one reader whose clock came
@@ -1913,15 +2016,24 @@ class CommandClock:
 
     def close(self):
         self._reader.close()
+        self._publishers.undeclare()
+
+
+def new_start() -> str:
+    """A sender's start (spec 9.10.1): 64 random bits as START_DIGITS lowercase hex digits."""
+    return secrets.token_hex(8)
 
 
 class CommandSender:
     """The sending side of a command topic (spec 9.10): a publisher of the newest value that drops when the network
     is full (STREAM_QOS, as 0.5), whose every sample carries the command object, meant for the reader whose clock
-    ``CommandClock`` follows on ``status_topic``, with a deadline ``lead_s`` ahead on that reader's clock and the next
-    count. ``put`` puts nothing, and counts it in ``unsent`` with one warning line at most every UNSENT_LINE_S, when no
-    subscriber is matched or no reader's clock is known; one warning line names the readers' nodes when more than one
-    announces a subscription (their tokens in ROS's graph). It never raises for these: a high-rate stream goes on."""
+    ``CommandClock`` follows on ``status_topic``, with a deadline ``lead_s`` ahead on that reader's clock, this
+    sender's ``start`` (random, new_start) and the next count. ``put`` puts nothing, returns False and counts it in
+    ``unsent`` with one warning line at most every UNSENT_LINE_S, when no subscriber is matched, no reader's clock is
+    known, several readers' clocks are and none is named, the deadline is out of range or the put finds no
+    subscriber; ``last_unsent`` says why. One warning line names the readers' nodes when more than one announces a
+    subscription (their tokens in ROS's graph). It never raises for these: a high-rate stream goes on. Thread-safe:
+    the count and the put of one command go together, so that counts go out in order."""
 
     def __init__(self, node: RosNode, topic: str, type_name: str, status_topic: str, lead_s: float,
                  target: str | None = None):
@@ -1930,10 +2042,12 @@ class CommandSender:
             raise ValueError(f"{topic}: a command's lead is above 0 and at most {TOPIC_MAX_AHEAD_NS / 1e9:g} s (a "
                              f"reader refuses a deadline further ahead), not {lead_s:g} s")
         self.topic, self.target, self.lead_ns = topic, target, round(lead_s * 1e9)
+        self.start = new_start()
         self.count = self.sent = self.unsent = 0
         self.last_unsent = ""
         self._zid = node.ros.zid
         self._lock = threading.Lock()
+        self._put_lock = threading.Lock()  # count and put of one command
         self._line_at = -math.inf
         self._unsent_since_line = 0
         self._tokens: dict[str, Token] = {}
@@ -1944,7 +2058,7 @@ class CommandSender:
                             mangle(topic), "**"])
         # in Zenoh's thread (no thread of its own: it ends with the session, as the publisher)
         self._readers = self.publisher._raw.liveliness().declare_subscriber(pattern, self._on_reader, history=True)
-        self.clock = CommandClock(node, status_topic)
+        self.clock = CommandClock(node, status_topic, lambda: self.publisher.gid)
 
     @property
     def matched(self) -> bool:
@@ -1990,7 +2104,8 @@ class CommandSender:
         return False
 
     def put(self, payload: bytes, source: str = "") -> bool:
-        """One command: True when it went out (to the network: whether a reader took it, only its status says)."""
+        """One command: True when it went out (to the network: whether a reader took it, only the reader's status
+        says, ``status()["refused_by_reader"]``); False when it was not sent (``last_unsent`` says why)."""
         from .session import COMMAND_FIELD, COMMAND_VERSION, command_clock_ns
         if not self.matched:
             return self._not_sent("no reader of the command topic is matched (a wrong ROS_DOMAIN_ID, or the "
@@ -2000,25 +2115,33 @@ class CommandSender:
             return self._not_sent(target)
         node, offset = target
         deadline = command_clock_ns() + self.lead_ns + offset
-        with self._lock:
-            self.count += 1
-            count = self.count
+        if not 0 <= deadline < 2**63:
+            return self._not_sent(f"the deadline on the reader of session {node} is out of range (its clock reading "
+                                  "cannot be right)")
+        with self._put_lock:  # two threads' commands: their counts go out in order
+            count = self.count + 1
 
-        def tail(ns: int) -> dict:
-            return {"v": TAIL_VERSION, "seq": count, "publish_ns": ns, "source": source, COMMAND_FIELD: COMMAND_VERSION,
-                    "node": node, "deadline_ns": deadline, "count": count, "zid": self._zid}
+            def tail(ns: int) -> dict:
+                return {"v": TAIL_VERSION, "seq": count, "publish_ns": ns, "source": source,
+                        COMMAND_FIELD: COMMAND_VERSION, "node": node, "deadline_ns": deadline, "count": count,
+                        "start": self.start, "zid": self._zid}
 
-        self.publisher.put(payload, tail)
-        with self._lock:
-            self.sent += 1
+            if not self.publisher.put(payload, tail):
+                return self._not_sent("no subscriber at the put (the reader went just then)")
+            with self._lock:
+                self.count = count
+                self.sent += 1
         return True
 
     def status(self) -> dict:
-        """What the sender knows: matched, the readers' nodes, the commands sent and not sent, the last reason."""
+        """What the sender knows: matched, the readers' nodes, the commands sent and not sent, the last reason a
+        command was not sent, its start, the statuses ignored as clocks (CommandClock) and the reader's last word on
+        this sender's refused commands (``refused_by_reader``: "<count> <case> (reader session <zid>)", or "")."""
         with self._lock:
             sent, unsent, last = self.sent, self.unsent, self.last_unsent
         return {"matched": self.matched, "readers": self.readers, "sent": sent, "unsent": unsent,
-                "last_unsent": last}
+                "last_unsent": last, "start": self.start, "ignored_statuses": self.clock.ignored,
+                "refused_by_reader": self.clock.refused_by_reader}
 
     def close(self):
         self.clock.close()
@@ -2026,6 +2149,11 @@ class CommandSender:
         self.publisher.close()
 
 
+MAX_SAID = 256  # a reader's "said once" entries, at most (a line each; later ones counted without a line)
+MAX_STARTS = 4  # a command reader's chains (starts) per publisher gid, at most
+MAX_STATUS_PUBLISHERS = 16  # the publishers whose refusals a command reader puts into its controller's status
+REFUSED_PREFIX = "refused/"  # a status value per publisher: refused/<gid hex> = "<count> <last case>" (spec 9.10.6)
+STOPPED_KEY = "commands_stopped"  # a status value once the reader stopped taking commands: why (spec 9.10.6)
 FORMS = ("bytes", "shm", "cuda")  # what a reader reads: the bytes, or our host or GPU ring notes (spec 6.2)
 
 
@@ -2065,15 +2193,23 @@ class RosSubscriber(_Entity):
         self.strict = self.command or (node.ros.strict_hash if strict_hash is None else strict_hash)
         self._callback = callback
         self._on_refused = on_refused  # called with the reason of a refused command (spec 9.9.3)
-        self.refused = 0  # commands refused (another hash, no object of ours)
-        self._said: set = set()  # what was said once (per topic or per publisher gid)
-        # a command topic (spec 9.10): the deadline's limit ahead, the last count taken per publisher gid, and the
-        # topic's publishers as their tokens say (gid -> Token): a sample of a gid no token names is refused
+        self._refused = 0  # commands refused (another hash, no object of ours, a rule of 9.10), under _command_lock
+        # what was said once (per topic, or per publisher gid and case): at most MAX_SAID entries, those of a gid
+        # forgotten with its token (spec 9.10.4)
+        self._said: set = set()
+        self._said_full = False
+        # a command topic (spec 9.10): the deadline's limit ahead, per publisher gid its chains (start -> the last
+        # count taken, at most MAX_STARTS, the least recently taken dropped first) and its refusals (count, last case),
+        # and the topic's publishers as their tokens say (gid -> Token): a sample of a gid no token names is refused.
+        # All of a gid's state goes with its token.
         from .session import TOPIC_MAX_AHEAD_NS
         self.max_ahead_ns = TOPIC_MAX_AHEAD_NS
-        self._counts: dict[bytes, int] = {}
+        self._counts: dict[bytes, collections.OrderedDict] = {}
+        self._refusals: dict[bytes, list] = {}  # gid -> [count, last case], announced gids only, last refused last
         self._announced: dict[bytes, Token] = {}
         self._announced_keys: dict[str, bytes] = {}
+        self._gone_listeners: list[Callable[[bytes], None]] = []  # told a gid whose token went
+        self._stopped: str | None = None  # why the reader takes no more commands (stop_commands)
         self._command_lock = threading.Lock()
         self._publishers = None
         self._error: BaseException | None = None
@@ -2082,6 +2218,7 @@ class RosSubscriber(_Entity):
         self._pattern = data_pattern(node.ros.domain, topic, type_name)
         handler = None if daemon else self._on_sample  # None: zenoh's channel, read by _Polled
         if self.command:  # before the data: a publisher's token comes before its first command (spec 4.11)
+            node.ros._enter_command_reader(self, True)
             pattern = "/".join([ADMIN_SPACE, str(node.ros.domain), "*", "*", "*", PUBLISHER, "*", "*", "*",
                                 mangle(topic), "**"])
             # in Zenoh's thread, as the samples: a token is known when it comes (_Polled would look 50 ms later)
@@ -2148,6 +2285,8 @@ class RosSubscriber(_Entity):
 
     def close(self):
         super().close()
+        if self.command:
+            self.node.ros._enter_command_reader(self, False)
         subscribers, self._subscribers = self._subscribers, []
         publishers, self._publishers = self._publishers, None
         if publishers is not None:
@@ -2160,27 +2299,93 @@ class RosSubscriber(_Entity):
         if self._gpu is not None:
             self._gpu.close()
 
-    def _once(self, what, line: str, level=logging.WARNING):
-        if what not in self._said:
-            self._said.add(what)
-            log.log(level, line)
+    @property
+    def refused(self) -> int:
+        """The commands refused (another hash, no object of ours, a rule of spec 9.10)."""
+        with self._command_lock:
+            return self._refused
 
-    def _refuse(self, reason: str):
-        self.refused += 1
+    def _once(self, what, line: str, level=logging.WARNING):
+        with self._command_lock:
+            if what in self._said:
+                return
+            if len(self._said) >= MAX_SAID:  # many publishers (raw puts of made-up gids): no line each
+                full, self._said_full = not self._said_full, True
+                if not full:
+                    return
+                line = (f"{self.topic}: {MAX_SAID} publishers and cases were said once already; the refusals of "
+                        "further ones are counted without a line")
+            else:
+                self._said.add(what)
+        log.log(level, line)
+
+    def _refuse(self, reason: str, gid_: bytes | None = None, case: str | None = None):
+        with self._command_lock:
+            self._refused += 1
+            if case is not None and gid_ in self._announced:
+                kept = self._refusals.pop(gid_, None) or [0, ""]
+                kept[0] += 1
+                kept[1] = case
+                self._refusals[gid_] = kept  # the last refused last
         if self._on_refused is not None:
             self._on_refused(reason)
 
+    def note_refused(self, gid_: bytes, case: str):
+        """A command of publisher ``gid_`` refused above this reader (CommandSubscriber: its payload, its age, its
+        deadline right before the effect): counted in the publisher's refusals (``status_values``), not in
+        ``refused`` (its owner counts it)."""
+        with self._command_lock:
+            if gid_ in self._announced:
+                kept = self._refusals.pop(gid_, None) or [0, ""]
+                kept[0] += 1
+                kept[1] = case
+                self._refusals[gid_] = kept
+
+    def on_publisher_gone(self, listener: Callable[[bytes], None]):
+        """``listener(gid)`` when a publisher's token of the command topic goes (state kept per gid goes with it)."""
+        self._gone_listeners.append(listener)
+
+    def stop_commands(self, why: str):
+        """Takes no more commands (spec 9.10.5: a callback failed): each later sample is refused ``stopped``, and
+        ``status_values`` says ``commands_stopped`` with ``why``. For good (a new reader takes commands again)."""
+        with self._command_lock:
+            if self._stopped is None:
+                self._stopped = why
+        log.error(f"{self.topic}: this reader takes no more commands: {why}")
+
+    @property
+    def stopped(self) -> str | None:
+        """Why the reader takes no more commands (``stop_commands``), None while it takes them."""
+        with self._command_lock:
+            return self._stopped
+
+    def status_values(self) -> dict:
+        """What this command reader gives its controller's status (spec 9.10.6): ``refused/<gid hex>`` = "<count>
+        <last case>" for the MAX_STATUS_PUBLISHERS publishers refused last, and ``commands_stopped`` = why, once
+        stopped."""
+        with self._command_lock:
+            values = {f"{REFUSED_PREFIX}{g.hex()}": f"{n} {case}"
+                      for g, (n, case) in list(self._refusals.items())[-MAX_STATUS_PUBLISHERS:]}
+            if self._stopped is not None:
+                values[STOPPED_KEY] = self._stopped
+        return values
+
     def _on_publisher(self, sample):
         """A publisher token of the command topic came or went (spec 9.10.4): its gid known, or forgotten with its
-        last count."""
+        chains, its refusals and what was said of it."""
         key = str(sample.key_expr)
-        with self._command_lock:
-            if sample.kind != zenoh.SampleKind.PUT:
+        if sample.kind != zenoh.SampleKind.PUT:
+            with self._command_lock:
                 gid_ = self._announced_keys.pop(key, None)
-                if gid_ is not None:
-                    self._announced.pop(gid_, None)
-                    self._counts.pop(gid_, None)
-                return
+                if gid_ is None or gid_ in self._announced_keys.values():
+                    return
+                self._announced.pop(gid_, None)
+                self._counts.pop(gid_, None)
+                self._refusals.pop(gid_, None)
+                self._said = {w for w in self._said if not (isinstance(w, tuple) and len(w) == 2 and w[1] == gid_)}
+            for listener in list(self._gone_listeners):
+                listener(gid_)
+            return
         try:
             token = parse_token(key)
         except RosError:
@@ -2196,13 +2401,17 @@ class RosSubscriber(_Entity):
         node = f", node {token.fully_qualified_node}" if token is not None else ""
         self._once((case, gid_), f"{self.topic}: a command of publisher {gid_.hex()}{node} refused ({case}): "
                    f"{reason}; its later ones of this case are refused without a line", logging.ERROR)
-        self._refuse(f"{self.topic}: a command refused ({case}, publisher {gid_.hex()[:8]}): {reason}")
+        self._refuse(f"{self.topic}: a command refused ({case}, publisher {gid_.hex()[:8]}): {reason}", gid_, case)
 
     def _command_of(self, attachment: Attachment) -> dict | None:
         """The checks of a command sample's object (spec 9.10.4) but the late one before the effect: its fields, or
         None when it was refused (said and counted)."""
         from . import session
         gid_ = attachment.gid
+        stopped = self.stopped
+        if stopped is not None:
+            self._refuse_command(session.STOPPED, gid_, f"this reader takes no more commands: {stopped}")
+            return None
         refusal, fields = session.check_topic_command(attachment.tail, self.node.ros.zid)
         if refusal is None:
             with self._command_lock:
@@ -2216,23 +2425,39 @@ class RosSubscriber(_Entity):
         if refusal is None:
             refusal = session.topic_command_late(fields["deadline_ns"], session.command_clock_ns(), self.max_ahead_ns)
         if refusal is None:
-            with self._command_lock:
-                last = self._counts.get(gid_, 0)
-                if fields["count"] <= last:
-                    refusal = (session.COUNT, f"its count {fields['count']} does not advance (last taken {last})")
-                else:
-                    self._counts[gid_] = fields["count"]
+            refusal = self._take_count(gid_, fields["start"], fields["count"])
         if refusal is not None and refusal[0] == session.PLAIN:
             # an option to accept such commands: issue #52 (github.com/xblick/xblick/issues/52)
             self._once(("plain", gid_), f"{self.topic}: a command without xblick's part of the attachment (from "
                        f"{gid_.hex()}, a stock ROS node or ros2 topic pub?) is refused: commands come from xblick's "
                        "API (docs/integrations/ros2.md#commands)", logging.ERROR)
-            self._refuse(f"{self.topic}: a command without xblick's part of the attachment")
+            self._refuse(f"{self.topic}: a command without xblick's part of the attachment", gid_, session.PLAIN)
             return None
         if refusal is not None:
             self._refuse_command(refusal[0], gid_, refusal[1])
             return None
         return fields
+
+    def _take_count(self, gid_: bytes, start: str, count: int) -> tuple[str, str] | None:
+        """The count check of spec 9.10.4, and the count stored when it passes, under one lock with the token check
+        (a token that went in between leaves nothing behind): the first count of a chain (gid, start) is taken, a
+        later one must be above the chain's last and at most MAX_COUNT_STEP above it."""
+        from . import session
+        with self._command_lock:
+            if gid_ not in self._announced:  # its token went since the check above
+                return (session.UNKNOWN_PUBLISHER, "its publisher's token went while it was checked")
+            chains = self._counts.setdefault(gid_, collections.OrderedDict())
+            last = chains.get(start)
+            if last is not None and count <= last:
+                return (session.COUNT, f"its count {count} does not advance (last taken {last}, start {start})")
+            if last is not None and count - last > session.MAX_COUNT_STEP:
+                return (session.COUNT, f"its count {count} jumps more than {session.MAX_COUNT_STEP} above the last "
+                        f"taken, {last} (start {start}): no sender drops that many")
+            chains[start] = count
+            chains.move_to_end(start)
+            while len(chains) > MAX_STARTS:
+                chains.popitem(last=False)
+        return None
 
     def _stop(self, error: ProtocolError):
         if self._error is None:
@@ -2259,7 +2484,7 @@ class RosSubscriber(_Entity):
                            f"sends {self.type_name} of another definition ({self._hashes(theirs)}): its commands are "
                            "refused, those of other publishers are taken", logging.ERROR)
                 self._refuse(f"{self.topic}: a command of another type ({self._hashes(theirs)}, publisher "
-                             f"{attachment.gid.hex()[:8]})")
+                             f"{attachment.gid.hex()[:8]})", attachment.gid, "hash")
                 return
             if self.strict:
                 why = "a command topic" if self.command else "strict_hash"

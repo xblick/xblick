@@ -175,9 +175,12 @@ def command_tail(node: str, sender: str, n: int, /, ahead_s: float = 0.2, **chan
     """A command topic's object (spec 9.10.1) for the reader ``node`` from the session ``sender`` with count ``n``,
     ``changes`` merged in (None removes a field)."""
     tail = {"v": 1, "seq": n, "publish_ns": time.time_ns(), "source": "", "xblick_command": 1, "node": node,
-            "deadline_ns": command_clock_ns() + round(ahead_s * 1e9), "count": n, "zid": sender}
+            "deadline_ns": command_clock_ns() + round(ahead_s * 1e9), "count": n, "start": START, "zid": sender}
     tail.update(changes)
     return {k: v for k, v in tail.items() if v is not None}
+
+
+START = "0123456789abcdef"  # a sender's start (spec 9.10.1) of the objects made by hand
 
 
 def robot_state_hash():
@@ -209,6 +212,10 @@ OBJECT_CASES = {
     "count true": (lambda me, a: command_tail(me, a, 1, count=True), "malformed"),
     "deadline 1.0": (lambda me, a: command_tail(me, a, 1, deadline_ns=1.0), "malformed"),
     "version 2": (lambda me, a: command_tail(me, a, 1, xblick_command=2), "malformed"),
+    "no start": (lambda me, a: command_tail(me, a, 1, start=None), "malformed"),
+    "start of 15 digits": (lambda me, a: command_tail(me, a, 1, start="0123456789abcde"), "malformed"),
+    "start in capitals": (lambda me, a: command_tail(me, a, 1, start="0123456789ABCDEF"), "malformed"),
+    "start a number": (lambda me, a: command_tail(me, a, 1, start=12345), "malformed"),
     "nested 17 deep": (lambda me, a: json.dumps(command_tail(me, a, 1)).encode()[:-1] + b',"x":' + b"[" * 16
                        + b"]" * 16 + b"}", "malformed"),
     "another reader": (lambda me, a: command_tail("0123abcd", a, 1), "not_target"),
@@ -283,7 +290,7 @@ def test_two_publishers_on_one_command_topic_count_each_on_their_own(sessions):
     assert first._sender.count == 3 and second._sender.count == 3
     # first's count 3 again (its publisher's gid and session): refused, second goes on
     put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=first._publisher.gid,
-                tail=command_tail(ros.of(b).zid, ros.of(a).zid, 3))
+                tail=command_tail(ros.of(b).zid, ros.of(a).zid, 3, start=first._sender.start))
     wait_until(lambda: refusals)
     assert f"(count, publisher {first._publisher.gid.hex()[:8]})" in refusals[0] and "does not advance" in refusals[0]
     second.send(joints={"j": 0.5})
@@ -519,3 +526,219 @@ def test_subscriber_refuses_records_of_another_layout(sessions):
     client.close()
     state.close()
     parameters.close()
+
+
+# ------------------------------------------------------------------ the second review's findings (N2-N4, N8, minor)
+
+def status_bytes(zid: str, extra: dict | None = None) -> bytes:
+    from xblick.controller import _status_array
+    return bytes(_status_array("status", "arms", {"zid": zid, "clock_ns": str(command_clock_ns()),
+                                                  **(extra or {})}).serialize())
+
+
+def test_a_status_from_a_publisher_not_announced_with_its_session_gives_no_clock(sessions, caplog):
+    """N2: a status counts as a reader's clock only when its publisher's token (ROS's graph, the status topic) names
+    the session the status names. A raw put (no token: a forgery, a playback of a recorded status) and an announced
+    publisher of another session that names a made-up zid are ignored, counted and said once per publisher, so the
+    one real clock still decides and the commands go out. Two real clocks (a second controller program) still stop
+    the sender, and send() then says so: None in place of the stamp, the reason in status()."""
+    from xblick.msg import DiagnosticArray
+    a, b = sessions
+    got = []
+    reader = CommandSubscriber(b, "robot", "arms", got.append)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    status_topic = topics.controller("robot", "arms", topics.STATUS)
+    announced = ros.of(a).node.publisher(status_topic, DiagnosticArray.TYPE)
+    key = ros.data_key(ros.of(a).domain, status_topic, DiagnosticArray.TYPE, ros.hash_of(DiagnosticArray.TYPE))
+    with caplog.at_level(logging.WARNING, logger="xblick"):
+        for _ in range(10):  # for 0.2 s, two other "readers' clocks" every 20 ms
+            ros._raw(a).put(key, status_bytes("f" * 32), attachment=ros.encode_attachment(
+                1, time.time_ns(), bytes(range(16)), {"v": 1}))
+            announced.put(status_bytes("e" * 32))
+            time.sleep(0.02)
+        stamps = [commands.send(joints={"j": 0.1 * k}) for k in range(3)]
+    assert None not in stamps, commands.status()
+    wait_until(lambda: len(got) == 3)
+    status = commands.status()
+    assert status["ignored_statuses"] >= 20 and status["unsent"] == 0, status
+    lines = [r.getMessage() for r in caplog.records if "ignored as a command clock" in r.getMessage()]
+    assert len(lines) == 2, lines  # one per publisher
+    assert any("no publisher token" in line for line in lines) and any(f"token session {ros.of(a).zid}" in line
+                                                                       for line in lines)
+    announced.close()
+    second = Clock(a)  # a second controller program on the domain: its status is real
+    time.sleep(0.3)
+    assert commands.send(joints={"j": 0.5}) is None
+    assert "2 readers' clocks" in commands.status()["last_unsent"] and len(got) == 3
+    for p in (second, commands, clock, reader):
+        p.close()
+
+
+def test_a_count_far_ahead_is_refused_and_the_sender_is_told(sessions, caplog):
+    """N3: a put that copies the real sender's gid, session and start with a count more than ros MAX_COUNT_STEP
+    above the last one taken (the review's probe: 2^63-1) is refused (count), so it cannot block the real sender;
+    the controller's status carries the refusals per publisher gid, and the sender reads them (refused_by_reader,
+    one warning line per reader and case). A count exactly MAX_COUNT_STEP ahead is taken."""
+    from xblick.session import MAX_COUNT_STEP
+    a, b = sessions
+    got, refusals = [], []
+    reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    commands.send(joints={"j": 0.1})
+    wait_until(lambda: len(got) == 1)
+    sender = commands._sender
+    copy = dict(gid=commands._publisher.gid)
+    for count in (2**63 - 1, 1 + MAX_COUNT_STEP + 1):
+        put_command(a, "robot", "arms", a_payload(), robot_state_hash(), **copy,
+                    tail=command_tail(ros.of(b).zid, ros.of(a).zid, count, start=sender.start))
+    wait_until(lambda: len(refusals) == 2)
+    assert all("(count, publisher" in r and "jumps more than" in r for r in refusals), refusals
+    with caplog.at_level(logging.WARNING, logger="xblick"):
+        for k in range(5):
+            assert commands.send(joints={"j": 0.2 + 0.01 * k}) is not None
+        wait_until(lambda: len(got) == 6)
+        wait_until(lambda: commands.status()["refused_by_reader"].startswith("2 count"))
+    lines = [r.getMessage() for r in caplog.records if "refused 2 command(s) of this sender" in r.getMessage()]
+    assert len(lines) == 1 and "as count" in lines[0], lines
+    assert reader._subscriber.status_values() == {f"refused/{commands._publisher.gid.hex()}": "2 count"}
+    put_command(a, "robot", "arms", a_payload(), robot_state_hash(), **copy,
+                tail=command_tail(ros.of(b).zid, ros.of(a).zid, sender.count + MAX_COUNT_STEP, start=sender.start))
+    wait_until(lambda: len(got) == 7)
+    for p in (commands, clock, reader):
+        p.close()
+
+
+def test_a_new_start_of_one_gid_starts_a_new_count(sessions):
+    """N8: the count is kept per (gid, start): a sender that starts again with the same gid (a fixed Zenoh id, a
+    token the reader never saw go) has a new start, and its counts from 1 are taken; the old chain still refuses a
+    count that does not advance."""
+    a, b = sessions
+    got, refusals = [], []
+    reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    for k in range(3):
+        commands.send(joints={"j": 0.1 * k})
+    wait_until(lambda: len(got) == 3)
+    gid, old = commands._publisher.gid, commands._sender.start
+    put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=gid,
+                tail=command_tail(ros.of(b).zid, ros.of(a).zid, 1, start="fedcba9876543210"))
+    wait_until(lambda: len(got) == 4)
+    put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=gid,
+                tail=command_tail(ros.of(b).zid, ros.of(a).zid, 3, start=old))
+    wait_until(lambda: refusals)
+    assert "(count, publisher" in refusals[0] and "does not advance" in refusals[0], refusals
+    commands.send(joints={"j": 0.9})
+    wait_until(lambda: len(got) == 5)
+    assert reader.refused == 1
+    for p in (commands, clock, reader):
+        p.close()
+
+
+def test_a_callback_that_raises_stops_the_reader_visibly(sessions):
+    """N4: the callback raises once: check() raises it, the reader takes no more commands, the later ones are refused
+    (stopped) and counted without growing the queue, the controller's status says commands_stopped with the error,
+    and the sender sees its commands refused as stopped (refused_by_reader)."""
+    a, b = sessions
+    got = []
+
+    def take(command):
+        got.append(command)
+        if len(got) == 1:
+            raise RuntimeError("boom")
+
+    reader = CommandSubscriber(b, "robot", "arms", take)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    commands.send(joints={"j": 0.0})
+    wait_until(lambda: reader._error is not None)
+    with pytest.raises(RuntimeError, match="boom"):
+        reader.check()
+    for k in range(5):
+        commands.send(joints={"j": 0.1 * (k + 1)})
+        time.sleep(0.02)
+    wait_until(lambda: reader.refused == 5)
+    assert len(got) == 1 and reader._queue == []
+    values = reader._subscriber.status_values()
+    assert "boom" in values[ros.STOPPED_KEY], values
+    wait_until(lambda: "stopped" in commands.status()["refused_by_reader"])
+    for p in (commands, clock, reader):
+        p.close()
+
+
+def test_state_of_made_up_and_gone_publishers_is_bounded(sessions):
+    """Minor findings: a publisher that goes takes its said entries, chains, refusals and last stamp with it; raw puts
+    of many made-up gids leave at most ros.MAX_SAID "said once" entries (the review's probe P4 left one per gid)."""
+    a, b = sessions
+    refusals = []
+    reader = CommandSubscriber(b, "robot", "arms", lambda c: None, on_refused=refusals.append)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    gid = commands._publisher.gid
+    commands.send(joints={"j": 0.1})
+    put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=gid,
+                tail=command_tail("0123abcd", ros.of(a).zid, 5))
+    wait_until(lambda: gid in reader._subscriber._refusals and gid in reader._last_ns)
+    assert any(w[1:] == (gid,) for w in reader._subscriber._said if isinstance(w, tuple))
+    commands.close()
+    wait_until(lambda: gid not in reader._subscriber._announced)
+    assert gid not in reader._subscriber._counts and gid not in reader._subscriber._refusals
+    assert gid not in reader._last_ns
+    assert not any(w[1:] == (gid,) for w in reader._subscriber._said if isinstance(w, tuple))
+    n = ros.MAX_SAID + 50
+    for i in range(n):
+        put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=i.to_bytes(16, "big"),
+                    tail=command_tail(ros.of(b).zid, ros.of(a).zid, 1))
+    wait_until(lambda: reader.refused >= n + 1, timeout=20)
+    assert len(reader._subscriber._said) <= ros.MAX_SAID and reader._subscriber._refusals == {}
+    clock.close()
+    reader.close()
+
+
+def test_a_command_not_sent_returns_none_and_is_not_counted_as_sent(sessions):
+    """Minor findings: a deadline out of range (a negative one; C++ checked it, Python did not) and a put that found
+    no subscriber in that instant are not sent: send() returns None, unsent counts them, sent does not."""
+    a, b = sessions
+    reader = CommandSubscriber(b, "robot", "arms", lambda c: None)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    sender = commands._sender
+    real_target = sender.clock.target
+    sender.clock.target = lambda node=None: (ros.of(b).zid, -2**62)
+    assert commands.send(joints={"j": 0.1}) is None
+    assert "out of range" in sender.last_unsent and sender.sent == 0 and sender.count == 0
+    sender.clock.target = real_target
+    sender.publisher.put = lambda payload, tail=None: False  # the reader went in that instant
+    assert commands.send(joints={"j": 0.2}) is None
+    assert "no subscriber at the put" in sender.last_unsent and sender.sent == 0 and sender.unsent == 2
+    for p in (commands, clock, reader):
+        p.close()
+
+
+def test_two_threads_sending_at_once_keep_their_counts_in_order(sessions):
+    """Minor finding M-f: two threads put commands at once; each count goes out after the one before, so the reader
+    refuses none for its count."""
+    a, b = sessions
+    taken = []
+    reader = ros.of(b).node.subscriber(topics.controller_command("robot", "arms"), RobotState.TYPE,
+                                       lambda payload, sample: taken.append(sample.command["count"]))
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    sender = commands._sender
+    payload = a_payload()
+
+    def burst():
+        for _ in range(300):
+            sender.put(payload)
+
+    threads = [threading.Thread(target=burst) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    wait_until(lambda: len(taken) + reader.refused >= sender.sent, timeout=10)
+    assert reader.refused == 0 and taken == sorted(taken), (reader.refused, sender.sent)
+    for p in (commands, clock, reader):
+        p.close()

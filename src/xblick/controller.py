@@ -57,7 +57,7 @@ from .msg import (DiagnosticArray, DiagnosticStatus, Float64MultiArray, Header, 
                   Transform, TransformStamped, Vector3, Wrench, WrenchStamped)
 from .parameters import ParameterClient
 from .robot import RobotStatePublisher, RobotStateSubscriber
-from .session import close_at_exit, forget_at_exit
+from .session import STOPPED, close_at_exit, forget_at_exit
 
 
 MAX_COMMAND_AGE = 0.25  # s: a command stamped further off the controller's clock is refused
@@ -117,8 +117,12 @@ class CommandPublisher:
     its status (``<controller>/status``, ``ControllerPublisher.status``) gives, with a deadline ``lead`` s ahead on
     that clock and a count. ``node``: the controller's session when several controllers' statuses come on the topic
     (else such a command is not sent). The newest command goes out, one the network cannot take is dropped, as in 0.5.
-    A command is not sent while no reader is matched or no controller's clock is known; ``unsent`` counts them, and a
-    warning line says it at most every ros.UNSENT_LINE_S s; :meth:`ready` waits until commands can go out."""
+    A command is not sent while no reader is matched or no controller's clock is known, or while two controllers'
+    clocks are and ``node`` names neither (the safer rule); :meth:`send` then returns None, ``unsent`` counts them,
+    ``status()["last_unsent"]`` says why, and a warning line says it at most every ros.UNSENT_LINE_S s; :meth:`ready`
+    waits until commands can go out. A clock counts only from a status whose publisher ROS's graph announces with the
+    status's session (spec 9.10.7). The controller's refusals of this client's commands, which its status carries,
+    show in ``status()["refused_by_reader"]`` and in one warning line per case."""
 
     def __init__(self, session: zenoh.Session, robot: str, controller: str, root_frame: str,
                  lead: float = MAX_COMMAND_AGE, node: str | None = None):
@@ -150,17 +154,17 @@ class CommandPublisher:
             time.sleep(0.01)
         return True
 
-    def send(self, poses: dict | None = None, joints: dict | None = None, stamp_ns: int | None = None) -> int:
+    def send(self, poses: dict | None = None, joints: dict | None = None, stamp_ns: int | None = None) -> int | None:
         """``poses``: {controlled frame: (position, quaternion [w, x, y, z])} in the root frame; ``joints``:
         {name: position}. ``stamp_ns``: the command's time (default: now, the wall clock, which gives the controller
-        its latency). Returns the stamp, also of a command not sent (``unsent``, the class's docstring)."""
+        its latency), newer than the last one given. Returns the stamp when the command went out, None when it was not
+        sent (the class's docstring; ``status()["last_unsent"]`` says why). It does not raise for that."""
         stamp_ns = time.time_ns() if stamp_ns is None else int(stamp_ns)
         if stamp_ns <= self._last_ns:
-            raise ValueError(f"command stamp {stamp_ns} is not newer than the last one sent, {self._last_ns}")
+            raise ValueError(f"command stamp {stamp_ns} is not newer than the last one given, {self._last_ns}")
         message = command_message(Command(stamp_ns, self.root_frame, dict(poses or {}), dict(joints or {})))
-        self._sender.put(bytes(message.serialize()))
         self._last_ns = stamp_ns
-        return stamp_ns
+        return stamp_ns if self._sender.put(bytes(message.serialize())) else None
 
     def close(self):
         self._sender.close()
@@ -182,7 +186,13 @@ class CommandSubscriber:
     or lies more than ``max_ahead`` s ahead, and one whose count does not advance from its publisher's last are
     refused the same way; the deadline is checked again right before the callback. A sender learns this reader's
     clock from the controller's status: publish it with ``ControllerPublisher.status`` on this session, else no client
-    sends (ros.CommandSender)."""
+    sends (ros.CommandSender); the status then also carries this reader's refusals per publisher and whether it
+    stopped (spec 9.10.6), which the senders read.
+
+    A callback that raises stops the reader for good, visibly (spec 9.10.5): :meth:`check` raises the error, the
+    commands still queued and every later one are refused (``stopped``, counted in :attr:`refused`, not given to
+    ``on_refused``), nothing is queued any more, and the controller's status says ``commands_stopped`` with the
+    error. A new CommandSubscriber takes commands again."""
 
     def __init__(self, session: zenoh.Session, robot: str, controller: str, callback: Callable[[Command], None],
                  on_refused: Callable[[str], None] | None = None, max_age: float = MAX_COMMAND_AGE,
@@ -201,6 +211,7 @@ class CommandSubscriber:
         self._subscriber = ros.of(session).node.subscriber(topics.controller_command(robot, controller),
                                                            RobotState.TYPE, self._on_sample,
                                                            on_refused=self._refuse)
+        self._subscriber.on_publisher_gone(self._forget)
         if max_ahead is not None:
             self._subscriber.max_ahead_ns = round(max_ahead * 1e9)
         self._thread = threading.Thread(target=self._run, name="xblick-commands", daemon=True)
@@ -223,12 +234,21 @@ class CommandSubscriber:
         return (f"command: stamped {off:+.3f} s from now (more than {self.max_age} s: too old, or the clocks of "
                 "client and controller disagree)")
 
+    def _forget(self, gid: bytes):
+        """A publisher's token went (ros.RosSubscriber.on_publisher_gone): its last stamp goes with it."""
+        with self._lock:
+            self._last_ns.pop(gid, None)
+
     def _refuse(self, reason: str):
         with self._lock:
+            if self._error is not None:  # stopped: counted, nothing queued
+                self.refused += 1
+                return
             self._queue.append(f"command: {reason}")
             self._lock.notify_all()
 
     def _on_sample(self, payload: bytes, sample):
+        case = "payload"  # the case of a refusal here, in the publisher's refusals (RosSubscriber.note_refused)
         try:
             command = command_of(RobotState.deserialize(payload))
             item = command
@@ -237,19 +257,27 @@ class CommandSubscriber:
         except ValueError as error:
             item = f"command: {error}"
         with self._lock:
+            if self._error is not None:  # stopped (the class's docstring): refused, nothing queued
+                self.refused += 1
+                self._subscriber.note_refused(sample.gid, STOPPED)
+                return
             if isinstance(item, Command):
                 item = self._age(item) or item
+                case = "age"
             if isinstance(item, Command):
                 last = self._last_ns.get(sample.gid, -1)
                 if item.stamp_ns <= last:
                     item = (f"command: stamp {item.stamp_ns} is not newer than the last one taken from its publisher "
                             f"({sample.gid.hex()[:8]}), {last}")
+                    case = "stale"
                 else:
                     self._last_ns[sample.gid] = item.stamp_ns
             if isinstance(item, Command):
                 if sample.command is None:  # the reader takes no command without its object (ros.RosSubscriber)
                     raise ros.RosError(f"{self._subscriber.topic}: a command without its object reached the reader")
-                item = (item, sample.command["deadline_ns"])
+                item = (item, sample.command["deadline_ns"], sample.gid)
+            else:
+                self._subscriber.note_refused(sample.gid, case)
             self._queue.append(item)
             self._lock.notify_all()
 
@@ -267,11 +295,14 @@ class CommandSubscriber:
                 if self._closed:
                     return
                 ready, self._queue = self._queue, []
-            for item in ready:
+            for k, item in enumerate(ready):
                 try:
                     if isinstance(item, tuple):  # it may have waited behind a slow callback
-                        command, deadline_ns = item
-                        item = self._late(deadline_ns) or self._age(command) or command
+                        command, deadline_ns, gid = item
+                        late = self._late(deadline_ns)
+                        item = late or self._age(command) or command
+                        if isinstance(item, str):
+                            self._subscriber.note_refused(gid, "late" if late else "age")
                     if isinstance(item, str):
                         self.refused += 1
                         if self._on_refused is not None:
@@ -279,8 +310,20 @@ class CommandSubscriber:
                     else:
                         self._callback(item)
                 except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
-                    self._error = error
+                    self._stop(error, ready[k + 1:])
                     return
+
+    def _stop(self, error: BaseException, unrun: list):
+        """A callback raised (the class's docstring): no more commands, the queued ones refused as stopped."""
+        why = f"its callback raised {type(error).__name__}: {error}"
+        with self._lock:
+            self._error = error
+            left, self._queue = unrun + self._queue, []
+            self.refused += len(left)
+            for item in left:
+                if isinstance(item, tuple):
+                    self._subscriber.note_refused(item[2], STOPPED)
+        self._subscriber.stop_commands(why)
 
     def close(self):
         forget_at_exit(self)
@@ -343,6 +386,8 @@ class ControllerPublisher:
                                         cdr_encoding(DiagnosticArray))
         self._instance = instance
         self._zid = ros.of(session).zid
+        self._ros = ros.of(session)
+        self._command_topic = topics.controller_command(robot, instance)
 
     def records(self, records: np.ndarray):
         """Publish recorded cycles (count x len(fields)): the batch on record, per record joint_states, tf, wrench."""
@@ -385,13 +430,18 @@ class ControllerPublisher:
     def status(self, values: dict):
         """The status at the controller's status rate (module docstring): e.g. active, level, commands_accepted,
         commands_rejected, last_reject_reason. It also carries ``zid`` and ``clock_ns`` (ros.clock_values): the clock
-        of this session's command reader, which senders follow for the deadline (spec 9.10.7)."""
-        taken = [k for k in ros.CLOCK_KEYS if k in values]
+        of this session's command reader, which senders follow for the deadline (spec 9.10.7), and that reader's
+        values (``refused/<gid hex>`` per publisher, ``commands_stopped``; Ros.command_status, spec 9.10.6). The
+        status must come from the reader's own session: a status of another session makes every command
+        ``not_target``."""
+        taken = [k for k in values if k in ros.CLOCK_KEYS or k == ros.STOPPED_KEY
+                 or str(k).startswith(ros.REFUSED_PREFIX)]
         if taken:
-            raise ValueError(f"status: {', '.join(taken)} are the command clock's values (spec 9.10.7), set by "
-                             "status()")
+            raise ValueError(f"status: {', '.join(taken)} are the command clock's and command reader's values (spec "
+                             "9.10.6, 9.10.7), set by status()")
         self._status.put(bytes(_status_array("status", self._instance,
-                                             {**values, **ros.clock_values(self._zid)}).serialize()))
+                                             {**values, **ros.clock_values(self._zid),
+                                              **self._ros.command_status(self._command_topic)}).serialize()))
 
     def close(self):
         for p in (self._state, self._hands, self._records, self._diagnostics, self._status):
