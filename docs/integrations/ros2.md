@@ -2,8 +2,8 @@
 
 Durchblick uses the message types, the conventions and the wire format of ROS 2, and it needs no ROS installation.
 Every program is a ROS 2 node on `rmw_zenoh_cpp` (ROS 2 Lyrical). This page states what is compatible, what our
-programs add to ROS's format, how you try it with ROS 2's own tools, and how ROS 2 nodes on DDS read the topics
-through a bridge. The exact format is in the [wire specification](../project/one-wire-format-spec.md).
+programs add to ROS's format, and how you try it with ROS 2's own tools. The exact format is in the
+[wire specification](../project/one-wire-format-spec.md).
 
 ## What is identical
 
@@ -17,10 +17,11 @@ through a bridge. The exact format is in the [wire specification](../project/one
 | Calibration files | the YAML format of `camera_calibration`. `CameraInfo.read_file` reads it and `write_file` writes it. |
 | Recordings | MCAP files with ROS 2 schemas, which ROS 2 tools open. `ros2 bag play` of a recording feeds tf2 from its `/tf_static`, and `xblick play` plays bags of `ros2 bag record` ([recording](../guides/recording.md)). |
 
-## Take part in ROS 2
+## Every program is a ROS node
 
-Every command and every node is a ROS node. It needs `rmw_zenoh_cpp` 0.10.6 or newer on the ROS side. A publisher
-sends a form only while a subscriber of its address exists. Any Zenoh subscriber counts, also one on `**`.
+Every command and every node is a ROS 2 node on Zenoh. The ROS side needs ROS 2 Lyrical with `rmw_zenoh_cpp`
+0.10.6 or newer. Durchblick itself needs no ROS installation. A publisher sends a form only while a subscriber of its
+[address](../concepts/addresses.md) exists. Any Zenoh subscriber counts, also one on `**`.
 
 Our programs add these parts to ROS's format. A ROS node ignores them or does not see them.
 
@@ -32,9 +33,9 @@ Our programs add these parts to ROS's format. A ROS node ignores them or does no
 | Types that ROS lacks | `xblick_msgs` on keys of ROS's format, with the hashes of our definitions. |
 
 The keys and the attachment are `rmw_zenoh_cpp`'s format, which ROS 2 itself does not define. Nodes on another RMW,
-such as one on DDS, do not use Zenoh and see nothing of it. For them see
-[ROS 2 on DDS through a bridge](#ros-2-on-dds-through-a-bridge). A Jazzy node gets no images, compressed images or
-clouds from our publishers. Other types work.
+such as one on DDS, do not use Zenoh and see nothing of it ([ROS 2 on DDS](#ros-2-on-dds)). ROS 2 Jazzy is no
+target. A Jazzy node gets no images, compressed images or clouds from our publishers, because it reads only the
+topic's own key ([Addresses](../concepts/addresses.md#why-nothing-goes-on-k)). Other types work.
 
 | Option | Meaning |
 | --- | --- |
@@ -188,7 +189,7 @@ has priority: once one answers, the subscriber moves to it and takes its ring on
 A publisher belongs to a program of ours when its session declares a program ([protocol](../concepts/protocol.md)).
 Such a publisher answers its stream's info record, so its stream is read in the form that `auto` selects.
 Each session's ROS graph learns which sessions declare a program from their declaration tokens, which it follows as
-it follows ROS's publisher tokens. A program declares itself before it takes part in ROS, so its declaration arrives
+it follows ROS's publisher tokens. A program declares itself before it declares its ROS node, so its declaration arrives
 first, also under heavy load.
 
 `xblick hz usb_cam` therefore reads a ROS camera on `/usb_cam/image_raw`. A node with `--camera lab/cam` reads
@@ -246,15 +247,12 @@ The frames arrive as plain CDR, with the input's stamp and frame id and the scal
 shows the names of other nodes' outputs. The `ResizeNode` of Isaac ROS 5.1 publishes its output from host memory, so
 a reader with a `device` gets the bytes as well ([GPU frames from ROS publishers](#gpu-frames-from-ros-publishers)).
 
-A Lyrical publisher sends images, compressed images and clouds on keys of its own for each kind of subscriber. Our
-readers of these types announce themselves as subscribers that take plain CDR. An image reader with a `device`
-announces itself as one that takes CUDA buffers, and reads its own key `/_buf/<its gid>`. A Lyrical publisher then sends them the
-usual bytes on the topic's key with the suffix `/_buf_cpu`, and our readers read that key as well. A Jazzy publisher
-sends on the topic's key, which our readers read as before
-([protocol](../concepts/protocol.md#ros-2-on-rmw_zenoh)). Our publishers send on the topic's key as well. One case
-differs: while a ROS reader takes the frames of a `CameraPublisher` with `cuda_device` as CUDA buffers, that publisher
-sends on the buffer keys only. Our readers then get the bytes on `/_buf_cpu`
-([GPU frames for ROS readers](#gpu-frames-for-ros-readers)).
+A Lyrical publisher sends images, compressed images and clouds on [addresses](../concepts/addresses.md) below the
+topic's key, one for each kind of subscriber. Our readers of these types announce themselves as subscribers that
+take plain CDR. A Lyrical publisher then sends them the bytes on the topic's key with the suffix `/_buf_cpu`. An
+image reader with a `device` announces itself as one that takes CUDA buffers, and reads its own address
+`/_buf/<its gid>`. Our readers also read the topic's key, on which a Lyrical publisher sends while it has not seen
+every reader yet.
 
 ## Several cameras and tf
 
@@ -262,7 +260,8 @@ All transforms go to ROS's global `/tf` and `/tf_static`, as tf2 and rviz expect
 every camera and every robot frame needs a name of its own. `xblick test-camera`, `xblick cam` and `xblick video`
 name a stream's frame after the stream by default, with `/` written as `_`. The test camera's stream
 `test/camera/color` has the frame `test_camera_color`, and with `--pose` also `test_camera_color_optical`. Give
-another name with `--frame-id`. Our keys `<camera>/tf` and `<camera>/tf_static` stay as they are.
+another name with `--frame-id`. A reader of transforms keeps every transform of `/tf` and `/tf_static`, as a ROS tf
+buffer does. Its `camera` argument names no topic.
 
 A program checks its transforms in two ways and writes one error line per frame:
 
@@ -279,12 +278,13 @@ before it in the same way.
 
 ## The clock
 
-A ROS node with `use_sim_time` reads ROS's global `/clock`. Our worlds publish their clock on `<world>/clock`, which
-ROS sees as `/<world>/clock`. Start the program that publishes the clock with `--ros-clock <world>/clock`, such as
-`--ros-clock sim/clock`. That key then goes to `/clock` instead of `/<world>/clock`, and ROS nodes need no remap. The
-key must be of type `rosgraph_msgs/msg/Clock`, else the program stops with one line. A program that has published no
-such key 1 s after its start writes one warning line and goes on, because a simulation may publish its clock later.
-The option names one key and chooses nothing by itself. Give it to one program per domain, because ROS has one `/clock` per domain.
+A ROS node with `use_sim_time` reads ROS's global `/clock`. Our worlds publish their clock on `/<world>/clock`.
+Start the program that publishes the clock with `--ros-clock <world>/clock`, such as `--ros-clock sim/clock`. That
+topic then also goes to `/clock`, with the same messages and a publisher of its own, and ROS nodes need no remap.
+The topic must be of type `rosgraph_msgs/msg/Clock`, else the program stops with one line. A program that has no
+publisher of that topic 1 s after its start writes one warning line and goes on, because a simulation may publish its
+clock later. The option names one topic and chooses nothing by itself. Give it to one program per domain, because ROS
+has one `/clock` per domain.
 
 ## Parameters and services
 
@@ -312,14 +312,17 @@ read-only, so that a ROS tool offers no field that every set refuses.
 any ROS node. A set goes out only after exactly one node answered a list_parameters read. This check is best effort.
 The set then goes out once and carries no deadline.
 
-Our other services are offered to ROS only where a ROS service type fits exactly. None does today.
+Every service with a message type is a ROS service. A service without one stays on our own key.
 
 | Service | ROS |
 | --- | --- |
-| parameters (`rcl_interfaces/srv/*`) | offered |
-| the recorder's control (`xblick/<name>/control`, text or JSON) | not offered, no ROS type |
-| a controller's `torque_step` (`xblick_msgs/srv/TorqueStep`) | not offered, no ROS type |
-| a controller manager's services | served by a robot's bridge, not by this package |
+| parameters (`rcl_interfaces/srv/*`) | ROS services of the node |
+| a controller's `/<robot>/controller/<instance>/torque_step` (`xblick_msgs/srv/TorqueStep`) | a ROS service, readable for a ROS node once a package `xblick_msgs` exists |
+| a controller manager's `/<robot>/controller_manager/<service>` (`controller_manager_msgs/srv/*`, and `xblick_msgs/srv/*` for creating controllers and reading configs) | ROS services, served by a robot's software or a bridge to it |
+| the recorder's control (own key `xblick/<domain>/<name>/control`, text or JSON) | not offered, no ROS type |
+
+A command service, such as a parameter set, a controller switch or a torque step, checks the node and the deadline
+that our caller puts after ROS's 33 bytes ([Commands](#commands)).
 
 ## One router for both
 
@@ -330,10 +333,10 @@ A Zenoh router serves our programs and ROS nodes alike. Both default to port 744
 
 ## Try it with ROS 2's tools
 
-These commands need a shell with ROS 2 Jazzy or Lyrical (such as `source /opt/ros/jazzy/setup.bash`) and
+These commands need a shell with ROS 2 Lyrical (such as `source /opt/ros/lyrical/setup.bash`) and
 `RMW_IMPLEMENTATION=rmw_zenoh_cpp`. Keep `ROS_DOMAIN_ID` the same in both shells, or pass `--ros-domain`.
 
-On Lyrical, add `--no-daemon` to `ros2 topic echo` and `ros2 topic info -v`. With the daemon, Lyrical's `ros2`
+Add `--no-daemon` to `ros2 topic echo` and `ros2 topic info -v`. With the daemon, Lyrical's `ros2`
 command stops there with `unknown tag 'rclpy.topic_endpoint_info.TopicEndpointInfo'`, also between ROS nodes alone.
 `ros2 topic echo` with an explicit QoS option, such as `--qos-durability`, works with the daemon. `ros2 topic hz` has
 no `--no-daemon` option and works without it. `ros2 node list`, `ros2 topic list` and `ros2 param` work either way.
@@ -351,7 +354,7 @@ no `--no-daemon` option and works without it. `ros2 node list`, `ros2 topic list
    ros2 node list                                   # /test/camera/xblick_test_camera
    ros2 topic list                                  # /test/camera/color/image_raw, .../camera_info, /tf_static, ...
    ros2 topic hz /test/camera/color/image_raw
-   ros2 topic echo /test/camera/color/camera_info --once          # Lyrical: add --no-daemon
+   ros2 topic echo /test/camera/color/camera_info --once --no-daemon
    ros2 topic echo /tf_static --qos-durability transient_local --once
    ros2 run tf2_ros tf2_echo world test_camera_color_optical
    rviz2                                            # Image display on /test/camera/color/image_raw, TF display
@@ -391,14 +394,15 @@ images' frame. `ros2 topic list` and `ros2 node list` show the names of other no
 
 ## C++ and ROS 2
 
-The C++ API takes part in ROS 2 as the Python API does, with the same keys, tokens, QoS and attachment
-([C++](../reference/cpp-api.md#ros-2)). A test compares both sides byte for byte. A session in ROS 2 (the default of
-`SessionOptions::ros`) mirrors `CameraPublisher`, `PointCloudPublisher`, `TransformPublisher`,
-`StaticTransformPublisher`, `RobotStatePublisher`, `DiagnosticsPublisher`, `ImuPublisher` and `MessagePublisher` to
-ROS, and `Parameters` serves the six parameter services on the program's node with the same rules as in Python. A publisher that offers only
-its rings, such as a relay's, offers nothing to ROS.
+The C++ API writes the same format as the Python API, with the same keys, addresses, tokens, QoS and attachment
+([C++](../reference/cpp-api.md#ros-2)). A test compares both sides byte for byte. Every session of
+`open_session` is a ROS node. `CameraPublisher`, `PointCloudPublisher`, `TransformPublisher`,
+`StaticTransformPublisher`, `RobotStatePublisher`, `DiagnosticsPublisher`, `ImuPublisher` and `MessagePublisher`
+publish ROS topics. `Parameters` serves the six parameter services on the program's node with the same rules as in
+Python, and `ParameterClient` calls them on any ROS node. A publisher that offers only its rings, such as a relay's,
+sends only ring notes, which no stock ROS reader reads.
 
-Three differences remain:
+Two differences remain:
 
 - `rmw_zenoh` keeps `/tf_static` for late subscribers with zenoh-ext's advanced publisher. zenoh-c offers it only with
   its unstable API, which its standalone release lacks. The C++ publisher answers late subscribers with its own
@@ -407,84 +411,12 @@ Three differences remain:
 - C++ answers each ROS call at once in Zenoh's callback thread; it has no rounds and no cap per round. A ROS set whose
   writer blocks therefore also blocks that Zenoh thread, and with it the other traffic that thread delivers. A set
   refused because sets through ROS are off is refused before its parameters are decoded.
-- The C++ API offers no `ParameterClient` for a ROS node yet.
 
-## ROS 2 on DDS through a bridge
+## ROS 2 on DDS
 
-ROS 2 nodes on a DDS middleware (`rmw_cyclonedds_cpp`, `rmw_fastrtps_cpp`) read Durchblick's topics through
-`zenoh-bridge-ros2dds` of Eclipse Zenoh. The bridge runs next to the ROS nodes. It connects to a Durchblick router as
-a Zenoh client and writes each Zenoh sample unchanged to DDS. Durchblick's payloads are already ROS 2 messages in CDR,
-so the ROS nodes read them as they are. Durchblick's programs need no option for this. Their part in ROS 2 on
-`rmw_zenoh` uses other keys, which the bridge does not carry.
-
-You need `zenoh-bridge-ros2dds` of the Zenoh version that Durchblick uses (1.10). The bridge needs no ROS
-installation.
-
-What works through the bridge:
-
-- Topics with a ROS 2 message reach ROS nodes on Cyclone DDS and on Fast DDS. Examples are `image_raw`,
-  `image_raw/compressed`, `camera_info`, `cloud`, `<camera>/tf` and `<camera>/diagnostics`.
-- A ROS subscriber with the durability "transient local" gets `<camera>/tf_static` also when it starts after the
-  camera. Durchblick answers the bridge's request for the latched message.
-- `ros2 service call` reaches the parameter services of a Durchblick node, when the ROS side uses Cyclone DDS. The
-  bridge offers services to Cyclone DDS only.
-
-### Run the bridge
-
-The steps show one PC on which Durchblick and the ROS nodes run, with ROS discovery limited to that PC.
-
-1. Start the router and a camera, here the test camera with a fixed pose:
-
-   ```bash
-   xblick router
-   xblick test-camera --pose 0 0 1.5 0 10 0
-   ```
-
-2. Start the bridge in client mode. Give it the ROS side's domain id and distribution:
-
-   ```bash
-   CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterface address="127.0.0.1"/></Interfaces></General></Domain></CycloneDDS>' \
-   ROS_DISTRO=jazzy zenoh-bridge-ros2dds client -e tcp/127.0.0.1:7447 --no-multicast-scouting \
-     -d 0 --ros-automatic-discovery-range LOCALHOST
-   ```
-
-   `CYCLONEDDS_URI` binds the bridge's DDS to the loopback interface. With `LOCALHOST`, the ROS nodes talk over
-   loopback. The bridge's DDS chooses a network interface of its own, and without this setting the two sides do not
-   find each other. Leave the setting out when the ROS nodes run on other PCs.
-
-3. Read a topic on the ROS side. Name the message type:
-
-   ```bash
-   export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
-   ros2 topic echo --once /test/camera/color/camera_info sensor_msgs/msg/CameraInfo
-   ros2 topic echo --once --qos-durability transient_local /test/camera/tf_static tf2_msgs/msg/TFMessage
-   ```
-
-   `ros2 topic list` shows a Durchblick topic only while a ROS subscriber of it exists. The bridge creates the DDS
-   writer of a topic when a ROS node subscribes, with the type that the subscriber names. For the same reason,
-   `ros2 topic echo` and `ros2 topic hz` need the type on the command line.
-
-4. Call a parameter service of a node, for example of `cam/azurekinect`:
-
-   ```bash
-   ros2 service call /cam/azurekinect/list_parameters rcl_interfaces/srv/ListParameters "{}"
-   ```
-
-### Limits of the bridge
-
-These limits hold for ROS 2 nodes behind `zenoh-bridge-ros2dds`:
-
-- A camera's transforms arrive on `/<camera>/tf` and `/<camera>/tf_static`. ROS's tf2 reads `/tf` and `/tf_static`.
-  The bridge's option `-n /<camera>` maps the camera's keys to the ROS root, which serves one camera per bridge.
-- `ros2 param` does not find Durchblick's nodes, because the ROS graph has no node of their names. Use
-  `ros2 service call` for their parameter services.
-- The bridge carries data from Durchblick to ROS only. Durchblick's subscribers do not read what ROS nodes publish
-  through the bridge. Such samples carry no Durchblick encoding, and no publisher answers their stream's info query.
-- ROS subscribers receive every frame as a message over Zenoh and DDS. Shared memory and the CUDA ring serve
-  Durchblick's own subscribers only.
-- `ros2 bag record` of named topics records nothing. The recorder waits until the topics appear in the ROS graph.
-  The bridge creates a topic only for a reader that names its type, so the topics never appear. Record on the direct
-  route through `rmw_zenoh` instead.
+ROS 2 nodes on a DDS middleware, such as `rmw_cyclonedds_cpp` or `rmw_fastrtps_cpp`, do not reach Durchblick's
+topics. Durchblick publishes on the keys of `rmw_zenoh_cpp` only. `zenoh-bridge-ros2dds` of Eclipse Zenoh maps DDS
+topics to keys of its own format, which no program of ours uses. Run the ROS nodes on `rmw_zenoh_cpp`.
 
 ## GPU frames for ROS readers
 
@@ -517,15 +449,13 @@ A publisher of ours with `cuda_device` sends a frame as a CUDA buffer while all 
 7. The reader keeps the last 59 messages of its topic at most (`KEEP_LAST` with a depth up to 59). A reader that
    keeps more, or all messages, gets the bytes, because the pool of 64 blocks cannot hold back that many queued
    frames.
-8. No reader of the topic is older than Lyrical. A Jazzy reader reads only the topic's key, and then all readers of
-   that topic get the bytes there.
 
-A reader that accepts the backend and misses one of these conditions gets the bytes. The publisher prints one line
-that names the reason.
+A reader that accepts the backend and misses one of these conditions gets the bytes on its private address. The
+publisher prints one line that names the reason.
 
 The publisher keeps the CUDA ring as it is. While at least one such reader is there, it copies each frame on the GPU
-into a block of a small pool of its own and sends the block's descriptor to the reader. The reader maps the block in
-place. The publisher allocates nothing before the first such reader appears, and it removes the blocks and their
+into a block of a small pool of its own and sends the block's descriptor to the reader's private address
+`K/_buf/<its gid>` ([Addresses](../concepts/addresses.md)). The reader maps the block in place. The publisher allocates nothing before the first such reader appears, and it removes the blocks and their
 files when it closes.
 
 The publisher never waits for a reader. It rewrites a block only when no reader holds the block. It also waits until
@@ -592,23 +522,23 @@ stale and is skipped.
 ## Wire format
 
 The [protocol](../concepts/protocol.md#ros-2-on-rmw_zenoh) page lists the keys, the attachment, the tokens and the
-type hashes of the part in ROS 2.
+type hashes. [Addresses](../concepts/addresses.md) explains the keys below a topic of a buffer type. The
+[wire specification](../project/one-wire-format-spec.md) fixes every byte.
 
 ## Status and limits
 
 - The type hashes of `vision_msgs` are those of `ros-jazzy-vision-msgs` 4.1.1. They equal the hashes of
   `vision_msgs` 4.2.0 in a Lyrical installation.
-- A Jazzy subscriber gets no images, compressed images or clouds from a Lyrical publisher. Lyrical sends these
-  types on keys that Jazzy does not read. This holds between ROS nodes as well, so a program of ours cannot change
-  it. Lyrical subscribers get these types from Jazzy publishers and from ours.
+- ROS 2 Jazzy is no target. A Jazzy subscriber gets no images, compressed images or clouds from our publishers or
+  from a Lyrical publisher, because it reads only the topic's own key. Other types work.
 - Each `xblick` command is a ROS node while it runs, such as `/xblick_hz`. Two such commands at once share a name
   and each warns once.
-- A subscriber of every key (`**`), such as the traffic meter of the terminal interface, also receives the ROS
-  copies while a ROS subscriber has them sent. The terminal interface shows and counts our keys only.
+- A subscriber of every key (`**`), such as the traffic meter of the terminal interface, matches every address of
+  every topic. While it runs, every publisher sends its bytes and writes its rings.
 - The C++ tool `xblick-cpp-camera` keeps its fixed frame `TestCamera`. It serves the tests, which compare its bytes.
 - A ROS camera that `xblick record` recorded plays as a stream of ours only when its topics follow image_transport's
   names (`/<base>/image_raw` and `/<base>/camera_info`). An image topic of another name, such as `/resize/image`,
-  plays on its key and its ROS topic, which the tools then take for the ROS copy of `xblick play`.
+  plays on its topic as it is.
 - The terminal interface's Graph marks a ROS node's session only when the routers' admin space knows the session.
 - A ROS 2 reader gets GPU frames as CUDA buffers only from a `CameraPublisher` with `cuda_device`, only on
   `rmw_zenoh`, and only on the publisher's PC and GPU ([GPU frames for ROS readers](#gpu-frames-for-ros-readers)).
@@ -618,5 +548,5 @@ type hashes of the part in ROS 2.
 - The CUDA buffer backend keeps a registry in `/dev/shm`, which the first Linux user's ROS node or GPU subscriber of
   ours creates. A ROS node of a second user with the backend then fails to start on that PC. This is a limit of the
   backend.
-- [ROS 2 by default](../project/ros-roadmap.md) collects the facts behind the part in ROS 2 and the options that
-  would change our own keys.
+- [One wire format](../project/one-wire-format.md) states the design and the risks that stay.
+- ROS 2 nodes on DDS do not reach our topics ([ROS 2 on DDS](#ros-2-on-dds)).
