@@ -1310,30 +1310,35 @@ def test_a_command_playback_waits_for_its_reader_and_starts_at_the_first_command
         rig.close(lonely)
 
 
-@pytest.mark.parametrize("how", ["new session", "the reader alone"])
+@pytest.mark.parametrize("how", ["new session", "the reader alone", "the clock alone"])
 def test_a_command_playback_ends_when_its_reader_goes(tmp_path, caplog, how):
     """B4 (probe_play (f), probe_play_restart): the reader is pinned at the start. When the controller restarts in a
-    new session after 10 commands, or its command reader alone closes while its clock goes on, the command channels
-    end with one line; the new reader gets nothing. Before the fix the sender followed the new session by itself,
-    1.99 s after the restart, from index 107 of 200."""
+    new session after 10 commands, when its command reader alone closes while its clock goes on, or when its clock
+    (its status) stops, the command channels end with one line; a new reader gets nothing. Before the fix the sender
+    followed the new session by itself, 1.99 s after the restart, from index 107 of 200."""
     from test_controller import Clock
     from xblick.controller import CommandSubscriber
-    rig = _CommandRig(tmp_path, count=100)
+    rig = _CommandRig(tmp_path, count=200)
     player = recording.Player(rig.a, [rig.path], commands=True)
     got2 = []
     try:
         with caplog.at_level("WARNING", logger="xblick"):
             thread = rig.run(player)
             wait_until(lambda: len(rig.got) >= 10)
-            rig.reader.close()
-            if how == "new session":
+            if how != "the clock alone":
+                rig.reader.close()
+            if how != "the reader alone":
                 rig.clock.close()
+            if how == "new session":
                 rig.parts += [CommandSubscriber(rig.c, "robot", "arms", lambda cmd: got2.append(cmd.stamp_ns)),
                               Clock(rig.c)]
             thread.join(30)
-        assert got2 == [] and len(rig.got) < 20, (len(rig.got), got2)
+        # the clock alone: commands go on while its last status is fresh (2 s, ros.CLOCK_FRESH_S), then they end
+        most = 10 + (2.5 / 0.02 if how == "the clock alone" else 10)
+        assert got2 == [] and len(rig.got) < most and len(rig.got) < len(rig.stamps), (len(rig.got), got2)
         lines = [r.getMessage() for r in caplog.records if "the command channels end" in r.getMessage()]
         assert len(lines) == 1 and "it does not go on with another reader" in lines[0], lines
+        assert ("a command not sent" in lines[0]) == (how == "the clock alone"), lines
     finally:
         rig.close(player)
 
