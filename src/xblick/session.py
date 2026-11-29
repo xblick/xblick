@@ -426,23 +426,32 @@ def collect(handler, what: str, timeout: float, cancel=None) -> list:
     with the replies that came, counts the query in ``not_finalized`` and logs it once per selector. The thread reads in
     Rust without the GIL, and no Python callback runs per reply: a query under GIL load costs what iterating the get
     costs. Error replies (``r.ok`` None) are kept as they came. A reader still reading when the program ends (a query
-    asked in a daemon thread, or one Zenoh did not finalize) is waited for at its end (``join_at_exit``)."""
+    asked in a daemon thread, or one Zenoh did not finalize) is waited for at its end (``join_at_exit``).
+
+    In the close at the end of the program (``exit_began``: a close of a recorder that the program left open asks the
+    counts) no thread can be started any more: the channel is then polled in the calling thread, within the same
+    deadline."""
     got: list = []
+    if exit_began():
+        ended = _poll_replies(handler, got, deadline_of(timeout))
+        if not ended and cancel is not None:
+            cancel.cancel()
+    else:
+        def drain():
+            for reply in handler:
+                got.append(reply)
 
-    def drain():
-        for reply in handler:
-            got.append(reply)
-
-    reader = threading.Thread(target=drain, name=f"replies {what}", daemon=True)
-    reader.start()
-    join_at_exit(reader, f"the query {what}")
-    reader.join(deadline_of(timeout))
-    if reader.is_alive() and cancel is not None:
-        cancel.cancel()  # the query ended by us: a query Zenoh did not finalize makes Session.close() wait for good
-        reader.join(1.0)
-    if not reader.is_alive():
-        _exit_threads.pop(reader, None)
-    if reader.is_alive() or (cancel is not None and cancel.is_cancelled):
+        reader = threading.Thread(target=drain, name=f"replies {what}", daemon=True)
+        reader.start()
+        join_at_exit(reader, f"the query {what}")
+        reader.join(deadline_of(timeout))
+        if reader.is_alive() and cancel is not None:
+            cancel.cancel()  # the query ended by us: a query Zenoh did not finalize makes Session.close() wait for good
+            reader.join(1.0)
+        if not reader.is_alive():
+            _exit_threads.pop(reader, None)
+        ended = not reader.is_alive()
+    if not ended or (cancel is not None and cancel.is_cancelled):
         with _not_finalized_lock:
             not_finalized[what] = not_finalized.get(what, 0) + 1
             first = not_finalized[what] == 1
@@ -451,6 +460,28 @@ def collect(handler, what: str, timeout: float, cancel=None) -> list:
                         f"{timeout:g} s): going on with the {len(got)} replies that came")
         return list(got)
     return got
+
+
+EXIT_POLL_S = 0.005  # s: how often the close at exit looks at a query's channel (collect)
+
+
+def _poll_replies(handler, got: list, deadline: float) -> bool:
+    """Takes a query's replies into ``got`` without a thread, until Zenoh closes the channel (True) or ``deadline`` s
+    passed (False)."""
+    end = time.monotonic() + deadline
+    while True:
+        try:
+            reply = handler.try_recv()
+        except zenoh.ZError as error:
+            if "closed" not in str(error):  # eclipse-zenoh 1.x: "channel is empty and closed"
+                raise
+            return True
+        if reply is not None:
+            got.append(reply)
+        elif time.monotonic() >= end:
+            return False
+        else:
+            time.sleep(EXIT_POLL_S)
 
 
 def replies(session: zenoh.Session, selector: str, timeout: float, liveliness: bool = False, **get_options) -> list:

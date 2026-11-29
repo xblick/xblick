@@ -2049,12 +2049,17 @@ def _status_line(status: dict) -> str:
 
 def _sync(table: DataTable, rows: dict, ordered: bool = False):
     """The table's rows made ``rows`` (row key -> cells), sorted by key (``ordered``: in the dict's order), without
-    clearing it (the cursor stays)."""
+    clearing it (the cursor stays). A column is as wide as its widest cell now: Textual's DataTable only widens a
+    column for new rows, also after ``clear``, so a long name that went (another connection's, a folded prefix)
+    kept the next columns off a narrow screen."""
     present = [key.value for key in table.rows]
     wanted = list(rows) if ordered else sorted(rows)
     if (present != wanted) if ordered else (set(present) != set(rows)):
         cursor = table.cursor_row
         table.clear()
+        for column in table.columns.values():
+            if column.auto_width:
+                column.content_width = column.label.cell_len  # the new rows widen it again (Column.content_width)
         for key in wanted:
             table.add_row(*rows[key], key=key)
         if rows:

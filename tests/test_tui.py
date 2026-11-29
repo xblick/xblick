@@ -387,6 +387,34 @@ def run_app(app, test, size=(160, 50)):
     asyncio.run(main())
 
 
+def test_a_column_narrows_again_when_its_long_cell_goes():
+    """Textual's DataTable only widens a column for new rows, also after clear(): a long name of another connection
+    kept the Hz column off an 80-column screen for good (tests/test_tui_pty.py). ``_sync`` fits the columns to the
+    rows it shows."""
+    from textual.app import App
+    from textual.widgets import DataTable
+
+    class One(App):
+        def compose(self):
+            yield DataTable()
+
+    app = One()
+
+    async def test(pilot):
+        table = app.query_one(DataTable)
+        table.add_column("topic", key="key")
+        table.add_column("Hz", key="hz")
+        tui._sync(table, {"a": ("x" * 120, "1.0"), "b": ("short", "2.0")}, ordered=True)
+        await pilot.pause()
+        assert table.columns["key"].content_width == 120
+        tui._sync(table, {"b": ("short", "2.0")}, ordered=True)
+        await pilot.pause()
+        assert table.columns["key"].content_width == len("short")
+        assert table.columns["hz"].content_width == len("Hz") + 1  # "2.0"
+
+    run_app(app, test, size=(80, 24))
+
+
 def test_app_shows_topics_nodes_reports_and_graph(fake, tmp_path):
     app = tui.XblickApp(fake.connection(), tui.Presets(tmp_path / "presets.json"), discover_every=0.5)
 

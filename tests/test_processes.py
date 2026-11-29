@@ -262,6 +262,41 @@ def test_a_close_at_exit_that_stalls_ends_the_program():
     assert 0.5 <= took < 3.0, took
 
 
+RECORDER_LEFT_OPEN = """
+import sys
+
+from xblick import recording
+from xblick.camera import CountedPublisher, cdr_encoding
+from xblick.msg import Clock, Time
+from xblick.session import open_session
+
+session = open_session(local_router=False)
+publisher = CountedPublisher(session, "sim/clock", cdr_encoding(Clock), blocking=True)
+recorder = recording.Recorder(session, sys.argv[1], name="left_open", split=0)
+recorder.record(keys=["sim/clock"], blocking=True, log_time="header", file="left.mcap")
+for k in range(10):
+    publisher.put(bytes(Clock(Time.from_ns(1_000_000_000 + k)).serialize()))
+print("xblick-test-recorder: ends", flush=True)
+"""
+
+
+def test_a_blocking_recorder_left_open_is_closed_at_the_end(tmp_path):
+    """A blocking recording that the program did not stop is closed at its end (close_at_exit), and that close asks
+    the publishers' counts: no thread can be started there any more, so the query is read without one. It failed
+    with "can't create new thread at interpreter shutdown" (a test that failed before it closed its Recorder)."""
+    script = subprocess.Popen([sys.executable, "-c", RECORDER_LEFT_OPEN, str(tmp_path)], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV)
+    try:
+        out, err = script.communicate(timeout=30)
+    finally:
+        if script.poll() is None:
+            script.kill()
+            script.communicate()
+    assert "xblick-test-recorder: ends\n" in out, out + err
+    assert script.returncode == 0 and "Traceback" not in err and "can't create new thread" not in err, out + err
+    assert (tmp_path / "left.mcap").stat().st_size > 0
+
+
 LEFT_OPEN = """
 import atexit
 import importlib.util

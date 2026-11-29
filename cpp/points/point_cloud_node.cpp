@@ -505,7 +505,7 @@ namespace xblick
         const std::uint64_t skipped = m.skipped_total;
         DiagnosticStatus status;
         status.name = "point_cloud";
-        status.hardware_id = m.output;
+        status.hardware_id = m.camera;
         const auto transport = [](const std::unique_ptr<ImageSubscriber>& s) -> std::string {
             if (not s)
             {

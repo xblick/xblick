@@ -141,12 +141,15 @@ The recorder then blocks when its queue is full, and Zenoh holds the blocking pu
 because the publisher's samples would be lost. A blocking publisher that appears later under a wildcard key is
 found within one second.
 
-**At the stop,** the recorder asks every blocking publisher for its count. It waits up to 5 s for samples that are
-still under way. It then checks each key by the sequence numbers in the attachments: every sample that was put
-after "ready" must be in the file. For a key found after "ready", the check starts at its first sample.
+**At the stop,** the recorder asks every blocking publisher for its count. Several publishers may share a topic,
+such as a robot's transforms and a camera's pose on `/tf`: each one counts for itself, and the recorder tells their
+samples apart by the publisher's gid. It waits up to 5 s for samples that are still under way. It then checks each
+publisher by the sequence numbers in the attachments: every sample that was put after "ready" must be in the file.
+For a publisher found after "ready", the check starts at its first sample.
 
-A lost sample, or two publishers on one key, is an error (`RecordingError`, or `ok: false` with the counts over
-Zenoh). The file is complete all the same, and its metadata states what is missing.
+A lost sample is an error (`RecordingError`, or `ok: false` with the counts over Zenoh). The error names the key and
+the first 8 hex digits of the publisher's gid. The file is complete all the same, and its metadata states what is
+missing.
 
 **Effect.** We sent 2000 samples of 1 MB to a subscriber that needed 2 ms per sample. With blocking, all 2000
 arrived, and the publisher was held up for 3.7 s. Without blocking, 325 arrived. Measured on 2026-11-03 on an AMD
@@ -298,6 +301,16 @@ for n, spec in enumerate(specs):
         sim.event(step.t_ns, "success" if spec_succeeded else "failure")
     # after the block the file is complete and checked. A missing sample raises RecordingError.
     print(rec.result["check"]["counts"])
+```
+
+`counts` holds one entry per key, with the sums `received`, `sent`, `expected` and `lost` over its blocking
+publishers, and `publishers` with the same four counts per publisher gid. A publisher on a key of ours, such as the
+world's `events`, has no gid; its entry under `publishers` has the key `""`. The `publishers` field of "ready" has the
+same level: per key `sent` and `matched`, and per gid `sent`, `seq` and `matched`.
+
+```python
+{"sim/joint_states": {"received": 2000, "sent": 2000, "expected": 2000, "lost": 0,
+                      "publishers": {"5f0c...": {"received": 2000, "sent": 2000, "expected": 2000, "lost": 0}}}}
 ```
 
 ### With a recorder node

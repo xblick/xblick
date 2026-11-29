@@ -188,9 +188,10 @@ class SentCount:
         self._lock = threading.Lock()  # sent and seq change together
         self.sent = 0
         self.seq = 0
-        self._base = topics.sent(topics.domain_of(session), self.key)
+        self._domain = topics.domain_of(session)
         # a topic's: one queryable below <topic>/sent, answering with the gid of the moment
-        self._queryable = session.declare_queryable(self._base + ("/*" if gid is not None else ""), self._answer)
+        self._queryable = session.declare_queryable(
+            topics.sent(self._domain, self.key, "*" if gid is not None else None), self._answer)
 
     @property
     def gid(self) -> str:
@@ -199,7 +200,7 @@ class SentCount:
 
     @property
     def _key(self) -> str:
-        return self._base + (f"/{self.gid}" if self._gid is not None else "")
+        return topics.sent(self._domain, self.key, self.gid if self._gid is not None else None)
 
     def count(self, seq: int):
         """One more sample put, with our seq ``seq``."""
@@ -262,7 +263,7 @@ class CountedPublisher:
     """The samples of one topic, each with our part of the attachment and a seq that grows by one. ``key``: a topic
     (``/robot/joint_states``) or a name of ours (``robot/joint_states``, the topic ``/robot/joint_states``);
     ``encoding``: the message type (a Message class, its type name, or cdr_encoding's). ``blocking``: reliable with
-    keep-all history and blocking congestion control (spec 13.3), and the count on ``<topic>/sent`` (SentCount), for
+    keep-all history and blocking congestion control (spec 13.3), and the count on ``<topic>/sent/<gid>`` (SentCount), for
     recordings that must have every sample (the default drops). ``ros_tf``: ROS's global ``/tf`` in place of the
     topic (a camera's, a robot's, a world's transforms), its frames checked (Ros.check_tf). ``zid``: our part of the
     attachment names the publishing session (diagnostics). Not thread-safe (call put from one thread)."""
@@ -319,7 +320,7 @@ class CameraPublisher:
     feature maps). ``labels``: the pixels are ids (0 none, e.g. a segmenter's instances); the info record says so,
     and ``xblick rerun`` draws them over the camera's images. ``blocking``: the bytes of image_raw, the compressed
     form and camera_info reliable with keep-all history (a slow reader, a recorder, holds ``publish`` up instead of
-    losing frames), and their counts on ``<topic>/sent`` (SentCount); the rings drop as always. The default drops.
+    losing frames), and their counts on ``<topic>/sent/<gid>`` (SentCount); the rings drop as always. The default drops.
 
     With ``cuda_device``, a stock reader that accepts CUDA buffers gets a frame that is in the CUDA ring as one
     (ros_cuda.py); a stock reader with another backend gets the bytes on its private address."""

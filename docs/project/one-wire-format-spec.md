@@ -632,10 +632,21 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
 | `xblick/<domain>/<base>/info/<PC id>/<id>` | liveliness token | a stream publisher, `<id>` 16 hex digits |
 | `xblick/<domain>/<base>/want/<PC id>/<id>` | liveliness token | a reader that wants a ring on that PC |
 | `xblick/<domain>/<camera>/<node>/<name>/info` | queryable | the detections' info record, JSON |
-| `xblick/<domain>/<topic without the leading />/sent` | queryable | a blocking publisher's count, JSON, `v` 1 |
+| `xblick/<domain>/<topic without the leading />/sent/<gid>` | queryable | a blocking publisher entity's count, JSON, `v` 1 |
+| `xblick/<domain>/<name>/sent` | queryable | a blocking publisher's count on a key of ours (JSON samples), JSON, `v` 1 |
 | `xblick/<domain>/<world>/events` | samples | task events, JSON, `v` 1 |
 | `xblick/<domain>/<name>/control` | samples and queryable | the record and play node's commands, text or JSON |
 | `xblick/<domain>/<name>/status` | samples and queryable | its status, JSON |
+
+A blocking publisher answers its count per publisher entity, as several publishers share one topic (a robot's
+transforms, a world's bodies and a camera's pose on `/tf`). `<gid>` is the entity's gid as 32 lowercase hex digits in
+byte order, as in `K/_buf/<gid>` (section 6), and the gid that the entity's samples carry in ROS's 33 bytes. The record
+is `{"v":1,"key":"<topic without the leading />","gid":"<gid>","sent":<samples put>,"seq":<our seq of the last
+one>,"matched":<a reader is known>}`. A publisher on a key of ours has no gid: its record has no `gid` and its key ends
+in `/sent`. A recorder asks `xblick/<domain>/<pattern>/sent/**` and checks each publisher's samples, told apart by the
+gid in their attachment, against that publisher's count. A rename of the node changes its entities' gids, and the
+count's key and record follow it. **Choice of the spec:** `v` stays 1, because the key changed and no reader of 0.5
+asks it.
 
 In the tables of sections 9 and 15.1, "own key `X`" is the key `xblick/<domain>/X` of this section.
 

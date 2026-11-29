@@ -244,9 +244,16 @@ def detections_info(domain: int, camera: str, node: str, name: str) -> str:
     return own(domain, f"{check_name(f'{camera}/{node}/{name}')}/{INFO}")
 
 
-def sent(domain: int, name: str) -> str:
-    """The key of a blocking publisher's count of topic ``name``: ``xblick/<domain>/<topic without />/sent``."""
-    return own(domain, f"{check_name(name)}/{SENT}")
+def sent(domain: int, name: str, gid: str | None = None) -> str:
+    """The key of a blocking publisher's count (spec 11): ``xblick/<domain>/<name>/sent`` for a key of ours,
+    ``xblick/<domain>/<topic without />/sent/<gid>`` for a topic's publisher entity. ``gid``: 32 lowercase hex
+    digits, or ``*`` for the pattern of every entity of the topic."""
+    key = own(domain, f"{check_name(name)}/{SENT}")
+    if gid is None:
+        return key
+    if gid != "*" and not re.fullmatch(r"[0-9a-f]{32}", gid):
+        raise ValueError(f"a publisher's gid is 32 lowercase hex digits or *, not {gid!r}")
+    return f"{key}/{gid}"
 
 
 def clock(world: str) -> str:
