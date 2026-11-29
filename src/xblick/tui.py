@@ -495,6 +495,22 @@ def topic_tree(keys, collapsed: set[str] = frozenset(), cells: dict | None = Non
     return rows
 
 
+def served_nodes(session: zenoh.Session, tokens: Iterable[str]) -> dict[str, str]:
+    """The nodes that serve ROS's parameter services, by their list_parameters services' tokens (spec 9.5), as
+    ``<namespace>/<name>`` -> the zid of their session; not this interface's own node."""
+    suffix = "/" + parameters.P.LIST_PARAMETERS
+    own_zid = str(session.info.zid())
+    served = {}
+    for key in tokens:
+        try:
+            token = ros.parse_token(key)
+        except ros.RosError:
+            continue
+        if token.kind == ros.SERVICE and token.topic.endswith(suffix) and token.zid != own_zid:
+            served[token.topic[:-len(suffix)].lstrip("/")] = token.zid
+    return served
+
+
 def pose_topics(network: survey.Network | None) -> list[str]:
     """The keys for ``xblick rerun --trajectory``: a node's ``<camera>/<node>/tf``. Not ROS's global ``/tf``, where
     the cameras' poses of 0.5's ``<camera>/tf`` and the robots' frames are (spec 9.3): its frames form a tree below
@@ -691,6 +707,7 @@ class Discovery:
     # camera topics (ros.CAMERA_TYPES) of sessions that are no programs of ours (ROS camera drivers)
     ros_cameras: dict[str, list[str]] = dataclasses.field(default_factory=dict)
     ros_publishers: list[ros.Token] = dataclasses.field(default_factory=list)
+    served: set[str] = dataclasses.field(default_factory=set)  # the nodes with parameters (_with_parameters)
 
 
 def statuses(session: zenoh.Session, timeout: float = 0.5) -> dict[str, dict]:
@@ -1029,6 +1046,7 @@ class XblickApp(App):
     def _discover_thread(self, session: zenoh.Session, generation: int):
         worker = get_current_worker()
         missing_since: dict[str, float] = {}  # peers the admin space shows and this peer has no link to, since when
+        listed: dict[tuple[str, str], bool] = {}  # (node, its session) -> whether it has parameters (asked once)
         while not worker.is_cancelled:
             started = time.monotonic()
             try:
@@ -1038,6 +1056,7 @@ class XblickApp(App):
                 found.origins = sorted(str(z) for z in session.info.routers_zid())
                 found.unreachable = self._unreachable(session, found.network, missing_since)
                 found.drawn_over = self._rerun_drawn_over(session)
+                found.served = self._with_parameters(session, served_nodes(session, found.tokens), listed)
                 if getattr(session, "ros", None) is not None:  # its graph made at the first look, filled after
                     graph = session.ros.graph
                     found.ros_cameras = ros.camera_streams(graph)
@@ -1058,6 +1077,21 @@ class XblickApp(App):
                    and not self._discover_now.is_set()):
                 time.sleep(0.05)
             self._discover_now.clear()
+
+    @staticmethod
+    def _with_parameters(session: zenoh.Session, served: dict[str, str], listed: dict) -> set[str]:
+        """The nodes of ``served`` (node -> its session's zid) that have parameters, as 0.5 listed only those (its
+        ``<node>/parameters`` token): every program serves the services of ROS's parameters in 0.6, also one without
+        any. Each node is asked once per session (its list_parameters, ``listed``); one that does not answer in time
+        is shown, and asked again in the next round."""
+        for key, zid in served.items():
+            if (key, zid) in listed:
+                continue
+            try:
+                listed[(key, zid)] = bool(parameters.ParameterClient(session, key, timeout=1.0).list())
+            except (TimeoutError, RuntimeError):  # not known now: shown, asked again
+                continue
+        return {key for key, zid in served.items() if listed.get((key, zid), True)}
 
     def _unreachable(self, session: zenoh.Session, network, missing_since: dict[str, float]) -> list[str]:
         """As a peer: the peers of the admin space it has had no link to for UNREACHABLE_S (their locators are not
@@ -1093,18 +1127,8 @@ class XblickApp(App):
         self._show_nodes()
         self._show_graph()
         self._show_rerun_streams()
-        # the nodes offering parameters: their list_parameters services' tokens (spec 9.5)
-        suffix = "/" + parameters.P.LIST_PARAMETERS
-        own_zid = str(self.session.info.zid()) if self.session is not None else ""
-        served = set()
-        for key in found.tokens:
-            try:
-                token = ros.parse_token(key)
-            except ros.RosError:
-                continue
-            # not this interface's own node (every session is a ROS node with the services)
-            if token.kind == ros.SERVICE and token.topic.endswith(suffix) and token.zid != own_zid:
-                served.add(token.topic[:-len(suffix)].lstrip("/"))
+        # the nodes with parameters (served_nodes, _with_parameters)
+        served = found.served
         # a node is gone once its token is missing from SERVED_ROUNDS rounds in a row: a round's liveliness query
         # can miss tokens on a loaded PC, and the pane then opened another node
         self._served_missing = {key: 0 if key in served else self._served_missing.get(key, 0) + 1

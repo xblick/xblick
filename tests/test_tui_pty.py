@@ -180,10 +180,11 @@ def test_parameters_in_a_real_terminal(fake, terminal, tmp_path, size):  # noqa:
         terminal.connect(fake.endpoint)
         terminal.press("5")
         terminal.wait(f"{CAMERA}/tracker")
-        # every program is a ROS node with parameter services: the list is fake_camera, then the tracker (sorted;
-        # the interface's own node is left out)
-        terminal.wait("fake_camera")
-        terminal.press("Home", "ArrowDown", "Enter")
+        # every program is a ROS node with parameter services; the list has only the nodes with parameters, as in
+        # 0.5: the tracker (the fake camera has none; the interface's own node is left out)
+        time.sleep(2.0)  # a few rounds of discovery: a node without parameters would be listed by now
+        assert "fake_camera" not in terminal.screen(), terminal.screen()
+        terminal.press("Home", "Enter")
         terminal.wait("max_boxes")
         terminal.wait("string  read-only")
         terminal.press("Tab", "Tab")  # the checkbox, then max_boxes
