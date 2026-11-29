@@ -2125,6 +2125,13 @@ class RosSubscriber(_Entity):
                     refusal = (session.COUNT, f"its count {fields['count']} does not advance (last taken {last})")
                 else:
                     self._counts[gid_] = fields["count"]
+        if refusal is not None and refusal[0] == session.PLAIN:
+            # an option to accept such commands: issue #52 (github.com/xblick/xblick/issues/52)
+            self._once(("plain", gid_), f"{self.topic}: a command without xblick's part of the attachment (from "
+                       f"{gid_.hex()}, a stock ROS node or ros2 topic pub?) is refused: commands come from xblick's "
+                       "API (docs/integrations/ros2.md#commands)", logging.ERROR)
+            self._refuse(f"{self.topic}: a command without xblick's part of the attachment")
+            return None
         if refusal is not None:
             self._refuse_command(refusal[0], gid_, refusal[1])
             return None
@@ -2165,23 +2172,19 @@ class RosSubscriber(_Entity):
             self._once(("hash", attachment.gid), f"{self.topic}: a publisher ({attachment.gid.hex()}) sends "
                        f"{self.type_name} of another definition ({self._hashes(theirs)}); its samples are decoded "
                        "as this reader's type")
-        meta = frame_meta(attachment)
-        if meta is None:
-            self._once(("tail", attachment.gid), f"{self.topic}: a publisher ({attachment.gid.hex()}) sends "
-                       "attachment bytes after ROS's 33 that are no object of ours; its samples are taken without them")
-            meta = {}
         command = None
-        if self.command and not meta and not accepts_plain_command():
-            # spec 9.9.3; an option to accept such commands: issue #52 (github.com/xblick/xblick/issues/52)
-            self._once(("plain", attachment.gid), f"{self.topic}: a command without xblick's part of the attachment "
-                       f"(from {attachment.gid.hex()}, a stock ROS node or ros2 topic pub?) is refused: commands come "
-                       "from xblick's API (docs/integrations/ros2.md#commands)", logging.ERROR)
-            self._refuse(f"{self.topic}: a command without xblick's part of the attachment")
-            return
-        if self.command and meta:  # spec 9.10: the command object's checks
+        if self.command and not accepts_plain_command():  # spec 9.9.3, 9.10: the one check of a command sample
             command = self._command_of(attachment)
             if command is None:
                 return
+            meta = frame_meta(attachment) or {}
+        else:
+            meta = frame_meta(attachment)
+            if meta is None:
+                self._once(("tail", attachment.gid), f"{self.topic}: a publisher ({attachment.gid.hex()}) sends "
+                           "attachment bytes after ROS's 33 that are no object of ours; its samples are taken "
+                           "without them")
+                meta = {}
         try:
             payload = sample.payload.to_bytes()
             if self._gpu is not None:

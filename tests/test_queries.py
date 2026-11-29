@@ -1366,6 +1366,70 @@ def test_python_and_cpp_read_an_attachment_alike(name, data, receipt, effect):
     assert (py[7], py[8]) == (receipt, effect), f"{name}: {py}"
 
 
+def topic_table() -> list:
+    """(name, the bytes after ROS's 33 of a command topic's sample, the case expected; "" taken) for the reader of
+    session "me" at NOW (spec 9.10.4; the publisher and count checks are the reader's, test_controller)."""
+    def obj(**changes) -> bytes:
+        o = {"v": 1, "seq": 1, "publish_ns": 1, "source": "", zs.COMMAND_FIELD: 1, "node": "me",
+             "deadline_ns": NOW + 10**8, "count": 1, "zid": "them"}
+        o.update(changes)
+        return json.dumps({k: v for k, v in o.items() if v is not None}).encode()
+    return [
+        ("good", obj(), ""),
+        ("33 bytes only", b"", zs.PLAIN),
+        ("another program's object", b'{"x":1}', zs.PLAIN),
+        ("v true", obj(v=True), zs.PLAIN),
+        ("v 1.0", obj().replace(b'"v": 1,', b'"v": 1.0,', 1), zs.PLAIN),
+        ("v 2", obj(v=2), zs.PLAIN),
+        ("no v", obj(v=None), zs.PLAIN),
+        ("leading whitespace", b" " + obj(), zs.PLAIN),
+        ("no JSON", b"{garbage", zs.PLAIN),
+        ("the minimal object (the review's probe)", b'{"v":1}', zs.NO_COMMAND),
+        ("a frame object", b'{"v":1,"seq":4,"publish_ns":5,"source":"cam"}', zs.NO_COMMAND),
+        ("the command field only", b'{"v":1,"xblick_command":1}', zs.MALFORMED),
+        ("version 2", obj(**{zs.COMMAND_FIELD: 2}), zs.MALFORMED),
+        ("version true", obj(**{zs.COMMAND_FIELD: True}), zs.MALFORMED),
+        ("no node", obj(node=None), zs.MALFORMED),
+        ("empty zid", obj(zid=""), zs.MALFORMED),
+        ("no zid", obj(zid=None), zs.MALFORMED),
+        ("no deadline", obj(deadline_ns=None), zs.MALFORMED),
+        ("negative deadline", obj(deadline_ns=-1), zs.MALFORMED),
+        ("float deadline", obj(deadline_ns=1.5), zs.MALFORMED),
+        ("no count", obj(count=None), zs.MALFORMED),
+        ("count 0", obj(count=0), zs.MALFORMED),
+        ("count true", obj(count=True), zs.MALFORMED),
+        ("count as text", obj(count="2"), zs.MALFORMED),
+        ("count 2^63", obj(count=2**63), zs.MALFORMED),
+        ("count int64 max", obj(count=2**63 - 1), ""),
+        ("depth 17", obj()[:-1] + b', "x": ' + b"[" * 16 + b"]" * 16 + b"}", zs.MALFORMED),
+        ("longer than 64 KiB", obj(pad="x" * 70000), zs.MALFORMED),
+        ("field below the top level", b'{"v":1,"a":{"xblick_command":1}}', zs.MALFORMED),
+        ("another reader", obj(node="other"), zs.NOT_TARGET_CASE),
+        ("deadline now", obj(deadline_ns=NOW), zs.EXPIRED_CASE),
+        ("deadline passed", obj(deadline_ns=NOW - 1), zs.EXPIRED_CASE),
+        ("1 s ahead", obj(deadline_ns=NOW + 10**9), ""),
+        ("1 s + 1 ns ahead", obj(deadline_ns=NOW + 10**9 + 1), zs.AHEAD),
+        ("INT64_MAX ahead", obj(deadline_ns=2**63 - 1), zs.AHEAD),
+        ("unknown fields", obj(meta={"a": [1, 2.5, None]}), ""),
+    ]
+
+
+@pytest.mark.parametrize("name,tail,case", topic_table(), ids=[c[0] for c in topic_table()])
+def test_python_and_cpp_read_a_topic_command_alike(name, tail, case):
+    """One table of command topic objects (spec 9.10) through session.check_topic_command and topic_command_late
+    and through C++'s check_topic_command and topic_command_late (xblick._core): the same case and fields."""
+    from xblick import _core
+
+    refusal, fields = zs.check_topic_command(tail, "me")
+    if refusal is None:
+        refusal = zs.topic_command_late(fields["deadline_ns"], NOW)
+    py = (refusal[0] if refusal else "", *(fields.get(k) for k in ("node", "zid", "deadline_ns", "count")))
+    cpp = tuple(_core.topic_command(tail, "me", NOW, zs.TOPIC_MAX_AHEAD_NS))
+    assert py[0] == cpp[0] == case, f"{name}: Python {py}, C++ {cpp}"
+    if case in ("", zs.NOT_TARGET_CASE, zs.EXPIRED_CASE, zs.AHEAD):
+        assert py == cpp, f"{name}: Python {py}, C++ {cpp}"
+
+
 def test_the_sender_refuses_absurd_deadlines():
     """A target whose clock reading puts the deadline out of int64 is not sent to; a timeout above 24 h is refused."""
     with pytest.raises(RuntimeError, match="not sent: the deadline on the node of session z is out of range"):

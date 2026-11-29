@@ -654,11 +654,14 @@ def _parse_attachment(attachment, ros_head: bool = False) -> tuple[str, str, dic
     return parse_command_bytes(data)
 
 
-def parse_command_bytes(data: bytes) -> tuple[str, str, dict]:
+def parse_command_bytes(data: bytes, marked: bool = True) -> tuple[str, str, dict]:
     """``_parse_attachment`` of the bytes of our object alone (after ROS's 33 bytes, or on a key of ours): the one
     parser of every command object, of a service's request and reply and of a command topic's sample (spec 9.10;
-    C++ ``parse_command_attachment``). ``count`` is the field of a topic command (an integer like ``deadline_ns``)."""
-    if f'"{COMMAND_FIELD}"'.encode() not in data:
+    C++ ``parse_command_object``). ``count`` is the field of a topic command (an integer like ``deadline_ns``), ``v``
+    a sample's object's version. ``marked`` False (a command topic's sample): the bytes are read by the same rules
+    also without the bytes ``"xblick_command"``, and an object without the field at its top level is kind ``none``
+    with its fields."""
+    if marked and f'"{COMMAND_FIELD}"'.encode() not in data:
         return "none", "", {}
     what = f"its {COMMAND_FIELD} attachment "
     if len(data) > MAX_BYTES:
@@ -676,13 +679,13 @@ def parse_command_bytes(data: bytes) -> tuple[str, str, dict]:
         return "invalid", what + "is no valid JSON", {}
     if _depth(record) > MAX_DEPTH:
         return "invalid", what + f"is nested deeper than {MAX_DEPTH}", {}
-    if COMMAND_FIELD not in record:
+    if COMMAND_FIELD not in record and marked:
         return "invalid", what + f"names {COMMAND_FIELD} below its top level", {}
     fields = {"version": _field(record, COMMAND_FIELD, int), "node": _field(record, "node", str),
               "deadline_ns": _field(record, "deadline_ns", int), "zid": _field(record, "zid", str),
               "clock_ns": _field(record, "clock_ns", int), "checked": _field(record, "checked", list),
-              "count": _field(record, "count", int)}
-    return "ours", "", fields
+              "count": _field(record, "count", int), "v": _field(record, "v", int)}
+    return ("ours" if COMMAND_FIELD in record else "none"), "", fields
 
 
 def refuse_on_receipt(kind: str, problem: str, fields: dict, zid: str) -> tuple[str, str] | None:
@@ -734,14 +737,20 @@ def check_topic_command(tail: bytes, zid: str) -> tuple[tuple[str, str] | None, 
     """``(refusal, fields)`` of the bytes after ROS's 33 of a command topic's sample, for the reader of session
     ``zid``: ``refusal`` None or ``(case, reason)`` (the module's comment above), ``fields`` the parser's
     (``parse_command_bytes``). Never raises."""
-    from . import ros
-    if ros.frame_meta(ros.Attachment(0, 0, bytes(ros.GID_SIZE), bytes(tail))) in (None, {}):
-        return (PLAIN, "it has no xblick object after ROS's 33 bytes (a stock ROS node, ros2 topic pub?)"), {}
-    kind, problem, fields = parse_command_bytes(bytes(tail))
-    if kind == "none":
-        return (NO_COMMAND, f"its object has no {COMMAND_FIELD} (no node, deadline and count)"), fields
+    tail = bytes(tail)
+    plain = (PLAIN, "it has no xblick object after ROS's 33 bytes (a stock ROS node, ros2 topic pub?)")
+    if tail[:1] != b"{":  # the object from the first byte on, as a sample's (ros.frame_meta)
+        return plain, {}
+    marked = f'"{COMMAND_FIELD}"'.encode() in tail
+    kind, problem, fields = parse_command_bytes(tail, marked=False)
     if kind == "invalid":
-        return (MALFORMED, problem), fields
+        return ((MALFORMED, problem) if marked else plain), fields
+    if fields["v"] != 1:  # ros.TAIL_VERSION: no sample's object of ours
+        return plain, fields
+    if kind == "none":
+        if marked:
+            return (MALFORMED, f"its object names {COMMAND_FIELD} below its top level"), fields
+        return (NO_COMMAND, f"its object has no {COMMAND_FIELD} (no node, deadline and count)"), fields
     if fields["version"] != COMMAND_VERSION:
         return (MALFORMED, f"its {COMMAND_FIELD} is not version {COMMAND_VERSION}"), fields
     if (not fields["node"] or not fields["zid"] or fields["deadline_ns"] is None or fields["deadline_ns"] < 0

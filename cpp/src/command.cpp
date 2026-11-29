@@ -6,7 +6,6 @@
 #include <stdexcept>
 #include <variant>
 
-#include "json.hpp"
 #include "xblick/protocol.hpp"
 
 namespace xblick
@@ -386,9 +385,14 @@ namespace xblick
 
     CommandAttachment parse_command_attachment(std::string_view bytes)
     {
+        return parse_command_object(bytes, true);
+    }
+
+    CommandAttachment parse_command_object(std::string_view bytes, bool marked)
+    {
         CommandAttachment a;
         const std::string marker = "\"" + std::string(p::kCommandField) + "\"";
-        if (bytes.find(marker) == std::string_view::npos)
+        if (marked and bytes.find(marker) == std::string_view::npos)
         {
             return a;  // another program's attachment
         }
@@ -407,12 +411,14 @@ namespace xblick
         try
         {
             const std::map<std::string, Value> o = Parser(bytes).top();
-            if (not o.count(std::string(p::kCommandField)))
+            const bool top = o.count(std::string(p::kCommandField)) > 0;
+            if (not top and marked)
             {
                 a.problem = what + "names " + std::string(p::kCommandField) + " below its top level";
                 return a;
             }
-            a.kind = CommandAttachment::Kind::ours;
+            a.kind = top ? CommandAttachment::Kind::ours : CommandAttachment::Kind::none;
+            a.frame_version = field<std::int64_t>(o, "v");
             a.version = field<std::int64_t>(o, p::kCommandField.data());
             a.deadline_ns = field<std::int64_t>(o, "deadline_ns");
             a.clock_ns = field<std::int64_t>(o, "clock_ns");
@@ -484,25 +490,6 @@ namespace xblick
 
     namespace
     {
-        // rule 5.3.4 as ros::tail_is_frame reads it: one JSON object from the first byte on, with the integer v 1
-        bool frame_object(std::string_view tail)
-        {
-            const std::size_t last = tail.find_last_not_of(" \t\r\n");
-            if (tail.empty() or tail.front() != '{' or last == std::string_view::npos or tail[last] != '}')
-            {
-                return false;
-            }
-            try
-            {
-                const json::Object o = json::parse(std::string(tail));
-                return json::get<std::int64_t>(o, "v") == static_cast<std::int64_t>(p::kAttachmentVersion);
-            }
-            catch (const std::exception&)
-            {
-                return false;
-            }
-        }
-
         std::string seconds_of(std::int64_t ns)
         {
             char text[64];
@@ -515,21 +502,32 @@ namespace xblick
                                                       CommandAttachment& out)
     {
         const std::string field(p::kCommandField);
+        const CommandRefusal plain{std::string(kTopicPlain),
+                                   "it has no xblick object after ROS's 33 bytes (a stock ROS node, ros2 topic pub?)"};
         out = CommandAttachment{};
-        if (not frame_object(tail))
+        if (tail.empty() or tail.front() != '{')  // the object from the first byte on, as a sample's
         {
-            return CommandRefusal{std::string(kTopicPlain),
-                                  "it has no xblick object after ROS's 33 bytes (a stock ROS node, ros2 topic pub?)"};
+            return plain;
         }
-        out = parse_command_attachment(tail);
-        if (out.kind == CommandAttachment::Kind::none)
-        {
-            return CommandRefusal{std::string(kTopicNoCommand),
-                                  "its object has no " + field + " (no node, deadline and count)"};
-        }
+        const bool marked = tail.find("\"" + field + "\"") != std::string_view::npos;
+        out = parse_command_object(tail, false);
         if (out.kind == CommandAttachment::Kind::invalid)
         {
-            return CommandRefusal{std::string(kTopicMalformed), out.problem};
+            return marked ? CommandRefusal{std::string(kTopicMalformed), out.problem} : plain;
+        }
+        if (out.frame_version != static_cast<std::int64_t>(p::kAttachmentVersion))
+        {
+            return plain;
+        }
+        if (out.kind == CommandAttachment::Kind::none)
+        {
+            if (marked)
+            {
+                return CommandRefusal{std::string(kTopicMalformed), "its object names " + field +
+                                                                        " below its top level"};
+            }
+            return CommandRefusal{std::string(kTopicNoCommand),
+                                  "its object has no " + field + " (no node, deadline and count)"};
         }
         if (out.version != static_cast<std::int64_t>(p::kCommandVersion))
         {

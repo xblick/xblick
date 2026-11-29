@@ -2292,6 +2292,17 @@ namespace xblick::ros
                     counts[gid] = *c.count;
                 }
             }
+            if (refusal and refusal->schema == kTopicPlain)
+            {
+                // an option to accept such commands: GitHub issue #52 of xblick/xblick (accepts_plain_command)
+                if (first(said_refused, gid))
+                {
+                    say(topic + ": a command without xblick's part of the attachment (a stock ROS node's, "
+                                "ros2 topic pub's) refused; its later ones are refused without a line");
+                }
+                refused_one(topic + ": a command without xblick's part of the attachment");
+                return std::nullopt;
+            }
             if (refusal)
             {
                 refuse_command(refusal->schema, gid, refusal->reason);
@@ -2452,7 +2463,15 @@ namespace xblick::ros
                         say_other_hash(r.hash, gid, false);
                     }
                 }
-                if (not r.attachment.tail.empty() and not tail_is_frame(r.attachment.tail))
+                if (command and not accepts_plain_command())  // spec 9.9.3, 9.10: the one check of a command
+                {
+                    r.command = command_of(r.attachment);
+                    if (not r.command)
+                    {
+                        return;
+                    }
+                }
+                else if (not r.attachment.tail.empty() and not tail_is_frame(r.attachment.tail))
                 {
                     if (first(said_tail, gid))
                     {
@@ -2461,24 +2480,7 @@ namespace xblick::ros
                     }
                     r.attachment.tail.clear();
                 }
-                if (r.attachment.tail.empty() and refuses_without_tail(topic))
-                {
-                    if (first(said_refused, gid))
-                    {
-                        say(topic + ": a command without xblick's part of the attachment (a stock ROS node's, "
-                                    "ros2 topic pub's) refused; its later ones are refused without a line");
-                    }
-                    refused_one(topic + ": a command without xblick's part of the attachment");
-                    return;
-                }
-                if (command and not r.attachment.tail.empty())  // spec 9.10: the command object's checks
-                {
-                    r.command = command_of(r.attachment);
-                    if (not r.command)
-                    {
-                        return;
-                    }
-                }
+
                 try
                 {
                     if (receiver)

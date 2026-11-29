@@ -32,12 +32,16 @@ namespace xblick
         Kind kind = Kind::none;
         std::string problem;
         std::optional<std::int64_t> version, deadline_ns, clock_ns, count;  // count: a topic command's (spec 9.10)
+        std::optional<std::int64_t> frame_version;  // "v": a sample's object's (rule 5.2.2)
         std::optional<std::string> node, zid;
         std::optional<std::vector<std::string>> checked;
     };
 
     // The attachment's bytes as the rules above read them. Never throws.
     CommandAttachment parse_command_attachment(std::string_view bytes);
+    // The same rules; `marked` false (a command topic's sample, spec 9.10): the bytes are read also without
+    // "xblick_command" in them, and an object without the field at its top level is kind none with its fields.
+    CommandAttachment parse_command_object(std::string_view bytes, bool marked);
 
     // A refusal before a command's effect: schema (protocol.hpp kExpired, kNotTarget, kInvalidCommand) and why.
     struct CommandRefusal
