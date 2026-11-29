@@ -1,15 +1,15 @@
 """The GPU link to ROS 2 readers (docs/concepts/gpu-frames.md, docs/integrations/ros2.md): a ROS subscription of an
 image topic that accepts ROS 2's CUDA buffer backend (``cuda_buffer_backend``, experimental upstream; its token says
-``backends:...cuda:``) gets the frames the publisher has on the GPU as CUDA buffers instead of their bytes, over
-rmw_zenoh's conventions (ros.py). The CUDA ring stays as it is: each frame is copied on the GPU into a block of a small
-export pool, and the block's descriptor goes on ``<key>/_buf/<the reader's gid>``. Nothing is allocated before the
-first such reader.
+``backends:cuda:``) reads the topic's key and its private address ``<key>/_buf/<its gid>`` only (spec 6.1.4). There it
+gets the frames that the publisher has in its CUDA ring as CUDA buffers, else their bytes. The CUDA ring stays as it
+is: each frame is copied on the GPU into a block of a small export pool, and the block's descriptor goes on the private
+address. Nothing is allocated before the first such reader.
 
 The readers' decisions, the plan of each message, the pool and the protocol are the C++ core's
 (``_core.RosCudaLink``, cpp/include/xblick/ros_cuda.hpp), which the C++ CameraPublisher uses as well (ros.hpp
 GpuLink); this module is the Zenoh part: the readers' tokens, the buffer keys, the log lines.
 
-A reader gets the descriptor only when the backend could import it, else the CPU form as before:
+A reader gets the descriptor only when the backend could import it, else the bytes on its private address:
 
 * it is in the backend's host registry (``/dev/shm/ros2_hem_d0_h<hash>``, written by every ROS process that loads the
   backend; the publisher only reads it) under its gid, as a subscription of this Linux user that can import (the
@@ -33,9 +33,9 @@ the bytes, which the publisher (camera.py) puts there itself. The core's plan li
 GpuLink marked served. A reader without a backends part (13 parts, ROS 2 Jazzy) gets nothing (rule 6.1.7).
 
 The other direction (``GpuReceiver``, the core's ``_core.RosCudaReceiver``): a subscription of ours that reads a ROS
-image topic and works on a GPU (``ros.RosSubscriber`` with ``cuda_device``; an ImageSubscriber of a ROS form with a
-``device``) takes the frames a ROS publisher has as CUDA buffers on that GPU without a copy through the CPU, as a
-device buffer of its own (the CUDA ring reader's copy). Its token says ``backends:cuda:``. A publisher decides once,
+image topic of a stock publisher and works on a GPU (``ros.RosSubscriber`` with ``cuda_device``; an ImageSubscriber
+with a ``device`` that reads the bytes of stock publishers, spec 7.3.5) takes the frames a ROS publisher has as CUDA buffers on that GPU without a copy through the CPU, as a
+device buffer of its own (the CUDA ring reader's copy). Its token says ``backends:cuda:``, so it reads ``<key>`` and ``<key>/_buf/<its gid>`` (spec 6.2.4). A publisher decides once,
 when it discovers the subscription, by the backend's rule (the subscription's registry entry has its Linux user and
 CUDA ordinal and says "can import"), so the subscription enters the registry before its token, from the publishers
 known then. Without a registry yet (no ROS process with the backend has run on this host), it first makes the

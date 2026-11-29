@@ -700,6 +700,50 @@ def test_a_stock_reader_without_a_registry_entry_gets_our_frames_as_bytes(tmp, m
 
 
 @needs_image
+@pytest.mark.parametrize("case", ["no-registry-entry", pytest.param("other-gpu", marks=needs_two_gpus)])
+def test_cpp_camera_gives_a_stock_reader_it_cannot_serve_the_bytes(tmp, monkeypatch, case):
+    """The C++ CameraPublisher (xblick-cpp-camera, device frames) as the Python one: a stock CUDA reader whose registry
+    entry it does not find, or that sees another GPU, gets the bytes on its private address, all right, and no block
+    is made. Needs XBLICK_CPP_BUILD."""
+    from test_cpp_interop import BUILD, tool
+    if not BUILD:
+        pytest.skip("XBLICK_CPP_BUILD (the C++ build directory) is not set")
+    box = box_with_router(IMAGE, tmp, monkeypatch, gpu=1 if case == "other-gpu" else 0)
+    env = dict(os.environ)
+    if case == "no-registry-entry":
+        (tmp / "no-registry").mkdir()
+        env[ros_cuda.SHM_ENV] = str(tmp / "no-registry")
+    camera = None
+    try:
+        install = build_check(box, "")
+        camera = subprocess.Popen([tool("xblick-cpp-camera"), "--connect", f"127.0.0.1:{box.port}", "--base",
+                                   "xbcppcpu/cam/color", "--encoding", "rgb8", "--size", "640", "480", "--fps", "20",
+                                   "--seconds", "60", "--cuda-device", "0", "--device-frames", "--check-pattern",
+                                   "--ros-domain", str(DOMAIN)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        assert camera.stdout.readline().strip() == "ready"
+        start_checks(box, install, "/xbcppcpu/cam/color/image_raw", ["a"])
+        end = time.monotonic() + 40
+        while time.monotonic() < end and len(checks(box.log("check_a.log"))) < 40:
+            time.sleep(0.2)
+        camera.terminate()
+        _, err = camera.communicate(timeout=20)
+        assert camera.returncode == 0, err
+        stats = json.loads(err.split("xblick-cpp-camera: gpu link ")[1].splitlines()[0])
+        lines = checks(box.log("check_a.log"))
+        assert len(lines) >= 40 and all(c["ok"] and c.get("backend") == "cpu" for c in lines), (lines[-3:], err[-2000:])
+        assert "IPC import failed" not in box.log("check_a.log")
+        assert stats["sent"] == 0 and stats["blocks"] == 0, stats
+        if case == "other-gpu":
+            assert "gets the CPU form: it uses GPU /dev/nvidia" in err, err[-2000:]
+    finally:
+        if camera is not None and camera.poll() is None:
+            camera.kill()
+            camera.communicate(timeout=10)
+        box.close()
+
+
+@needs_image
 @needs_two_gpus
 def test_our_gpu_reader_on_another_gpu_gets_a_stock_publishers_bytes(tmp, monkeypatch, caplog):
     """A stock CUDA publisher on another GPU than our reader's: our reader is not entered in the registry, gets the
