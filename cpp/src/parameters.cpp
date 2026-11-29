@@ -694,8 +694,9 @@ namespace xblick
         constexpr std::size_t kParameterMinBytes = 48;
 
         // A ROS client's set while sets through ROS are off (Python's ROS_SETS_OFF)
-        constexpr const char* kRosSetsOff = "sets through ROS 2 are off on this node: its ROS parameter services answer "
-                                            "reads only (start it with --ros-params-writable to allow them)";
+        constexpr const char* kRosSetsOff = "sets of stock ROS clients are off on this node: its parameter services "
+                                            "answer their reads only (start it with --ros-params-writable to allow "
+                                            "them)";
 
         bool under(const std::string& name, const std::vector<std::string>& prefixes, std::uint64_t depth)
         {

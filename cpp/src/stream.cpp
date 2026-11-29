@@ -271,9 +271,37 @@ namespace xblick::detail
                 },
                 *cuda_device, publishers, qos, strict);
         }
+        // a ring note of another PC is dropped as it comes (rule 6.2.7), before it takes the place of this PC's note of
+        // the same frame: the source of a relay on another PC writes its ring too while this reader subscribes
+        const bool image = std::string(type.name) == std::string(p::kImageType.name);
+        // (a note that does not decode goes on: its frame's decoding says so, as for every other sample)
+        const auto other_pc = [reads, image, host = host_id()](const std::vector<std::uint8_t>& payload) {
+            try
+            {
+                switch (reads)
+                {
+                    case ros::Reads::Shm:
+                        return (image ? ShmImage::deserialize(payload).host
+                                      : ShmPointCloud2::deserialize(payload).host) != host;
+                    case ros::Reads::Cuda:
+                        return (image ? CudaImage::deserialize(payload).host
+                                      : CudaPointCloud2::deserialize(payload).host) != host;
+                    default: return false;
+                }
+            }
+            catch (const std::exception&)
+            {
+                return false;
+            }
+        };
         return std::make_unique<ros::Subscriber>(
             session, *part, part->node(), topic, std::string(type.name),
-            [latest, route, transport, reader_hash](std::vector<std::uint8_t>&& payload, const ros::Received& r) {
+            [latest, route, transport, reader_hash, other_pc](std::vector<std::uint8_t>&& payload,
+                                                              const ros::Received& r) {
+                if (other_pc(payload))
+                {
+                    return;
+                }
                 auto made = item_of(std::move(payload), r, transport);
                 made->reader_hash = reader_hash;
                 latest->offer(std::move(made), route);

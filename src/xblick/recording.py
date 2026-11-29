@@ -87,6 +87,7 @@ import fnmatch
 import json
 import logging
 import queue
+import re
 import threading
 import time
 from pathlib import Path
@@ -132,6 +133,7 @@ CDR = "application/cdr;"
 JSON = "application/json"
 READY_TIMEOUT = 2.0  # s a record with keys looks for their publishers at most
 STOP_TIMEOUT = 5.0  # s a blocking stop waits at most for the publishers' counts and the samples still under way
+GID_HEX = re.compile(r"[0-9a-f]{32}")  # a publisher's gid in a count's key and record (spec 11)
 METADATA = "xblick_recording"      # the MCAP metadata record of a recording with keys: what was recorded and checked
 
 
@@ -526,6 +528,12 @@ def glob_any(pattern: str) -> bool:
     return bool(glob.glob(pattern))
 
 
+def _label(publisher: tuple[str, str]) -> str:
+    """A blocking publisher (key, gid) in a line: the key, and the gid's first 8 digits where it has one."""
+    key, gid = publisher
+    return f"{key} (publisher {gid[:8]})" if gid else key
+
+
 class Recorder:
     """The record and play node (module docstring): records the topics into ``directory`` (:meth:`record`), plays
     recordings (:meth:`play`); controlled by its methods or over Zenoh. Errors of its threads are raised by
@@ -577,10 +585,13 @@ class Recorder:
         self._recorded: list[Path] = []  # this recording's files
         self._counts_lock = threading.Lock()
         self._received: dict[str, int] = {}  # key -> samples queued for the file in this recording
-        self._seqs: dict[str, array.array] = {}  # blocking: key -> their attachment seqs, in the order they came
-        self._unsequenced: dict[str, str] = {}  # blocking: key -> why a sample of it has no seq
-        self._ready_reports: dict[str, dict] = {}  # blocking publishers' counts at ready
-        self._blocking_keys: set[str] = set()  # keys of blocking publishers: the only ones it blocks for and checks
+        # A blocking publisher is (key, gid): its recorded key and its gid as 32 hex digits ("" on a key of ours,
+        # whose samples have no ROS bytes); several publishers on one topic (a robot's, a world's and a camera's on
+        # /tf) are counted and checked each on its own (_ask_sent)
+        self._seqs: dict[tuple[str, str], array.array] = {}  # blocking: publisher -> its seqs, in the order they came
+        self._unsequenced: dict[tuple[str, str], str] = {}  # blocking: publisher -> why a sample of it has no seq
+        self._ready_reports: dict[tuple[str, str], dict] = {}  # blocking publishers' counts at ready
+        self._blocking: set[tuple[str, str]] = set()  # blocking publishers: the only ones it blocks for and checks
         self._dropped_by_key: dict[str, int] = {}  # samples it dropped (queue full), by key
         self._summary: dict | None = None  # a recording with keys: what was recorded and checked (file metadata)
         self._status = session.declare_publisher(status_key(name, self._domain),
@@ -797,7 +808,7 @@ class Recorder:
             self.keys, self.blocking, self.log_time, self._path = keys, blocking, log_time, path
             self._recorded, self._summary, self._ready_reports, self.failed = [], None, {}, None
             self._write_error = None
-            self._blocking_keys = set()
+            self._blocking = set()
             with self._counts_lock:
                 self._received, self._seqs, self._unsequenced, self._dropped_by_key = {}, {}, {}, {}
             self._recording.set()
@@ -885,28 +896,42 @@ class Recorder:
 
     # ------------------------------------------------------------------------------------------- publishers' counts
 
-    def _ask_sent(self) -> dict[str, list[dict]]:
-        """The blocking publishers' counts of the recorded keys (``<key>/sent``), by key; several on one key: all."""
-        found: dict[str, list[dict]] = {}
+    def _ask_sent(self) -> dict[tuple[str, str], dict]:
+        """The blocking publishers' counts of the recorded keys, by publisher (key, gid): a topic's publisher answers
+        ``<topic>/sent/<gid>``, a publisher of a key of ours ``<key>/sent`` (gid "")."""
+        found: dict[tuple[str, str], dict] = {}
         for pattern in self.keys:
             if pattern.endswith(topics.TF_STATIC):
                 continue
-            for reply in replies(self.session, topics.own(self._domain, f"{pattern}/{topics.SENT}"), 1.0):
+            for reply in replies(self.session, topics.own(self._domain, f"{pattern}/{topics.SENT}/**"), 1.0):
                 if reply.ok is None:
                     continue
+                where = str(reply.ok.key_expr)
                 record = json.loads(reply.ok.payload.to_bytes())
                 if not isinstance(record, dict) or record.get("v") != SENT_VERSION or "key" not in record:
-                    raise ProtocolError(f"{reply.ok.key_expr}: {record!r} is no count of version {SENT_VERSION}")
-                found.setdefault(record["key"], []).append(record)
+                    raise ProtocolError(f"{where}: {record!r} is no count of version {SENT_VERSION}")
+                gid = record.get("gid", "")
+                last = where.rsplit("/", 1)[1]
+                if not (where.endswith(f"/{topics.SENT}/{gid}") if gid else last == topics.SENT) or (
+                        gid and not GID_HEX.fullmatch(gid)):
+                    raise ProtocolError(f"{where}: {record!r}: its gid and its key do not agree")
+                publisher = (record["key"], gid)
+                if publisher in found:
+                    raise RecordingError(f"{where}: two counts of one publisher ({_label(publisher)})")
+                found[publisher] = record
         return found
 
     @staticmethod
-    def _single(found: dict[str, list[dict]]) -> dict[str, dict]:
-        several = sorted(k for k, records in found.items() if len(records) > 1)
-        if several:
-            raise RecordingError(f"several blocking publishers on {', '.join(several)}: their counts cannot be told "
-                                 "apart (one publisher per key)")
-        return {k: records[0] for k, records in found.items()}
+    def _by_key(reports: dict[tuple[str, str], dict]) -> dict[str, dict]:
+        """The ready reply's publishers: per key the sum of its blocking publishers' counts, whether all know of the
+        subscription, and each publisher's count by gid."""
+        out: dict[str, dict] = {}
+        for (key, gid), r in sorted(reports.items()):
+            entry = out.setdefault(key, {"sent": 0, "matched": True, "publishers": {}})
+            entry["sent"] += r["sent"]
+            entry["matched"] = entry["matched"] and bool(r.get("matched"))
+            entry["publishers"][gid] = {f: r[f] for f in ("sent", "seq", "matched")}
+        return out
 
     def _ask_info(self, pattern: str):
         """The info records of the streams and detections a key expression names, into _info by recorded key."""
@@ -938,15 +963,16 @@ class Recorder:
         literal = [k for k in self.keys if is_literal(k) and not k.endswith(topics.TF_STATIC)]
         first = True
         while True:
-            reports = self._single(self._ask_sent())
+            reports = self._ask_sent()
             for pattern in self.keys:
                 if pattern.endswith(topics.TF_STATIC):
                     continue
                 if first or (pattern.endswith("/" + topics.COMPRESSED) and pattern not in self._info):
                     self._ask_info(pattern)
             first = False
-            missing = [k for k in literal if k not in reports and k not in self._info]
-            unmatched = sorted(k for k, r in reports.items() if not r.get("matched"))
+            reported = {k for k, _ in reports}
+            missing = [k for k in literal if k not in reported and k not in self._info]
+            unmatched = sorted({k for (k, _), r in reports.items() if not r.get("matched")})
             no_info = [k for k in literal if k.endswith("/" + topics.COMPRESSED) and k not in self._info]
             if (not missing and not unmatched and not no_info) or time.monotonic() >= deadline:
                 break
@@ -954,11 +980,11 @@ class Recorder:
         self._ready_reports = reports
         if self.blocking:
             with self._counts_lock:
-                self._blocking_keys = set(reports)
-        return {"publishers": {k: {f: r[f] for f in ("sent", "seq", "matched")} for k, r in sorted(reports.items())},
+                self._blocking = set(reports)
+        return {"publishers": self._by_key(reports),
                 # recorded as they come, best effort: no blocking publisher (the robot's), never blocked for nor
                 # checked (a wildcard: those of its keys without a blocking publisher)
-                "dropping": [k for k in self.keys if k not in reports and not k.endswith(topics.TF_STATIC)],
+                "dropping": [k for k in self.keys if k not in reported and not k.endswith(topics.TF_STATIC)],
                 "streams": sorted(k for k in self._info if any(fnmatch.fnmatchcase(k, p.replace("**", "*"))
                                                                for p in self.keys)),
                 "missing": missing, "unmatched": unmatched}
@@ -968,71 +994,81 @@ class Recorder:
         and checks them (from their first sample on); the others stay dropping."""
         try:
             while not self._stopping.wait(1.0):
-                found = self._single(self._ask_sent())
+                found = self._ask_sent()
                 with self._counts_lock:
-                    self._blocking_keys |= set(found)
+                    self._blocking |= set(found)
         except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
             self._error = error
 
-    def _arrived(self, reports: dict[str, dict]) -> bool:
-        """Every sample the publishers reported is here (the last seq of each key)."""
+    def _arrived(self, reports: dict[tuple[str, str], dict]) -> bool:
+        """Every sample the publishers reported is here (the last seq of each publisher)."""
         with self._counts_lock:
-            for key, report in reports.items():
-                ready = self._ready_reports.get(key)
+            for publisher, report in reports.items():
+                ready = self._ready_reports.get(publisher)
                 if ready is not None and report["sent"] == ready["sent"]:
                     continue  # nothing after ready
-                if report["sent"] and (key not in self._seqs or self._seqs[key][-1] < report["seq"]):
+                if report["sent"] and (publisher not in self._seqs or self._seqs[publisher][-1] < report["seq"]):
                     return False
         return True
 
-    def _final_reports(self) -> dict[str, dict]:
-        """The blocking publishers' counts at stop, asked until every key that had a count at ready or samples has one
-        and its samples arrived, at most STOP_TIMEOUT s."""
+    def _final_reports(self) -> dict[tuple[str, str], dict]:
+        """The blocking publishers' counts at stop, asked until every publisher that had a count at ready or was found
+        later has one and its samples arrived, at most STOP_TIMEOUT s."""
         deadline = time.monotonic() + STOP_TIMEOUT
         while True:
-            reports = self._single(self._ask_sent())
+            reports = self._ask_sent()
             with self._counts_lock:
-                wanted = set(self._ready_reports) | self._blocking_keys
+                wanted = set(self._ready_reports) | self._blocking
             if (wanted <= set(reports) and self._arrived(reports)) or time.monotonic() >= deadline:
                 return reports
             time.sleep(FIND_PERIOD)
 
-    def _check_counts(self, reports: dict[str, dict]) -> dict:
-        """Each key's samples against its publisher's count (module docstring): the summary, ``ok`` and ``errors``.
+    def _check_counts(self, reports: dict[tuple[str, str], dict]) -> dict:
+        """Each blocking publisher's samples against its count (module docstring): the summary, ``ok`` and
+        ``errors``; per key the sums over its blocking publishers and each one's numbers by gid (``publishers``).
         Called with _counts_lock held, after the subscriptions ended."""
         errors, counts, dropping = [], {}, {}
-        blocking = set(self._ready_reports) | self._blocking_keys
-        keys = set(reports) | set(self._received) | blocking | set(self._dropped_by_key)
+        blocking = set(self._ready_reports) | self._blocking
+        blocking_keys = {k for k, _ in blocking}
+        keys = {k for k, _ in reports} | set(self._received) | blocking_keys | set(self._dropped_by_key)
         for key in sorted(k for k in keys if not k.endswith(topics.TF_STATIC)):
-            got = self._received.get(key, 0)
-            if key not in blocking:  # a dropping publisher's: best effort, not checked
-                dropping[key] = {"received": got, "dropped": self._dropped_by_key.get(key, 0)}
+            if key not in blocking_keys:  # dropping publishers' only: best effort, not checked
+                dropping[key] = {"received": self._received.get(key, 0), "dropped": self._dropped_by_key.get(key, 0)}
                 continue
-            counts[key] = entry = {"received": got}
-            report = reports.get(key)
-            if key in self._unsequenced:
-                errors.append(f"{key}: {self._unsequenced[key]}")
+            counts[key] = {"received": self._received.get(key, 0), "sent": 0, "expected": 0, "lost": 0,
+                           "publishers": {}}
+        for publisher in sorted(blocking):
+            key, gid = publisher
+            if key.endswith(topics.TF_STATIC):
+                continue
+            label = _label(publisher)
+            seqs = self._seqs.get(publisher, array.array("q"))
+            entry = counts[key]["publishers"][gid] = {"received": len(seqs)}
+            report = reports.get(publisher)
+            if publisher in self._unsequenced:
+                errors.append(f"{label}: {self._unsequenced[publisher]}")
                 continue
             if report is None:
-                errors.append(f"{key}: its blocking publisher did not report its count at stop (gone before stop?)")
+                errors.append(f"{label}: its blocking publisher did not report its count at stop (gone before stop?)")
                 continue
-            seqs = self._seqs.get(key, array.array("q"))
             if any(b <= a for a, b in zip(seqs, seqs[1:])):
-                errors.append(f"{key}: samples out of order or twice (several publishers on the key?)")
+                errors.append(f"{label}: samples out of order or twice")
                 continue
-            ready = self._ready_reports.get(key)
+            ready = self._ready_reports.get(publisher)
             if ready is not None:  # what was put after ready must all be here
                 expected = report["sent"] - ready["sent"]
-                after = len(seqs) - bisect.bisect_right(seqs, ready["seq"])  # seqs: from when it blocked for the key
+                after = len(seqs) - bisect.bisect_right(seqs, ready["seq"])  # seqs: from when it blocked for it
                 lost = expected - after
             elif seqs:  # found after ready: from its first sample on, none between and none after the last
                 lost = (seqs[-1] - seqs[0] + 1 - len(seqs)) + (report["seq"] - seqs[-1])
                 expected = len(seqs) + lost
             else:
-                expected, lost = report["sent"], max(0, report["sent"] - got)
+                expected, lost = report["sent"], max(0, report["sent"] - len(seqs))
             entry.update(sent=report["sent"], expected=expected, lost=lost)
+            for field, value in (("sent", report["sent"]), ("expected", expected), ("lost", lost)):
+                counts[key][field] += value
             if lost:
-                errors.append(f"{key}: {lost} of {expected} samples published after ready are not in the recording")
+                errors.append(f"{label}: {lost} of {expected} samples published after ready are not in the recording")
         return {"v": 1, "keys": self.keys, "blocking": True, "log_time": self.log_time, "ok": not errors,
                 "errors": errors, "counts": counts, "dropping": dropping}
 
@@ -1218,7 +1254,8 @@ class Recorder:
             type_name = ros.type_of_dds(parts[at])
         except ros.RosError:
             return  # no ROS sample: ROS's readers drop it too
-        self._take("/".join(parts[1:at]), CDR + type_name, sample.payload.to_bytes(), ros.frame_meta(attachment))
+        self._take("/".join(parts[1:at]), CDR + type_name, sample.payload.to_bytes(), ros.frame_meta(attachment),
+                   attachment.gid.hex())
 
     def _on_own(self, sample: zenoh.Sample):
         """A sample of a key of ours (JSON: a world's events), our object as its attachment."""
@@ -1227,14 +1264,15 @@ class Recorder:
             meta = json.loads(sample.attachment.to_bytes()) if sample.attachment is not None else None
         except ValueError:
             meta = None
-        self._take(key, str(sample.encoding), sample.payload.to_bytes(), meta if isinstance(meta, dict) else None)
+        self._take(key, str(sample.encoding), sample.payload.to_bytes(), meta if isinstance(meta, dict) else None, "")
 
-    def _take(self, key: str, encoding: str, payload: bytes, meta: dict | None):
+    def _take(self, key: str, encoding: str, payload: bytes, meta: dict | None, gid: str | None = None):
         """A sample into the writer's queue (or dropped, counted); ``meta``: our fields of its attachment, None
-        without them."""
+        without them; ``gid``: its publisher's (32 hex digits from ROS's bytes, "" on a key of ours, None where the
+        reader does not tell it: never a blocking publisher's)."""
         item = (key, encoding, payload, time.time_ns())
         with self._counts_lock:
-            blocking = key in self._blocking_keys
+            blocking = gid is not None and (key, gid) in self._blocking
         if blocking:
             # blocks: Zenoh holds the blocking publishers up meanwhile (a simulation's: they block too); never for a
             # dropping publisher's samples (the robot's), which must not be held up
@@ -1255,25 +1293,26 @@ class Recorder:
         with self._counts_lock:
             self._received[key] = self._received.get(key, 0) + 1
             if blocking:
-                self._sequence(key, meta)
+                self._sequence((key, gid), meta)
 
     def _drop(self, key: str):
         with self._counts_lock:
             self.dropped += 1
             self._dropped_by_key[key] = self._dropped_by_key.get(key, 0) + 1
 
-    def _sequence(self, key: str, meta: dict | None):
-        """Our seq of a blocking recording's sample (with _counts_lock)."""
-        if key in self._unsequenced:
+    def _sequence(self, publisher: tuple[str, str], meta: dict | None):
+        """Our seq of a blocking publisher's sample (with _counts_lock)."""
+        if publisher in self._unsequenced:
             return
         if not meta:
-            self._unsequenced[key] = "a sample without xblick's part of the attachment (publish it with blocking=True)"
+            self._unsequenced[publisher] = ("a sample without xblick's part of the attachment (publish it with "
+                                            "blocking=True)")
             return
         seq = meta.get("seq")
         if not isinstance(seq, int):
-            self._unsequenced[key] = "a sample without seq in its attachment"
+            self._unsequenced[publisher] = "a sample without seq in its attachment"
             return
-        self._seqs.setdefault(key, array.array("q")).append(seq)
+        self._seqs.setdefault(publisher, array.array("q")).append(seq)
 
     def _look(self):
         """Thread: the streams and detections, looked for every look_every seconds; in ROS 2 the ROS cameras too

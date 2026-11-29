@@ -1186,18 +1186,21 @@ namespace xblick
 
     namespace
     {
-        // replies() with the query's attachment (a command's node and deadline)
+        // replies() with the query's attachment (a command's node and deadline); ros_service: a ROS service call
+        // (rule 9.5), which reaches complete queryables only (Z_QUERY_TARGET_ALL_COMPLETE); a key of ours (a command
+        // on <name>/control) has queryables that are not complete and is asked with Zenoh's default target
         std::vector<zenoh::Reply> replies_with(const zenoh::Session& session, const std::string& selector,
                                                std::chrono::milliseconds timeout,
                                                const std::optional<std::vector<std::uint8_t>>& payload,
-                                               const std::optional<std::vector<std::uint8_t>>& attachment);
+                                               const std::optional<std::vector<std::uint8_t>>& attachment,
+                                               bool ros_service);
     }
 
     std::vector<zenoh::Reply> replies(const zenoh::Session& session, const std::string& selector,
                                       std::chrono::milliseconds timeout,
                                       const std::optional<std::vector<std::uint8_t>>& payload)
     {
-        return replies_with(session, selector, timeout, payload, std::nullopt);
+        return replies_with(session, selector, timeout, payload, std::nullopt, false);
     }
 
     namespace
@@ -1205,7 +1208,8 @@ namespace xblick
     std::vector<zenoh::Reply> replies_with(const zenoh::Session& session, const std::string& selector,
                                            std::chrono::milliseconds timeout,
                                            const std::optional<std::vector<std::uint8_t>>& payload,
-                                           const std::optional<std::vector<std::uint8_t>>& attachment)
+                                           const std::optional<std::vector<std::uint8_t>>& attachment,
+                                           bool ros_service)
     {
         struct State
         {
@@ -1227,6 +1231,9 @@ namespace xblick
         if (attachment)
         {
             options.attachment = zenoh::Bytes(*attachment);
+        }
+        if (ros_service)
+        {
             options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // a ROS service call (rule 9.5): every complete queryable
         }
         session.get(
@@ -1279,7 +1286,8 @@ namespace xblick
                 replies_with(session, selector, std::max(left, std::chrono::milliseconds(10)), payload,
                              // a read of ours carries our read object (spec 5.2.4, Python's session.READ_OBJECT)
                              attach ? std::optional<std::vector<std::uint8_t>>(attach(R"({"xblick_command":1})"))
-                                    : std::nullopt);
+                                    : std::nullopt,
+                             static_cast<bool>(attach));
             if (not answers.empty() or clock::now() >= end)
             {
                 return answers;
@@ -1295,12 +1303,17 @@ namespace xblick
 
     namespace
     {
-        // Waits at most `timeout` until the session knows a queryable of `selector` (NotReached: nothing sent).
+        // Waits at most `timeout` until the session knows a queryable of `selector` (NotReached: nothing sent), with
+        // the target the query will have (replies_with): a ROS service's complete queryables, else any queryable.
         void wait_reached(const zenoh::Session& session, const std::string& selector,
-                          std::chrono::steady_clock::time_point end, std::chrono::milliseconds timeout)
+                          std::chrono::steady_clock::time_point end, std::chrono::milliseconds timeout,
+                          bool ros_service)
         {
             zenoh::Session::QuerierOptions options;
-            options.target = Z_QUERY_TARGET_ALL_COMPLETE;
+            if (ros_service)
+            {
+                options.target = Z_QUERY_TARGET_ALL_COMPLETE;
+            }
             zenoh::Querier querier = session.declare_querier(zenoh::KeyExpr(selector), std::move(options));
             while (not querier.get_matching_status().matching)
             {
@@ -1429,7 +1442,9 @@ namespace xblick
         // as replies(): the attachment taken last, so that the deadline is never later than the time Zenoh ends the
         // query
         const auto end = std::chrono::steady_clock::now() + timeout;
-        wait_reached(session, selector, end, timeout);
+        // an Attach writes ROS's 33 bytes before the tail: a ROS service call; without it, a key of ours
+        const bool ros_service = static_cast<bool>(attach);
+        wait_reached(session, selector, end, timeout, ros_service);
         std::string tail;
         if (to)
         {
@@ -1446,7 +1461,7 @@ namespace xblick
         {
             attachment = std::vector<std::uint8_t>(tail.begin(), tail.end());
         }
-        return replies_with(session, selector, timeout, payload, attachment);
+        return replies_with(session, selector, timeout, payload, attachment, ros_service);
     }
 
     bool expired(const zenoh::Reply& reply)

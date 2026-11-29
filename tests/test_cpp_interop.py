@@ -653,7 +653,7 @@ def test_cpp_parameters_check_node_and_deadline(cpp_camera):
         assert reply.err is not None and zs._schema(reply) == schema, (tail[:80], reply)
     atomic_setter = service_client(session, key, "set_parameters_atomically")
     (reply,) = service_replies(session, atomic_setter, atomic,
-                               json.dumps({"xblick_command": 1, "node": "0" * 32, "deadline_ns": now + 10**10}))
+                               json.dumps({"xblick_command": 1, "node": "0" * 32, "deadline_ns": now + 10**10}).encode())
     assert reply.err is not None and zs._schema(reply) == zs.NOT_TARGET
     assert client.get(["pattern.shift"])[0].value() == 11
     for c in (setter, atomic_setter):
@@ -734,6 +734,45 @@ def test_cpp_auto_refuses_a_remote_source_without_its_form(cpp_camera):
                            "t/cpp/color", "--transport", "auto", "--frames", "1", "--timeout", "10"],
                           capture_output=True, text=True, timeout=30)
     assert proc.returncode != 0 and "offers no compressed transport" in proc.stderr, (proc.returncode, proc.stderr)
+
+
+# Interop case 7 (spec 16.4, 7.3 rule 4): on one PC, the form a reader of auto takes from a publisher of the other
+# language, for each local setting, without and with a GPU ring and a device of the reader:
+# (publisher has a CUDA ring, local, reader's device, form taken)
+FORMS = [(False, "shm", None, "shm"), (False, "cuda", None, "shm"), (False, "auto", None, "shm"),
+         (False, "auto", 0, "shm"), (True, "shm", None, "shm"), (True, "cuda", None, "cuda"),
+         (True, "auto", None, "shm"), (True, "auto", 0, "cuda")]
+
+
+def _form_cases():
+    return [pytest.param(*case, marks=[needs_cuda] if case[0] or case[2] is not None else [],
+                         id=f"{'gpu' if case[0] else 'host'}-{case[1]}-{'dev' if case[2] is not None else 'nodev'}")
+            for case in FORMS]
+
+
+@pytest.mark.parametrize("ring_cuda,local,device,expected", _form_cases())
+def test_cpp_reader_selects_the_form_of_a_python_publisher(ring_cuda, local, device, expected):
+    """Case 7, Python publisher, C++ reader (xblick-cpp-probe --local, --cuda-device)."""
+    port = free_port()
+    extra = ["--local", local] + (["--cuda-device", str(device)] if device is not None else [])
+    records = run_python_camera(port, probe(port, "auto", 3, *extra), cuda=ring_cuda)
+    assert len(records) == 3 and {r["transport"] for r in records} == {expected}, records
+    for r in records:
+        assert r["checksum"] == checksum(pattern("rgb8", r["seq"])), r
+
+
+@pytest.mark.parametrize("ring_cuda,local,device,expected", _form_cases())
+def test_python_reader_selects_the_form_of_a_cpp_publisher(cpp_camera, ring_cuda, local, device, expected):
+    """Case 7, C++ publisher (xblick-cpp-camera, --cuda-device for its ring), Python reader (ImageSubscriber local,
+    device)."""
+    session = cpp_camera(cuda=ring_cuda)
+    sub = ImageSubscriber(session, "t/cpp/color", "auto", local=local, device=device)
+    frame = first_frame(sub)
+    assert sub.transport == expected, (sub.transport, local, device)
+    image = frame.image.numpy() if expected == "cuda" else frame.image  # a CUDA ring's frames stay on a GPU
+    np.testing.assert_array_equal(np.asarray(image), pattern("rgb8", frame.seq))
+    sub.close()
+    session.close()
 
 
 @pytest.mark.parametrize("lag", [0, 1, 2])

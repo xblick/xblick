@@ -4,7 +4,8 @@
 //   xblick-cpp-probe --connect host:7447 --base test/camera/color --transport auto|raw|compressed|compressed_depth|shm|cuda
 //                        [--view] [--frames 10] [--timeout 10] [--camera-info] [--camera-info-topic TOPIC]
 //                        [--points [--local cuda]] [--max-hz 5] [--cuda-device N] [--check-pattern]
-//                        [--queue-depth N]
+//                        [--queue-depth N] [--local auto|shm|cuda]
+//   xblick-cpp-probe --connect host:7447 --declare-topics N [--hold 1]  (the interop tests: topics at run time)
 //   xblick-cpp-probe --connect host:7447 --params <namespace>/<name> [--set NAME:=VALUE]
 //   xblick-cpp-probe --connect host:7447 --tf-static <camera> [--timeout 10]
 //   xblick-cpp-probe --capture FILE --connect host:7447 [--seconds 5]   (the interop tests: what ** sees)
@@ -451,7 +452,7 @@ namespace
         return out;
     }
 
-    // --capture FILE [--seconds N]: what a plain Zenoh subscriber on ** and a liveliness subscriber on ** see (spec
+    // --capture FILE [--seconds N]: what a plain Zenoh subscriber on ** and liveliness subscribers on ** and @ros2_lv/** see (spec
     // 16.4), one JSON line each in FILE: {"kind":"sample","key":...,"payload":"<hex>","attachment":"<hex>"|null},
     // {"kind":"token","key":...} and {"kind":"token_gone","key":...}. This session declares no program and no node of
     // its own: its tokens are none of the captured ones. The other side's half reads the file.
@@ -492,15 +493,20 @@ namespace
                      (a ? "\"" + hex_of(a->get().as_vector()) + "\"" : std::string("null")) + "}");
             },
             zenoh::closures::none);
-        zenoh::Session::LivelinessSubscriberOptions options;
-        options.history = true;
-        auto tokens = session.liveliness_declare_subscriber(
-            zenoh::KeyExpr("**"),
-            [&](const zenoh::Sample& s) {
-                line(std::string("{\"kind\":\"") + (s.get_kind() == Z_SAMPLE_KIND_PUT ? "token" : "token_gone") +
-                     "\",\"key\":" + ::quoted(std::string(s.get_keyexpr().as_string_view())) + "}");
-            },
-            zenoh::closures::none, std::move(options));
+        const auto on_token = [&](const zenoh::Sample& s) {
+            line(std::string("{\"kind\":\"") + (s.get_kind() == Z_SAMPLE_KIND_PUT ? "token" : "token_gone") +
+                 "\",\"key\":" + ::quoted(std::string(s.get_keyexpr().as_string_view())) + "}");
+        };
+        // ** matches no chunk that starts with '@', so ROS's tokens need a subscriber of their own; the two patterns
+        // match no key together, so no token is captured twice
+        const auto liveliness = [&](const char* pattern) {
+            zenoh::Session::LivelinessSubscriberOptions options;
+            options.history = true;
+            return session.liveliness_declare_subscriber(zenoh::KeyExpr(pattern), on_token, zenoh::closures::none,
+                                                         std::move(options));
+        };
+        auto tokens = liveliness("**");
+        auto ros_tokens = liveliness("@ros2_lv/**");
         std::cout << "ready" << std::endl;
         const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(std::stod(args.get("seconds", "5")));
         while (std::chrono::steady_clock::now() < end)
@@ -704,6 +710,37 @@ namespace
     }
 }  // namespace
 
+namespace
+{
+    // --declare-topics N [--hold S]: N publishers of sensor_msgs/msg/Image on /track/t_<i in hex>/mask (topics'
+    // ros_topic, spec 14.4), declared one after the other, "declared" on stdout, held S s, removed, "removed" on
+    // stdout, then S s more before the session closes (interop case 11, C++ to Python: the other side's graph shows
+    // each one and then none).
+    int declare_topics(zenoh::Session& session, const xblick::tools::Args& args)
+    {
+        namespace ros = xblick::ros;
+        const int n = std::stoi(args.get("declare-topics", "100"));
+        const auto hold = std::chrono::duration<double>(std::stod(args.get("hold", "1")));
+        if (n < 1)
+        {
+            throw std::invalid_argument("--declare-topics " + std::to_string(n) + ": at least 1");
+        }
+        const std::shared_ptr<ros::Ros> part = ros::of(session);
+        std::vector<std::unique_ptr<ros::Publisher>> publishers;
+        for (int i = 0; i < n; ++i)
+        {
+            publishers.push_back(std::make_unique<ros::Publisher>(
+                session, *part, part->node(), xblick::topics::ros_topic("track", i, "mask"), "sensor_msgs/msg/Image"));
+        }
+        std::cout << "declared" << std::endl;
+        std::this_thread::sleep_for(hold);
+        publishers.clear();
+        std::cout << "removed" << std::endl;
+        std::this_thread::sleep_for(hold);
+        return 0;
+    }
+}  // namespace
+
 int main(int argc, char** argv)
 {
     using namespace xblick;
@@ -750,8 +787,19 @@ int main(int argc, char** argv)
         {
             return probe_tf_static(session, args);
         }
+        if (args.flag("declare-topics"))
+        {
+            return declare_topics(session, args);
+        }
         SubscriberOptions options;
         options.transport = transports.at(name);
+        // --local: what auto takes on the publisher's PC (SubscriberOptions::local; spec 7.3 rule 4)
+        const std::string local = args.get("local", "auto");
+        if (local != "auto" and local != "shm" and local != "cuda")
+        {
+            throw std::invalid_argument("--local " + local + ": auto, shm or cuda");
+        }
+        options.local = transports.at(local);
         options.copy = not args.flag("view");
         options.camera_info = args.flag("camera-info");
         options.camera_info_topic = args.get("camera-info-topic", "");

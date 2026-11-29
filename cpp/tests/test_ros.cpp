@@ -236,6 +236,38 @@ namespace
         check(not foreign, "never as a foreign one: held until the declarations are known");
     }
 
+    // A command on a key of ours (ask_once with a target, no Attach: no ROS service) reaches a queryable that is not
+    // complete, as xblick/<domain>/<name>/control is; a querier with Z_QUERY_TARGET_ALL_COMPLETE would never match it
+    // and the call would end in NotReached (Python's test_a_command_reaches_every_queryable_of_its_key).
+    void command_on_our_key()
+    {
+        zenoh::Session session = xblick::open_session({.ros = ros::Options{.domain = kDomain, .node = "own_command"}});
+        const std::string key = ros::own_key(kDomain, "own_command/control");
+        std::atomic<int> asked{0};
+        zenoh::Session::QueryableOptions options;
+        options.complete = false;
+        auto queryable = session.declare_queryable(
+            zenoh::KeyExpr(key),
+            [&](const zenoh::Query& query) {
+                ++asked;
+                query.reply(zenoh::KeyExpr(key), zenoh::Bytes(std::string("{\"v\":1,\"ok\":true}")));
+            },
+            zenoh::closures::none, std::move(options));
+        std::vector<zenoh::Reply> answers;
+        try
+        {
+            answers = xblick::ask_once(session, key, std::chrono::milliseconds(2000), std::nullopt,
+                                       xblick::CommandTarget{session.get_zid().to_string(), 0});
+        }
+        catch (const xblick::NotReached& error)
+        {
+            check(false, std::string("a command on a key of ours reaches a queryable that is not complete: ") +
+                             error.what());
+        }
+        check(asked.load() == 1 and answers.size() == 1 and answers.front().is_ok(),
+              "the queryable that is not complete got the command and answered");
+    }
+
     // The publisher and reader rules of 0.6 on one session: addresses, one sequence number per message, the
     // private address of a reader with another backends part, a different hash (warned, strict), a command without
     // our object (refused).
@@ -650,6 +682,7 @@ int main()
           "ros_part");
     refused([] { xblick::topics::ros_topic(std::string(250, 'a')); }, "a topic longer than 247 characters");
     check(ros::own_key(3, "sessions/z/program") == "xblick/3/sessions/z/program", "own_key");
+    check(ros::own_key(3, "/test/camera/info/") == "xblick/3/test/camera/info", "own_key strips '/' as Python");
     check(ros::refuses_without_tail("/robot/controller/arms/command") and
               not ros::refuses_without_tail("/robot/joint_states"),
           "a command without our object is refused");
@@ -706,6 +739,7 @@ int main()
     refused([] { ros::hash_of("xblick_msgs/msg/Nothing"); }, "a type without a hash");
     live();
     graph_history();
+    command_on_our_key();
 
     std::printf(failures ? "%d failure(s)\n" : "ros: ok\n", failures);
     return failures ? 1 : 0;

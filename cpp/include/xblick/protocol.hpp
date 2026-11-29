@@ -82,7 +82,9 @@ namespace xblick::protocol
     // a cloud whose points lie on fixed rays, as each point's range (RVL) and its colour (JPEG): 0.3.63
     inline constexpr std::string_view kCloudCompressed = "cloud/compressed";
     inline constexpr std::string_view kCloudRays = "cloud/rays";  // transient local: the rays of cloud/compressed
-    inline constexpr std::string_view kSent = "sent";        // below a blocking publisher's topic: queryable, its count
+    // below a blocking publisher's topic: queryable, its count; one per publisher entity, <topic>/sent/<gid> (gid as
+    // 32 hex digits, also in the record), as several publishers share a topic (/tf); <key>/sent for a key of ours
+    inline constexpr std::string_view kSent = "sent";
     inline constexpr std::string_view kClock = "clock";      // below a simulation's world
     inline constexpr std::string_view kEvents = "events";    // below a simulation's world (JSON)
     inline constexpr std::string_view kCommand = "command";  // below a controller (RobotState); below a simulated robot
@@ -145,7 +147,7 @@ namespace xblick::protocol
     // 3 (0.3.59): the rings' keys name host and GPU; 4 (0.5.0): the field "durchblick" is "xblick"; 5 (0.6): the
     // transports name compressed_depth for RVL
     inline constexpr std::uint32_t kInfoVersion = 5;
-    inline constexpr std::uint32_t kSentVersion = 1;  // the reply of <topic>/sent
+    inline constexpr std::uint32_t kSentVersion = 1;  // the reply of <topic>/sent/<gid> and <key>/sent
     inline constexpr std::uint32_t kProgramVersion = 1;  // the program record
 
     // A message type by its ROS name (pkg/msg/Name, pkg/srv/Name_Request). Its key names it with its type hash

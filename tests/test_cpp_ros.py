@@ -15,6 +15,8 @@ import json
 import mmap
 import os
 import re
+import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -546,7 +548,11 @@ def test_a_python_camera_captured_is_read_alike_and_as_the_spec_says(tmp_path):
     clouds = PointCloudPublisher(session, "t/py/color", fields=XYZRGB[0], point_step=16, frame_id="PyCamera",
                                  source="py")
     capture = cpp_capture(port, path, 6)  # before /tf_static: a plain subscriber asks no history
-    static = StaticTransformPublisher(session, "t/py", [TransformStamped(Header(Time(1, 0), "world"), "PyCamera",
+    end = time.monotonic() + 10  # and known here before the one put of /tf_static (its ** matches the camera's addresses)
+    while not camera.subscribed:
+        assert time.monotonic() < end, "the capture's subscriber did not reach the publishers' session"
+        time.sleep(0.02)
+    static =StaticTransformPublisher(session, "t/py", [TransformStamped(Header(Time(1, 0), "world"), "PyCamera",
                                                                          Transform(Vector3(1.0, 2.0, 3.0)))])
     probes = [subprocess.Popen([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--base", "t/py/color",
                                 "--transport", t, "--frames", "5", "--timeout", "20", *extra],
@@ -686,8 +692,8 @@ def test_cpp_reader_of_a_python_image_with_a_changed_hash():
 
 def test_python_topics_at_run_time_in_the_cpp_graph(tmp_path):
     """Interop case 11, Python to C++: 100 publishers declared and removed at run time; the C++ side's capture and
-    its reading of it show each one's token, parsed with its topic, and then its removal. (The other direction needs a
-    C++ program that declares topics at run time; the C++ tools have none.)"""
+    its reading of it show each one's token, parsed with its topic, and then its removal (the other direction:
+    test_cpp_topics_at_run_time_in_the_python_graph)."""
     port = free_port()
     path = tmp_path / "graph.capture"
     with open_session(listen=[f"127.0.0.1:{port}"]) as session:
@@ -703,6 +709,32 @@ def test_python_topics_at_run_time_in_the_cpp_graph(tmp_path):
     came = {r["topic"] for r in read if r["kind"] == "token" and r.get("entity") == ros.PUBLISHER}
     went = {r["topic"] for r in read if r["kind"] == "token_gone" and r.get("entity") == ros.PUBLISHER}
     assert set(names) <= came and set(names) <= went
+
+
+def test_cpp_topics_at_run_time_in_the_python_graph():
+    """Interop case 11, C++ to Python: xblick-cpp-probe --declare-topics declares 100 publishers at run time and
+    removes them; Python's graph (ros.Graph) shows each one, with its type, and then none."""
+    port = free_port()
+    names = [topics.ros_topic("track", i, "mask") for i in range(100)]
+    with open_session(listen=[f"127.0.0.1:{port}"]) as session:
+        graph = ros.of(session).graph
+        proc = subprocess.Popen([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--declare-topics", "100",
+                                 "--hold", "3"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert proc.stdout.readline().strip() == "declared", proc.stderr.read()
+
+            def shown():
+                return {t.topic for t in graph.publishers() if t.topic in names and t.type_name == Image.TYPE}
+
+            wait_until(lambda: shown() == set(names))
+            assert proc.stdout.readline().strip() == "removed"
+            wait_until(lambda: not shown())
+            proc.communicate(timeout=30)
+            assert proc.returncode == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=10)
 
 
 # ------------------------------------------------------------------------------- C++ programs as ROS nodes
@@ -1341,3 +1373,51 @@ def test_cpp_probe_reads_a_ros_image(ros_env, rosprobe):
     lines = [json.loads(line) for line in out.splitlines()]
     assert probe.proc.returncode == 0 and len(lines) == 2, out
     assert all(line["checksum"] == checksum(picture) and line["width"] == 6 and line["seq"] == -1 for line in lines)
+
+
+# ------------------------------------------------------------------------------- C++ forms to stock Lyrical readers
+
+@pytest.mark.parametrize("codec, encoding, extra, topic_end, type_name, field, expected", [
+    ("jpeg", "rgb8", (), "image_raw", "sensor_msgs/msg/Image", "header.frame_id", "TestCamera"),
+    ("jpeg", "rgb8", (), "image_raw/compressed", "sensor_msgs/msg/CompressedImage", "format", "jpeg"),
+    ("png", "rgb8", (), "image_raw/compressed", "sensor_msgs/msg/CompressedImage", "format", "png"),
+    ("rvl", "16UC1", (), "image_raw/compressedDepth", "sensor_msgs/msg/CompressedImage", "format", "rvl"),
+    ("jpeg", "rgb8", (), "camera_info", "sensor_msgs/msg/CameraInfo", "header.frame_id", "TestCamera"),
+    ("jpeg", "rgb8", ("--points",), "cloud", "sensor_msgs/msg/PointCloud2", "header.frame_id", "TestCamera")])
+def test_stock_lyrical_readers_take_every_form_of_a_cpp_camera(tmp_path_factory, codec, encoding, extra, topic_end,
+                                                                type_name, field, expected):
+    """Interop case 12, C++ half (spec 16.4): each form of xblick-cpp-camera reaches a stock Lyrical subscriber
+    (``ros2 topic echo`` in the container of tests/test_ros_lyrical.py, XBLICK_ROS_LYRICAL_IMAGE), and no stock process
+    aborts (the router stays up). The other C++ half, C++ readers of stock publishers, is in test_ros_lyrical.py."""
+    lyr = pytest.importorskip("test_ros_lyrical")
+    if not lyr.IMAGE or shutil.which("docker") is None:
+        pytest.skip("XBLICK_ROS_LYRICAL_IMAGE (a docker image with ROS 2 Lyrical and rmw_zenoh_cpp) is not set")
+    tmp = tmp_path_factory.mktemp("lyrical-cpp")
+    port = lyr.free_port()
+    box = lyr.Lyrical(tmp, port)
+    camera = None
+    try:
+        box.start("ros2 run rmw_zenoh_cpp rmw_zenohd")
+        end = time.monotonic() + 20
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                assert time.monotonic() < end, "the container's router did not start"
+                time.sleep(0.1)
+        base = f"lyr/cppforms/{codec}"
+        camera = subprocess.Popen([tool("xblick-cpp-camera"), "--connect", f"127.0.0.1:{port}", "--zenoh-mode",
+                                   "client", "--ros-domain", str(lyr.DOMAIN), "--base", base, "--encoding", encoding,
+                                   "--codec", codec, "--size", "64", "48", "--fps", "10", "--seconds", "60", *extra],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert camera.stdout.readline().strip() == "ready", camera.stderr.read()
+        out = box.run(f"ros2 topic echo --once --field {field} /{base}/{topic_end} {type_name}", 40)
+        assert expected in out, out[-2000:]
+        assert lyr._alive(box)
+        assert camera.poll() is None, camera.stderr.read()
+    finally:
+        if camera is not None and camera.poll() is None:
+            camera.terminate()
+            camera.communicate(timeout=10)
+        box.close()
