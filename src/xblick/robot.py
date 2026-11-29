@@ -1,7 +1,7 @@
-"""A robot's state over Durchblick, below its namespace (topics.py, protocol.hpp): ``<robot>/joint_states``
-(sensor_msgs/JointState), ``<robot>/tf`` (tf2_msgs/TFMessage: world -> map -> odom -> root and every robot frame
-relative to the root), ``<robot>/odom`` (nav_msgs/Odometry) and ``<robot>/wrench/<sensor>`` (geometry_msgs/WrenchStamped),
-one message per state sample, stamped with the robot's time. On the robot its own software, or a bridge to
+"""A robot's state over Durchblick, on ROS topics below its namespace (topics.py): ``/<robot>/joint_states``
+(sensor_msgs/JointState), ROS's ``/tf`` (tf2_msgs/TFMessage: world -> map -> odom -> root and every robot frame
+relative to the root), ``/<robot>/odom`` (nav_msgs/Odometry) and ``/<robot>/wrench/<sensor>``
+(geometry_msgs/WrenchStamped), one message per state sample, stamped with the robot's time. On the robot its own software, or a bridge to
 it, is the source, in the simulation the simulator.
 
     state = RobotStatePublisher(session, "robot")
@@ -15,10 +15,9 @@ from __future__ import annotations
 
 from typing import Callable
 
-import zenoh
 
-from . import topics
-from .camera import CountedPublisher, _check_encoding, cdr_encoding
+from . import ros, topics
+from .camera import CountedPublisher, cdr_encoding, topic_name
 from .msg import JointState, Odometry, TFMessage, WrenchStamped
 
 ROBOT_TYPES = (JointState, TFMessage, Odometry, WrenchStamped)
@@ -29,13 +28,15 @@ class RobotStatePublisher:
     A force-torque sensor's key is declared with its first measurement. ``blocking``: blocking congestion control and
     the counts on ``<key>/sent``, for recordings that must have every sample (recording.py); the default drops."""
 
-    def __init__(self, session: zenoh.Session, robot: str, blocking: bool = False, source: str = ""):
+    def __init__(self, session, robot: str, blocking: bool = False, source: str = "", tf_topic: str | None = None):
         self.robot = topics.check_name(robot)
         self.blocking = blocking
         self.source = source
         self._session = session
         self._joint_states = self._publisher(topics.joint_states(robot), JointState)
-        self._tf = self._publisher(topics.tf(robot), TFMessage, ros_tf=True)  # in ROS 2: ROS's /tf
+        # ROS's /tf, or a topic of its own (a controller's /<ctl>/tf: its frames would clash with the robot's)
+        self._tf = (self._publisher(tf_topic, TFMessage) if tf_topic is not None
+                    else self._publisher(topics.tf(robot), TFMessage, ros_tf=True))
         self._odom = self._publisher(topics.odom(robot), Odometry)
         self._wrenches: dict[str, CountedPublisher] = {}
 
@@ -45,8 +46,8 @@ class RobotStatePublisher:
 
     @property
     def keys(self) -> list[str]:
-        """The keys declared so far (a sensor's wrench from its first measurement on)."""
-        return [p.key for p in (self._joint_states, self._tf, self._odom, *self._wrenches.values())]
+        """The topics declared so far (a sensor's wrench from its first measurement on)."""
+        return [p.topic for p in (self._joint_states, self._tf, self._odom, *self._wrenches.values())]
 
     def joint_states(self, message: JointState):
         self._joint_states.put(bytes(_typed(message, JointState).serialize()))
@@ -68,33 +69,38 @@ class RobotStatePublisher:
 
 
 class RobotStateSubscriber:
-    """Calls ``callback(message)`` with every message of ``message_type`` on one key of a robot's state, in Zenoh's
-    thread. A sample of another type or that does not decode stops the deliveries; :meth:`check` raises it."""
+    """Calls ``callback(message)`` with every message of ``message_type`` on one topic of a robot's state (a topic,
+    or a name of ours: ``robot/joint_states`` is ``/robot/joint_states``; ROS's ``/tf`` with tf's QoS), in Zenoh's
+    thread. A sample that does not decode stops the deliveries; :meth:`check` raises it. ``strict_hash`` as
+    ros.RosSubscriber's."""
 
-    def __init__(self, session: zenoh.Session, key: str, message_type: type, callback: Callable):
+    def __init__(self, session, key: str, message_type: type, callback: Callable, strict_hash: bool | None = None):
         if message_type not in ROBOT_TYPES:
             raise TypeError(f"{message_type.__name__}: one of {', '.join(t.__name__ for t in ROBOT_TYPES)}")
-        self.key = topics.check_name(key)
+        self.topic = topic_name(key)
+        self.key = self.topic.lstrip("/")
         self.message_type = message_type
         self._callback = callback
         self._error: BaseException | None = None
-        self._subscriber = session.declare_subscriber(self.key, self._on_sample)
+        qos = ros.TF_QOS if self.topic == ros.TF_TOPIC else ros.STREAM_QOS
+        self._subscriber = ros.of(session).node.subscriber(self.topic, message_type.TYPE, self._take, qos,
+                                                           strict_hash=strict_hash)
 
-    def _on_sample(self, sample: zenoh.Sample):
+    def _take(self, payload: bytes, sample):
         if self._error is not None:
             return
         try:
-            _check_encoding(self.key, str(sample.encoding), self.message_type)
-            self._callback(self.message_type.deserialize(sample.payload.to_bytes()))
+            self._callback(self.message_type.deserialize(payload))
         except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
             self._error = error
 
     def check(self):
+        self._subscriber.check()
         if self._error is not None:
             raise self._error
 
     def close(self):
-        self._subscriber.undeclare()
+        self._subscriber.close()
 
 
 def _typed(message, message_type: type):

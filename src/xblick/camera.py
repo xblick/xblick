@@ -1,33 +1,31 @@
-"""Publishing and receiving one camera stream (topics.py: image_raw, image_raw/compressed, camera_info).
+"""Publishing and receiving one camera stream (topics.py: image_raw, its compressed form, camera_info).
 
-The publisher produces a representation only while somebody subscribes to it (Zenoh's matching status): no JPEG is
-encoded without a subscriber to ``image_raw/compressed``, no raw image is sent without one to ``image_raw``. A
-producer can ask ``subscribed`` before rendering a frame at all.
+The publisher produces a form only while somebody reads it (Zenoh's matching status of its address): no JPEG is
+encoded without a reader of the compressed topic, no raw image is sent without a reader of its bytes. A producer can
+ask ``subscribed`` before rendering a frame at all.
 
-Payloads are the CDR bytes of the ROS 2 message (msg.py); the Zenoh encoding is ``application/cdr`` with the ROS
-type as schema (``application/cdr;sensor_msgs/msg/Image``). What ROS's header has no field for travels in the
-Zenoh attachment, a small JSON object (ATTACHMENT_VERSION): the sequence number, the publish time and the source
-(e.g. ``sim`` or ``robot``).
+Payloads are the CDR bytes of the ROS 2 message (msg.py) on ROS's keys (ros.py). What ROS's header has no field for
+travels in our part of the attachment after ROS's 33 bytes, a small JSON object (ATTACHMENT_VERSION): the frame
+number, the publish time and the source (e.g. ``sim`` or ``robot``).
 
 Streams are latest-value data: publishers drop under congestion instead of queueing, subscribers keep the newest
 sample and decode it only when it is read.
 
-On one host, frames can stay in shared memory instead (``image_raw/shm``: a host ring; ``image_raw/cuda``: a ring in
-device memory, CUDA virtual memory management). The publisher then writes each frame once, however many readers
-there are, and sends only a descriptor (msg.ShmImage, msg.CudaImage); the rings are the C++ core (xblick._core,
-cpp/include/xblick/ring.hpp). A frame overwritten before a reader got to it is dropped (``stale``), never shown
-torn.
+On one PC, frames can stay in shared memory instead (a host ring, or a ring in device memory, CUDA virtual memory
+management). The publisher then writes each frame once, however many readers there are, and sends only a ring note
+(msg.ShmImage, msg.CudaImage) on image_raw's addresses ``_buf_xblick_shm`` and ``_buf_xblick_cuda``; the rings are
+the C++ core (xblick._core, cpp/include/xblick/ring.hpp). A frame overwritten before a reader got to it is dropped
+(``stale``), never shown torn.
 
-Every sample's Zenoh encoding names its type and, for Durchblick's own types, the protocol version
-(``application/cdr;xblick_msgs/msg/ShmImage@1``): a subscriber refuses samples of another version
-(``ProtocolError``) instead of misreading them. Each publisher answers ``<base>/info`` with its host, version and
-transports; a subscriber with ``transport="auto"`` uses it to take the host ring on the publisher's host and the
-network elsewhere.
+Each publisher answers our key ``<base>/info`` with its PC, version and forms; a subscriber with
+``transport="auto"`` uses it to take a ring on the publisher's PC and the bytes elsewhere (spec 7.3). A reader
+checks each sample's type hash (ros.RosSubscriber, spec 12).
 """
 
 from __future__ import annotations
 
 import collections
+import dataclasses
 import json
 import logging
 import struct
@@ -39,7 +37,7 @@ import numpy as np
 import zenoh
 
 from . import _core, declaration, ros, ros_cuda, topics
-from .codecs import JPEG, PNG, check_codec, compress, decompress
+from .codecs import JPEG, RVL, check_codec, compress, decompress
 from .encodings import check_array, image_to_numpy, info, numpy_to_image
 from .gpu import (CudaArray, CudaImage, check_cuda_array, cuda_array, device_ordinal, device_uuid, is_cuda_array,
                   write_ring)
@@ -52,8 +50,8 @@ log = logging.getLogger("xblick")
 FIND_PERIOD = ASK_PERIOD  # find_streams asks again this often: publishers become known to a session over time
 DEFAULT_SLOTS = 32  # a reader has DEFAULT_SLOTS - 1 frame periods to read a frame (about a second at 30 Hz)
 
-ATTACHMENT_VERSION = _core.protocol.ATTACHMENT_VERSION
-INFO_VERSION = _core.protocol.INFO_VERSION
+ATTACHMENT_VERSION = ros.TAIL_VERSION  # "v" of our part of the attachment (spec 5.2)
+INFO_VERSION = 5  # a stream's info record (spec 9.1: compressed_depth among its transports); C++: kInfoVersion
 
 
 def ring_gpu(base: str, cuda_device: int | None) -> str | None:
@@ -66,72 +64,91 @@ def ring_gpu(base: str, cuda_device: int | None) -> str | None:
     return uuid
 
 
-class ProtocolError(RuntimeError):
-    """A sample of another protocol version or type than the subscriber reads."""
+ProtocolError = ros.ProtocolError  # a sample of another type, type hash or stream kind than the reader reads
 
 
-def cdr_encoding(message_type: type[Message]) -> zenoh.Encoding:
-    return zenoh.Encoding(message_type.ENCODING)
+def cdr_encoding(message_type: type[Message]) -> str:
+    """The type name of a message type (0.5 gave its Zenoh encoding; 0.6 puts the type in the key): what
+    CountedPublisher takes."""
+    return message_type.TYPE
 
 
-def _attachment(seq: int, source: str, zid: str | None = None, called_ns: int | None = None) -> bytes:
-    """The attachment (protocol.hpp), its ``publish_ns`` now: make it right before the put. ``zid``: the publishing
-    session's, for samples whose key several sessions publish on (diagnostics); ``called_ns``: when the publisher's
-    publish was called (``publish_called_ns``; the difference to publish_ns is what came between: encoding, a ring
-    write). Readers take the fields they know."""
-    meta = {"v": ATTACHMENT_VERSION, "seq": seq, "publish_ns": time.time_ns(), "source": source}
+def type_name_of(kind) -> str:
+    """The ROS type name of a message type, a type name, or an encoding of 0.5 (``application/cdr;<type>``)."""
+    if isinstance(kind, type) and issubclass(kind, Message):
+        return kind.TYPE
+    text = str(kind)
+    return text.partition(";")[2] if text.startswith("application/cdr;") else text
+
+
+def topic_name(name: str) -> str:
+    """A topic: a name with a leading ``/`` as it is, one of ours (``test/camera/tf``) with ``/`` before it."""
+    return ros.check_ros_name(name) if str(name).startswith("/") else topics.topic(name)
+
+
+def _tail(seq: int, source: str, publish_ns: int, zid: str | None = None, called_ns: int | None = None) -> dict:
+    """Our JSON object after ROS's 33 bytes (spec 5.2): the attachment of 0.5, in its order. ``zid``: the
+    publishing session's, for samples whose topic several sessions publish on (diagnostics); ``called_ns``: when the
+    publisher's publish was called (``publish_called_ns``)."""
+    meta = {"v": ATTACHMENT_VERSION, "seq": seq, "publish_ns": publish_ns, "source": source}
     if called_ns is not None:
         meta["publish_called_ns"] = called_ns
     if zid is not None:
         meta["zid"] = zid
-    return json.dumps(meta, separators=(",", ":")).encode()
+    return meta
 
 
 class FrameAttachment:
-    """The attachment of one frame's samples: ``now()`` at each put, so that each transport's ``publish_ns`` is when
-    that sample went out (after its encoding, its copy into a ring), and ``publish_called_ns`` when publish was
-    called."""
+    """Our part of the attachment of one frame's samples: ``tail(ns)`` at each put (ros.Outgoing), so that each
+    address's ``publish_ns`` is when that sample went out (after its encoding, its copy into a ring), and
+    ``publish_called_ns`` when publish was called. The same ``publish_ns`` is the source time of ROS's 33 bytes."""
 
     __slots__ = ("seq", "source", "called_ns")
 
     def __init__(self, seq: int, source: str):
         self.seq, self.source, self.called_ns = seq, source, time.time_ns()
 
-    def now(self) -> bytes:
-        return _attachment(self.seq, self.source, called_ns=self.called_ns)
+    def tail(self, ns: int) -> dict:
+        return _tail(self.seq, self.source, ns, called_ns=self.called_ns)
 
 
 def parse_attachment(raw: bytes | None) -> dict:
+    """Our fields of a sample's attachment (ROS's 33 bytes, then our object): {} without them. ProtocolError for an
+    attachment that is no ROS attachment."""
     if not raw:
         return {}
-    meta = json.loads(raw)
-    if not isinstance(meta, dict) or meta.get("v") != ATTACHMENT_VERSION:
-        raise ValueError(f"attachment {raw[:80]!r} is not a Durchblick attachment of version {ATTACHMENT_VERSION}")
-    return meta
+    try:
+        meta = ros.frame_meta(ros.decode_attachment(raw))
+    except ros.RosError as error:
+        raise ProtocolError(str(error)) from None
+    return meta or {}
 
 
 SENT_VERSION = _core.protocol.SENT_VERSION
 
 
-def congestion(blocking: bool) -> zenoh.CongestionControl:
-    """BLOCK for a blocking publisher (a slow subscriber holds it up instead of losing samples), else DROP."""
-    return zenoh.CongestionControl.BLOCK if blocking else zenoh.CongestionControl.DROP
+def blocking_qos(depth: int = 1) -> ros.Qos:
+    """A blocking publisher's QoS (spec 13.3.2): reliable, keep all."""
+    return ros.Qos(history=ros.KEEP_ALL, depth=depth)
 
 
 class SentCount:
-    """A blocking publisher's count of one of its keys, answered on ``<key>/sent`` (protocol.hpp): the samples put on
-    the key and the attachment seq of the last one. A recording is checked against it (recording.py)."""
+    """A blocking publisher's count of one of its topics or keys, answered on our key ``<name>/sent`` (spec 11):
+    the samples put and our seq of the last one. A recording is checked against it (recording.py). ``name``: the
+    topic without its leading ``/``, or a key of ours without ``xblick/<domain>/``; ``wanted``: whether a reader is
+    known."""
 
-    def __init__(self, session: zenoh.Session, publisher: zenoh.Publisher):
-        self.key = str(publisher.key_expr)
-        self._publisher = publisher
+    def __init__(self, session, name: str, wanted):
+        self.key = name.strip("/")  # the name of 0.5: the topic without its leading /
+        self._wanted = wanted
         self._lock = threading.Lock()  # sent and seq change together
         self.sent = 0
         self.seq = 0
-        self._queryable = session.declare_queryable(topics.sent(self.key), self._answer)
+        self._key = topics.sent(topics.domain_of(session), self.key)
+        self._queryable = session.declare_queryable(self._key, self._answer)
 
     def count(self, seq: int):
-        """One more sample put on the key, with attachment seq ``seq``."""
+        """One more sample put, with our seq ``seq``."""
         with self._lock:
             self.sent += 1
             self.seq = seq
@@ -139,87 +156,120 @@ class SentCount:
     def record(self) -> dict:
         with self._lock:
             return {"v": SENT_VERSION, "key": self.key, "sent": self.sent, "seq": self.seq,
-                    "matched": self._publisher.matching_status.matching}
+                    "matched": bool(self._wanted())}
 
     def _answer(self, query: zenoh.Query):
-        query.reply(topics.sent(self.key), json.dumps(self.record(), separators=(",", ":")),
+        query.reply(self._key, json.dumps(self.record(), separators=(",", ":")),
                     encoding=zenoh.Encoding.APPLICATION_JSON)
 
     def close(self):
         self._queryable.undeclare()
 
 
-class CountedPublisher:
-    """The samples of one key, each with the attachment and a seq that grows by one. ``blocking``: blocking congestion
-    control and the count on ``<key>/sent`` (SentCount), for recordings that must have every sample (the default
-    drops: nothing is held up unless its publisher asks for it). Not thread-safe (call put from one thread).
+class JsonPublisher:
+    """JSON samples on a key of ours (spec 11: no message type, such as a world's ``events``), each with our object
+    as its attachment (no ROS bytes: the key is no ROS key) and a seq that grows by one; ``key``: the name without
+    ``xblick/<domain>/``. ``blocking``: blocking congestion control and the count on ``<key>/sent``."""
 
-    A session in ROS 2 also offers the samples to ROS 2 (ros.mirror), on the key's topic (``/<key>``), or on
-    ROS's global ``/tf`` with ``ros_tf`` (a camera's, a robot's, a world's transforms); while a ROS subscriber is
-    there."""
-
-    def __init__(self, session: zenoh.Session, key: str, encoding: zenoh.Encoding, blocking: bool = False,
-                 source: str = "", ros_tf: bool = False):
-        self.key = topics.check_name(key)
+    def __init__(self, session, key: str, blocking: bool = False, source: str = ""):
+        self.name = topics.check_name(key)
+        self.key = topics.own(topics.domain_of(session), self.name)
         self.blocking = blocking
         self.source = source
         self.seq = 0
-        self._publisher = session.declare_publisher(self.key, encoding=encoding,
-                                                    congestion_control=congestion(blocking))
-        self._sent = SentCount(session, self._publisher) if blocking else None
-        self._ros = ros.mirror_tf(session, key=self.key) if ros_tf else ros.mirror(session, self.key, encoding)
+        self._publisher = session.declare_publisher(
+            self.key, encoding=zenoh.Encoding.APPLICATION_JSON,
+            congestion_control=zenoh.CongestionControl.BLOCK if blocking else zenoh.CongestionControl.DROP)
+        self._sent = SentCount(session, self.name, lambda: self._publisher.matching_status.matching) \
+            if blocking else None
 
     @property
     def matched(self) -> bool:
-        """True if a subscriber of our key is known (Zenoh's matching status); ROS's subscribers: ``ros_matched``."""
         return self._publisher.matching_status.matching
-
-    @property
-    def ros_matched(self) -> bool:
-        """True if a subscriber of the ROS topic this key is mirrored to is known (session.ros); False without one."""
-        return self._ros is not None and self._ros.matched
 
     def put(self, payload: bytes):
         self.seq += 1
-        self._publisher.put(payload, attachment=_attachment(self.seq, self.source))
+        self._publisher.put(payload, attachment=json.dumps(_tail(self.seq, self.source, time.time_ns()),
+                                                           separators=(",", ":")).encode())
         if self._sent is not None:
             self._sent.count(self.seq)
-        if self.ros_matched:
-            self._ros.put(payload)
 
     def close(self):
         if self._sent is not None:
             self._sent.close()
         self._publisher.undeclare()
-        if self._ros is not None:
-            self._ros.close()
+
+
+class CountedPublisher:
+    """The samples of one topic, each with our part of the attachment and a seq that grows by one. ``key``: a topic
+    (``/robot/joint_states``) or a name of ours (``robot/joint_states``, the topic ``/robot/joint_states``);
+    ``encoding``: the message type (a Message class, its type name, or cdr_encoding's). ``blocking``: reliable with
+    keep-all history and blocking congestion control (spec 13.3), and the count on ``<topic>/sent`` (SentCount), for
+    recordings that must have every sample (the default drops). ``ros_tf``: ROS's global ``/tf`` in place of the
+    topic (a camera's, a robot's, a world's transforms), its frames checked (Ros.check_tf). ``zid``: our part of the
+    attachment names the publishing session (diagnostics). Not thread-safe (call put from one thread)."""
+
+    def __init__(self, session, key: str, encoding, blocking: bool = False, source: str = "", ros_tf: bool = False,
+                 zid: bool = False):
+        taking_part = ros.of(session)
+        self.topic = ros.TF_TOPIC if ros_tf else topic_name(key)
+        self.key = self.topic.lstrip("/")
+        self.type_name = type_name_of(encoding)
+        self.blocking = blocking
+        self.source = source
+        self.seq = 0
+        self._zid = taking_part.zid if zid else None
+        qos = ros.TF_QOS if ros_tf else ros.STREAM_QOS
+        if blocking:
+            qos = dataclasses.replace(qos, history=ros.KEEP_ALL)
+        self._publisher = taking_part.node.publisher(self.topic, self.type_name, qos)
+        if ros_tf:
+            self._publisher.check = lambda payload: taking_part.check_tf(payload, False)
+        self._sent = SentCount(session, self.topic, lambda: self._publisher.wanted) if blocking else None
+
+    @property
+    def matched(self) -> bool:
+        """True if a reader of the topic is known (Zenoh's matching status)."""
+        return self._publisher.wanted
+
+    def put(self, payload: bytes):
+        self.seq += 1
+        seq = self.seq
+        self._publisher.put(payload, lambda ns: _tail(seq, self.source, ns, zid=self._zid))
+        if self._sent is not None:
+            self._sent.count(seq)
+
+    def close(self):
+        if self._sent is not None:
+            self._sent.close()
+        self._publisher.close()
 
 
 class CameraPublisher:
-    """One camera stream. ``publish()`` is not thread-safe (call it from one thread).
+    """One camera stream (spec 9.1). ``publish()`` is not thread-safe (call it from one thread).
 
-    ``image_raw/shm`` is always offered. ``image_raw/cuda`` only with ``cuda_device`` (the CUDA ordinal the ring is
-    allocated on, normally the one the frames are rendered on). The rings are created at the first frame a reader
-    asks for, sized for that frame, and made anew for a larger one (a camera back with another size): readers follow
-    the new ring by its name. ``camera_info`` and ``frame_id`` may be set at any time (they go with the next frame). ``codec`` compresses ``image_raw/compressed``
-    (``jpeg``; for 16-bit grey and depth ``rvl``, lossless and fast, or ``png``, lossless and smaller for label
-    images); ``None``: no compressed transport, for encodings none of them
-    takes (float disparity, feature maps). ``labels``: the pixels are ids (0 none, e.g. a segmenter's instances); the
-    info record says so, and ``xblick rerun`` draws them over the camera's images. ``blocking``: ``image_raw``,
-    ``image_raw/compressed`` and ``camera_info`` with blocking congestion control (a slow subscriber, a recorder, holds
-    ``publish`` up instead of losing frames), and their counts on ``<key>/sent`` (SentCount); the rings drop as
-    always. The default drops.
+    The topics are ``/<base>/image_raw``, ``/<base>/image_raw/compressed`` (codec jpeg or png) or
+    ``/<base>/image_raw/compressedDepth`` (codec rvl) and ``/<base>/camera_info``. The host ring's notes go below
+    image_raw's key (ros.SHM_GROUP), always offered; the GPU ring's (ros.CUDA_GROUP) only with ``cuda_device`` (the
+    CUDA ordinal the ring is allocated on, normally the one the frames are rendered on). Each form is made only while
+    a reader of it exists. The rings are created at the first frame a reader asks for, sized for that frame, and
+    made anew for a larger one (a camera back with another size): readers follow the new ring by its name.
+    ``camera_info`` and ``frame_id`` may be set at any time (they go with the next frame). ``codec`` compresses
+    the compressed form (``jpeg``; for 16-bit grey and depth ``rvl``, lossless and fast, or ``png``, lossless and
+    smaller for label images); ``None``: no compressed form, for encodings none of them takes (float disparity,
+    feature maps). ``labels``: the pixels are ids (0 none, e.g. a segmenter's instances); the info record says so,
+    and ``xblick rerun`` draws them over the camera's images. ``blocking``: the bytes of image_raw, the compressed
+    form and camera_info reliable with keep-all history (a slow reader, a recorder, holds ``publish`` up instead of
+    losing frames), and their counts on ``<topic>/sent`` (SentCount); the rings drop as always. The default drops.
 
-    A session in ROS 2 (``session.ros``, the default) also offers the stream to ROS 2 under ``/<base>/image_raw`` and
-    ``/<base>/camera_info`` (each frame's camera_info with the image's header, as image_transport has it), and under
-    ``/<base>/image_raw/compressed`` with codec jpeg or png (image_transport's compressed format); RVL has no ROS
-    topic. Each only while a ROS subscriber is there; the rings and our keys stay as they are. With ``cuda_device``, a
-    ROS reader that accepts CUDA buffers gets a frame that is in the CUDA ring as one (ros_cuda.py)."""
+    With ``cuda_device``, a stock reader that accepts CUDA buffers gets a frame that is in the CUDA ring as one
+    (ros_cuda.py); a stock reader with another backend gets the bytes on its private address."""
 
-    def __init__(self, session: zenoh.Session, base: str, *, encoding: str, frame_id: str,
+    def __init__(self, session, base: str, *, encoding: str, frame_id: str,
                  camera_info: CameraInfo | None = None, source: str = "", codec: str | None = JPEG,
                  jpeg_quality: int = 85, slots: int = DEFAULT_SLOTS, cuda_device: int | None = None,
                  labels: bool = False, blocking: bool = False):
+        taking_part = ros.of(session)
         self.base = topics.check_name(base)
         declaration.add_name(session, self.base.rpartition("/")[0])  # the camera (a node's: the node) it publishes
         self.encoding = encoding
@@ -235,74 +285,58 @@ class CameraPublisher:
         self.camera_info = camera_info
         self.slots = slots
         self.cuda_device = cuda_device
+        # TODO(David): spec 13.3.4 says a camera refuses the setting; 0.5's blocking camera (xblick play at a pace
+        # other than wall) stays until he decides
         self.blocking = blocking
         self.seq = 0
-        self._host = _core.host_id()
+        self._host = taking_part.pc_id
         self._gpu = ring_gpu(self.base, cuda_device)
-        self._info_queryable = session.declare_queryable(topics.info(self.base), self._answer_info)
-        # tells the subscribers of the stream that a publisher came or went: they choose their transport again
+        domain = taking_part.domain
+        self._info_key = topics.info(domain, self.base)
+        self._info_queryable = session.declare_queryable(self._info_key, self._answer_info)
+        # tells the subscribers of the stream that a publisher came or went: they choose their form again
         self._alive = session.liveliness().declare_token(
-            topics.alive(self.base, self._host, topics.new_publisher_id()))
+            topics.alive(domain, self.base, self._host, topics.new_publisher_id()))
         self._host_ring: _core.HostRingWriter | None = None
         self._cuda_ring: _core.CudaRingWriter | None = None
-        drop, net = zenoh.CongestionControl.DROP, congestion(blocking)
-        self._raw = session.declare_publisher(topics.image_raw(self.base), encoding=cdr_encoding(Image),
-                                              congestion_control=net)
-        self._compressed = (session.declare_publisher(topics.compressed(self.base),
-                                                      encoding=cdr_encoding(CompressedImage), congestion_control=net)
+        qos = blocking_qos() if blocking else ros.STREAM_QOS
+        node = taking_part.node
+        rings = (ros.SHM_GROUP,) + ((ros.CUDA_GROUP,) if cuda_device is not None else ())
+        self._raw = node.publisher(topics.image_raw(self.base), Image.TYPE, qos, rings)
+        self.compressed_topic = (None if codec is None else
+                                 topics.compressed_depth(self.base) if codec == RVL else topics.compressed(self.base))
+        self._compressed = (node.publisher(self.compressed_topic, CompressedImage.TYPE, qos)
                             if codec is not None else None)
-        self._shm = session.declare_publisher(topics.shm(self.base, self._host), encoding=cdr_encoding(ShmImage),
-                                              congestion_control=drop)
-        self._cuda = (session.declare_publisher(topics.cuda(self.base, self._host, self._gpu),
-                                                encoding=cdr_encoding(CudaImageMsg), congestion_control=drop)
-                      if cuda_device is not None else None)
-        self._info = session.declare_publisher(topics.camera_info(self.base), encoding=cdr_encoding(CameraInfo),
-                                               congestion_control=net)
-        # key -> its count (blocking only)
-        self._sent = ({str(p.key_expr): SentCount(session, p) for p in (self._raw, self._compressed, self._info)
-                       if p is not None} if blocking else {})
-        self._ros_raw = self._ros_compressed = self._ros_info = None
+        self._info = node.publisher(topics.camera_info(self.base), CameraInfo.TYPE, qos)
+        # topic -> its count (blocking only)
+        self._sent = ({p.topic: SentCount(session, p.topic, lambda p=p: p.wanted)
+                       for p in (self._raw, self._compressed, self._info) if p is not None} if blocking else {})
         self._ros_gpu: ros_cuda.GpuLink | None = None
-        taking_part = getattr(session, "ros", None)
-        # a base that is no ROS name (a "-" in it): not offered to ROS, one warning line (ros.offered_topic)
-        if taking_part is not None and ros.offered_topic(topics.image_raw(self.base)) is not None:
-            node = taking_part.node
-            self._ros_raw = node.publisher(ros.topic_of(topics.image_raw(self.base)), Image.TYPE)
-            if cuda_device is not None and ros_cuda.enabled_by_environment():
-                # frames on the GPU go to ROS readers that accept CUDA buffers as such (ros_cuda.py)
-                self._ros_gpu = ros_cuda.GpuLink(self._ros_raw, cuda_device)
-            if codec in (JPEG, PNG):  # image_transport's compressed plugin; RVL is no ROS format there
-                self._ros_compressed = node.publisher(ros.topic_of(topics.compressed(self.base)), CompressedImage.TYPE)
-            self._ros_info = node.publisher(ros.topic_of(topics.camera_info(self.base)), CameraInfo.TYPE)
+        if cuda_device is not None and ros_cuda.enabled_by_environment():
+            # frames on the GPU go to stock readers that accept CUDA buffers as such (ros_cuda.py)
+            self._ros_gpu = ros_cuda.GpuLink(self._raw, cuda_device)
 
     def _ring_uuid(self) -> str | None:
         """The CUDA ring's GPU, also before a reader made the ring exist (local auto compares it with its own)."""
         return self._gpu
 
     def info_record(self) -> dict:
-        """What ``<base>/info`` answers (protocol.hpp describes the fields)."""
-        transports = (["raw"] + (["compressed"] if self._compressed is not None else []) + ["shm"]
-                      + (["cuda"] if self._cuda is not None else []))
+        """What ``<base>/info`` answers (spec 9.1; its ``v`` is INFO_VERSION)."""
+        compressed = [] if self._compressed is None else ["compressed_depth" if self.codec == RVL else "compressed"]
+        transports = ["raw"] + compressed + ["shm"] + (["cuda"] if self.cuda_device is not None else [])
         return {"v": INFO_VERSION, "kind": "image", "xblick": _core.__version__, "host": self._host,
                 "transports": transports, "encoding": self.encoding, "frame_id": self.frame_id, "source": self.source,
                 "cuda_device_uuid": self._ring_uuid(),
                 **({"labels": True} if self.labels else {}), **({"blocking": True} if self.blocking else {})}
 
     def _answer_info(self, query: zenoh.Query):
-        query.reply(topics.info(self.base), json.dumps(self.info_record(), separators=(",", ":")))
-
-    def _image_publishers(self):
-        return [p for p in (self._raw, self._compressed, self._shm, self._cuda) if p is not None]
-
-    def _ros_wants(self) -> tuple[bool, bool]:
-        """(raw, compressed): a ROS subscriber takes the stream's image_raw, its image_raw/compressed."""
-        return (self._ros_raw is not None and self._ros_raw.matched,
-                self._ros_compressed is not None and self._ros_compressed.matched)
+        query.reply(self._info_key, json.dumps(self.info_record(), separators=(",", ":")))
 
     @property
     def subscribed(self) -> bool:
-        """True if anybody takes images of this stream (any representation, ROS's too)."""
-        return any(p.matching_status.matching for p in self._image_publishers()) or any(self._ros_wants())
+        """True if anybody takes images of this stream (any form)."""
+        want = self._wants()
+        return any(want.values())
 
     def publish(self, image, stamp_ns: int | None = None, stream=None) -> list[str]:
         """Publish one frame captured at ``stamp_ns`` (nanoseconds since the epoch; default: now). ``image`` is a NumPy
@@ -310,8 +344,8 @@ class CameraPublisher:
         A device array is copied after the work that completes it and before this returns (it may be freed or
         reused then): ``stream`` is the stream that work is on (a CUstream handle or a stream object such as
         ``torch.cuda.current_stream()``); without it, the stream the array's interface names, else (PyTorch's names
-        none) all of the process's work on the device is waited for. Returns the topics it went to (empty without
-        subscribers)."""
+        none) all of the process's work on the device is waited for. Returns the addresses it went to (empty without
+        readers)."""
         gpu = is_cuda_array(image)
         if gpu:
             if self.cuda_device is None:
@@ -330,10 +364,10 @@ class CameraPublisher:
         return sent
 
     def publish_compressed(self, message: CompressedImage, image: np.ndarray | None = None) -> list[str]:
-        """Publish one frame that is compressed already (a recording's ``image_raw/compressed``, a camera's JPEG),
-        with its header (stamp and frame): compressed subscribers get it as it is (not encoded a second time), raw,
-        shm and cuda ones the image decoded once (only if there are any). ``image``: the frame decoded already (a
-        host array of the stream's encoding), taken for them instead. Returns the topics it went to."""
+        """Publish one frame that is compressed already (a recording's compressed frame, a camera's JPEG), with its
+        header (stamp and frame): compressed readers get it as it is (not encoded a second time), raw and ring ones
+        the image decoded once (only if there are any). ``image``: the frame decoded already (a host array of the
+        stream's encoding), taken for them instead. Returns the addresses it went to."""
         if self._compressed is None:
             raise ValueError(f"{self.base}: a publisher without codec takes no compressed frames")
         if image is not None:
@@ -342,14 +376,9 @@ class CameraPublisher:
         attachment = FrameAttachment(self.seq, self.source)
         want = self._wants()
         sent = []
-        if want[self._compressed] or want["ros_compressed"]:
-            payload = message.serialize()
-            if want[self._compressed]:
-                self._put(self._compressed, payload, attachment, sent)
-            if want["ros_compressed"]:
-                self._put_ros(self._ros_compressed, payload, sent)
-        if (want[self._raw] or want["ros_raw"] or want[self._shm]
-                or (self._cuda is not None and want[self._cuda])):
+        if want["compressed"]:
+            self._put_bytes(self._compressed, message.serialize(), attachment, sent)
+        if want["raw"] or want["shm"] or want["cuda"]:
             if image is None:
                 image, encoding = decompress(message)
                 if encoding != self.encoding:
@@ -360,87 +389,83 @@ class CameraPublisher:
         return sent
 
     def _wants(self) -> dict:
-        """Which of the image publishers have subscribers now: each publisher, and ``ros_raw``,
-        ``ros_compressed``."""
-        want = {p: p.matching_status.matching for p in self._image_publishers()}
-        want["ros_raw"], want["ros_compressed"] = self._ros_wants()
-        return want
+        """Which forms have readers now: ``raw`` (the bytes, also a reader on a private address), ``compressed``,
+        ``shm``, ``cuda``."""
+        return {"raw": self._raw.wanted, "compressed": self._compressed is not None and self._compressed.wanted,
+                "shm": self._raw.matches(ros.SHM_GROUP),
+                "cuda": self.cuda_device is not None and self._raw.matches(ros.CUDA_GROUP)}
 
     def _send(self, image, gpu: bool, header: Header, attachment: FrameAttachment, want: dict, sent: list,
               encode: bool):
-        """The frame (host array, or the device array if ``gpu``) to the image publishers that have subscribers
-        (``want``, ``_wants``); ``encode``: compressed ones too. The raw and compressed bytes are made once for ours
-        and ROS's."""
+        """The frame (host array, or the device array if ``gpu``) to the forms that have readers (``want``,
+        ``_wants``); ``encode``: the compressed one too. image_raw's bytes, notes and private addresses are one
+        message (one sequence number, spec 5.1.7)."""
+        out = self._raw.message()
+        tail = attachment.tail
         cuda_slot = None
-        if gpu or (self._cuda is not None and want[self._cuda]):
+        if gpu or want["cuda"]:
             cuda_slot = self._write_cuda(image)
-            if self._cuda is not None and want[self._cuda]:
-                self._cuda.put(self._descriptor(CudaImageMsg, header, cuda_slot[2], cuda_slot[:2]).serialize(),
-                               attachment=attachment.now())
-                sent.append(str(self._cuda.key_expr))
-        compressed = encode and self._compressed is not None and want[self._compressed]
-        ros_compressed = encode and want["ros_compressed"]
-        # the GPU link (ros_cuda.py): a frame in the CUDA ring goes to ROS readers that accept CUDA buffers as one,
-        # the message then on the buffer keys only; the CPU form only if another ROS reader needs it
-        plan = (self._ros_gpu.plan() if self._ros_gpu is not None and want["ros_raw"] and cuda_slot is not None
-                else None)
-        ros_raw = want["ros_raw"] and (plan is None or plan.needs_cpu)
-        ros_attachment = self._ros_raw.attachment() if plan is not None else None
-        if plan is not None:
+            if want["cuda"]:
+                out.put(ros.CUDA_GROUP,
+                        self._descriptor(CudaImageMsg, header, cuda_slot[2], cuda_slot[:2]).serialize(), tail)
+                sent.append(ros.cuda_group_key(self._raw.key))
+        compressed = encode and want["compressed"]
+        private = self._raw.private
+        # the GPU link (ros_cuda.py): a frame in the CUDA ring goes as a CUDA descriptor to the stock readers on
+        # private addresses that can import it; every other private reader gets the bytes
+        plan = (self._ros_gpu.plan() if self._ros_gpu is not None and private and cuda_slot is not None else None)
+        on_gpu = self._ros_gpu.gpu_gids(plan) if plan is not None else set()
+        if on_gpu:
             channels = 1 if len(image.shape) == 2 else image.shape[2]
             sent += self._ros_gpu.send_gpu(plan, self._cuda_ring, cuda_slot[0], image.nbytes, header, image.shape[0],
                                            image.shape[1], self.encoding,
-                                           image.shape[1] * channels * image.dtype.itemsize, ros_attachment)
-        raw = want[self._raw] or ros_raw
-        if raw or compressed or ros_compressed or want[self._shm]:
+                                           image.shape[1] * channels * image.dtype.itemsize, out, tail)
+        to_cpu = [g for g in private if g not in on_gpu]
+        raw = self._raw.matched or bool(to_cpu)
+        if raw or compressed or want["shm"]:
             host = image
-            if gpu:  # one download for all CPU representations
+            if gpu:  # one download for all CPU forms
                 host = np.empty(image.shape, image.dtype)
                 self._cuda_ring.read_host(cuda_slot[0], host)
-            if want[self._shm]:
+            if want["shm"]:
                 written = self._write_host(host)
-                self._shm.put(self._descriptor(ShmImage, header, host, written).serialize(),
-                              attachment=attachment.now())
-                sent.append(str(self._shm.key_expr))
+                out.put(ros.SHM_GROUP, self._descriptor(ShmImage, header, host, written).serialize(), tail)
+                sent.append(ros.shm_group_key(self._raw.key))
             if raw:
                 payload = numpy_to_image(host, self.encoding, header).serialize()
-                if want[self._raw]:
-                    self._put(self._raw, payload, attachment, sent)
-                if ros_raw and plan is not None:
-                    sent += self._ros_gpu.send_cpu(plan, payload, ros_attachment)
-                elif ros_raw:
-                    self._put_ros(self._ros_raw, payload, sent)
-            if compressed or ros_compressed:
-                payload = compress(host, self.encoding, self.codec, self.jpeg_quality, header).serialize()
-                if compressed:
-                    self._put(self._compressed, payload, attachment, sent)
-                if ros_compressed:
-                    self._put_ros(self._ros_compressed, payload, sent)
+                if self._raw.matched:
+                    out.put(ros.CPU_GROUP, payload, tail)
+                    sent.append(ros.cpu_group_key(self._raw.key))
+                    self._count(self._raw)
+                for g in to_cpu:
+                    if self._raw.put_private(out, g, payload, tail):
+                        sent.append(ros.buffer_key(self._raw.key, g))
+            if compressed:
+                self._put_bytes(self._compressed,
+                                compress(host, self.encoding, self.codec, self.jpeg_quality, header).serialize(),
+                                attachment, sent)
 
     def _send_info(self, header: Header, attachment: FrameAttachment, sent: list):
-        if self.camera_info is None:
+        if self.camera_info is None or not self._info.wanted:
             return
-        ours, theirs = self._info.matching_status.matching, self._ros_info is not None and self._ros_info.matched
-        if ours or theirs:
-            payload = replace(self.camera_info, header=header).serialize()
-            if ours:
-                self._put(self._info, payload, attachment, sent)
-            if theirs:
-                self._put_ros(self._ros_info, payload, sent)
+        self._put_bytes(self._info, replace(self.camera_info, header=header).serialize(), attachment, sent)
 
-    @staticmethod
-    def _put_ros(publisher: ros.RosPublisher, payload, sent: list):
-        publisher.put(payload)
-        sent.append(publisher.key)
+    def _put_bytes(self, publisher: ros.RosPublisher, payload, attachment: FrameAttachment, sent: list):
+        """A sample of the current frame on a topic's bytes address and its private ones, its payload made (encoded)
+        already: its publish_ns now. Counted if blocking."""
+        out = publisher.message()
+        if publisher.matched:
+            out.put(publisher.bytes_group, payload, attachment.tail)
+            sent.append(ros.address(publisher.key, publisher.bytes_group))
+            self._count(publisher)
+        for g in publisher.private:
+            if publisher.put_private(out, g, payload, attachment.tail):
+                sent.append(ros.buffer_key(publisher.key, g))
 
-    def _put(self, publisher: zenoh.Publisher, payload, attachment: FrameAttachment, sent: list):
-        """A sample of the current frame (seq) on one of the network keys, its payload made (encoded) already: its
-        publish_ns now. Counted if blocking."""
-        publisher.put(payload, attachment=attachment.now())
-        key = str(publisher.key_expr)
-        sent.append(key)
-        if key in self._sent:
-            self._sent[key].count(self.seq)
+    def _count(self, publisher: ros.RosPublisher):
+        count = self._sent.get(publisher.topic)
+        if count is not None:
+            count.count(self.seq)
 
     def _descriptor(self, kind, header: Header, image, written) -> Message:
         shape = image.shape
@@ -472,11 +497,9 @@ class CameraPublisher:
     def close(self):
         for count in self._sent.values():
             count.close()
-        for publisher in self._image_publishers() + [self._info]:
-            publisher.undeclare()
         if self._ros_gpu is not None:
             self._ros_gpu.close()
-        for publisher in (self._ros_raw, self._ros_compressed, self._ros_info):
+        for publisher in (self._raw, self._compressed, self._info):
             if publisher is not None:
                 publisher.close()
         self._alive.undeclare()
@@ -590,13 +613,8 @@ class _Latest:
             self._compare_until = time.monotonic() + HANDOVER_S
             self._cond.notify_all()
 
-    def put(self, sample: zenoh.Sample, transport: str | None = None, route: int = 0):
-        payload = sample.payload.to_bytes()
-        self.offer((payload, sample.attachment.to_bytes() if sample.attachment is not None else None,
-                    str(sample.key_expr), time.time_ns(), str(sample.encoding), transport), route)
-
     def offer(self, item: tuple, route: int = 0):
-        """Keeps ``item`` (payload, attachment, key, receive_ns, encoding, transport), a sample of route ``route``,
+        """Keeps ``item`` (payload, sample (ros.Sample), key, receive_ns, transport), a sample of route ``route``,
         unless it is left out."""
         payload = item[0]
         stamp = _stamp_of(payload) if len(payload) >= 12 else None  # a sample without a header: refused when read
@@ -638,20 +656,16 @@ class _Latest:
             return self._sample
 
 
-ROS = "ros"  # a transport: a ROS 2 topic (a ROS name, or ours: /<base>/image_raw, /<base>/cloud), for a session in ROS 2
-# the transport of image_transport's compressed topic (<image topic>/compressed) of a ROS name, or the one auto takes
-# when a ROS publisher offers only that
-ROS_COMPRESSED = "ros_compressed"
-# the transport of image_transport's compressedDepth topic (<image topic>/compressedDepth, ROS's compressedDepth plugin:
-# 16-bit or 32FC1 depth, codecs.compressed_depth), the one auto takes when a ROS publisher offers only that
-ROS_COMPRESSED_DEPTH = "ros_compressed_depth"
-ROS_FORMS = (ROS, ROS_COMPRESSED, ROS_COMPRESSED_DEPTH)
-TRANSPORTS = {"compressed": topics.compressed, "raw": topics.image_raw, "shm": topics.shm, "cuda": topics.cuda,
-              ROS: topics.image_raw}
-_TYPES = {"compressed": CompressedImage, "raw": Image, "shm": ShmImage, "cuda": CudaImageMsg, ROS: Image,
-          ROS_COMPRESSED: CompressedImage, ROS_COMPRESSED_DEPTH: CompressedImage}
 AUTO = "auto"
-# how long a subscription that changes its transport keeps the old one for the new one's first frame; after that, as
+# the forms a reader reads (spec 7.3, 15): the bytes of image_raw, of its compressed topic or of its compressedDepth
+# topic, or the ring notes below image_raw's key. 0.5's ros, ros_compressed and ros_compressed_depth are these.
+BYTE_FORMS = ("raw", "compressed", "compressed_depth")
+RING_FORMS = ("shm", "cuda")
+TRANSPORTS = BYTE_FORMS + RING_FORMS
+REMOVED_TRANSPORTS = {"ros": "raw", "ros_compressed": "compressed", "ros_compressed_depth": "compressed_depth"}
+_TYPES = {"compressed": CompressedImage, "compressed_depth": CompressedImage, "raw": Image, "shm": ShmImage,
+          "cuda": CudaImageMsg}
+# how long a subscription that changes its form keeps the old one for the new one's first frame; after that, as
 # long again the new route's samples are compared with the newest frame kept (_Latest), and a stamp at most as far
 # behind it is the same frame
 HANDOVER_S = 2.0
@@ -660,29 +674,22 @@ WAIT_HINT_S = 5.0  # a subscription that has no publisher this long says once wh
 ROS_RECHECK_S = 1.0  # auto on a ROS name looks at ROS's graph this often besides when its listener tells it
 SETTLE_ROUNDS = 3  # info queries after a publisher came or went (its queryable can be known later than its token)
 # what a subscriber reads, for its start line: where the frames are (host or GPU memory) or how they come
-READS = {"shm": "the host ring", "cuda": "the CUDA ring", "compressed": "compressed frames over Zenoh",
-         "raw": "raw frames over Zenoh", ROS: "the ROS 2 topic", ROS_COMPRESSED: "the ROS 2 compressed topic",
-         ROS_COMPRESSED_DEPTH: "the ROS 2 compressedDepth topic"}
+READS = {"shm": "the host ring", "cuda": "the CUDA ring", "compressed": "compressed frames",
+         "compressed_depth": "compressedDepth frames", "raw": "raw frames"}
 LOCAL = ("auto", "shm", "cuda")
 REMOTE = ("compressed", "raw")
 
 
-def _check_encoding(key: str, got: str, message_type: type[Message]):
-    if got != message_type.ENCODING:
-        raise ProtocolError(f"{key}: the publisher sends {got!r}, this subscriber reads {message_type.ENCODING!r} "
-                            f"(Durchblick {_core.__version__}); run the same Durchblick version on both sides")
-
-
-def query_info(session: zenoh.Session, base: str, timeout: float = 1.0) -> list[dict]:
+def query_info(session, base: str, timeout: float = 1.0) -> list[dict]:
     """The info records of the publishers of a stream (usually one), asked once (a subscriber's chooser asks in its
     own loop; a session just opened finds nothing yet: ``wait_for_info``)."""
-    return _info_records(base, replies(session, topics.info(base), timeout))
+    return _info_records(base, replies(session, topics.info(topics.domain_of(session), base), timeout))
 
 
-def wait_for_info(session: zenoh.Session, base: str, timeout: float = 1.0) -> list[dict]:
+def wait_for_info(session, base: str, timeout: float = 1.0) -> list[dict]:
     """As ``query_info``, asked again until a publisher answers or ``timeout`` passed (session.ask): for a session
     just opened, as a command line tool's."""
-    return _info_records(base, ask(session, topics.info(base), timeout))
+    return _info_records(base, ask(session, topics.info(topics.domain_of(session), base), timeout))
 
 
 def _info_records(base: str, answers: list) -> list[dict]:
@@ -693,7 +700,7 @@ def _info_records(base: str, answers: list) -> list[dict]:
         record = json.loads(reply.ok.payload.to_string())
         if not isinstance(record, dict) or record.get("v") != INFO_VERSION:
             raise ProtocolError(f"{base}: info record {str(record)[:120]} is not of version {INFO_VERSION} "
-                                f"(Durchblick {_core.__version__}); run the same Durchblick version on both sides")
+                                f"(xblick {_core.__version__}); run the same xblick version on both sides")
         records.append(record)
     return records
 
@@ -725,7 +732,8 @@ def find_streams(session: zenoh.Session, prefix: str = "", timeout: float = 2.0)
     session opened none (through a router their declarations arrive some 0.1-0.3 s later), so it asks again every
     FIND_PERIOD seconds until ``timeout``. A reply that is no info record (not JSON; seen once from a publisher
     being stopped) is left out and logged once per key: discovery goes on."""
-    selector = (prefix.strip("/") + "/**/" if prefix else "**/") + topics.INFO
+    domain = topics.domain_of(session)
+    selector = topics.info_all(domain, prefix)
     found = {}
     relays = {}
     end = time.monotonic() + timeout
@@ -742,7 +750,7 @@ def find_streams(session: zenoh.Session, prefix: str = "", timeout: float = 2.0)
                         _not_info.add(key)
                         log.warning(f"{key}: an answer that is no info record, left out ({error})")
                     continue
-                base = key[: -len(topics.INFO) - 1]
+                base = topics.base_of_info(domain, key)
                 if record.get("relayed_from"):  # a relay's (xblick-relay): noted in the source's record
                     relays.setdefault(base, set()).add(str(record.get("host", "")))
                 else:
@@ -752,72 +760,38 @@ def find_streams(session: zenoh.Session, prefix: str = "", timeout: float = 2.0)
     return sorted((base, dict(record, relayed_by=sorted(relays.get(base, ())))) for base, record in found.items())
 
 
-def _declare_advanced_history(session: zenoh.Session, key: str, answer) -> zenoh.Queryable:
-    """The queryable ``topics.advanced_history`` of the once-published ``key``: ``answer(query)`` replies on ``key``
-    itself, as zenoh-ext's AdvancedPublisher answers from its cache. zenoh-bridge-ros2dds asks it for a transient-local
-    ROS subscriber (``/tf_static``) that starts after the put."""
-    def history(query: zenoh.Query):
-        # a reply on the key itself lies outside the query's key: only a query with _anyke accepts it, as
-        # zenoh-ext's AdvancedSubscriber sends; another query gets no reply
-        if query.accepts_replies() == zenoh.ReplyKeyExpr.ANY:
-            answer(query)
-    return session.declare_queryable(topics.advanced_history(key, str(session.info.zid())), history)
-
-
 class StaticTransformPublisher:
-    """A camera's fixed transforms between its streams' frames on ``<camera>/tf_static``: published once and answered
-    on request until :meth:`close`, as ROS's latched ``/tf_static``. Also answered to zenoh-ext's AdvancedSubscriber
-    (``_declare_advanced_history``), so that a late transient-local ROS subscriber behind zenoh-bridge-ros2dds gets
-    them. A session in ROS 2 also publishes them once on ROS 2's global ``/tf_static``, transient local with a
-    cache of one message (as tf2's static broadcaster), so that a ROS subscriber that starts later gets them until
-    :meth:`close`."""
+    """A camera's fixed transforms between its streams' frames on ROS's ``/tf_static`` (spec 9.3): one message,
+    transient local with a cache of one message (as tf2's static broadcaster), so that a reader that starts later gets
+    them until :meth:`close`. ``camera`` names no topic; the frames are checked for clashes (Ros.check_tf)."""
 
-    def __init__(self, session: zenoh.Session, camera: str, transforms: list[TransformStamped]):
-        self.key = topics.tf_static(camera)
+    def __init__(self, session, camera: str, transforms: list[TransformStamped]):
+        taking_part = ros.of(session)
+        self.key = ros.TF_STATIC_TOPIC
         self._payload = bytes(TFMessage(transforms=list(transforms)).serialize())
-        # the queryables first: a subscriber that starts after the put asks for it
-        self._queryable = session.declare_queryable(self.key, self._answer)
-        self._history = _declare_advanced_history(session, self.key, self._answer)
-        session.put(self.key, self._payload, encoding=cdr_encoding(TFMessage))
-        self._ros = ros.mirror_tf(session, static=True)
-        if self._ros is not None:
-            self._ros.put(self._payload)  # kept in its cache for later ROS subscribers
-
-    def _answer(self, query: zenoh.Query):
-        query.reply(self.key, self._payload, encoding=cdr_encoding(TFMessage))
+        self._ros = taking_part.node.publisher(ros.TF_STATIC_TOPIC, TFMessage.TYPE, ros.TF_STATIC_QOS)
+        self._ros.check = lambda payload: taking_part.check_tf(payload, True)
+        self._ros.put(self._payload)  # kept in its cache for later readers
 
     def close(self):
-        self._history.undeclare()
-        self._queryable.undeclare()
-        if self._ros is not None:
-            self._ros.close()
+        self._ros.close()
 
 
 class StaticTransformSubscriber:
-    """Calls ``callback(TFMessage)`` with a camera's fixed transforms: those its publisher answers when asked (at the
-    start, in a thread of its own, asked again until an answer comes or ``timeout`` ends: right after a session
-    connects, a query can end at once without answers) and every later publication. Errors (another protocol version)
-    are kept and raised by :meth:`check`.
+    """Calls ``callback(TFMessage)`` with every message on ROS's ``/tf_static``, of every publisher (transient local:
+    those of publishers that were there before come from their caches). It keeps every transform, as a tf buffer
+    does (spec 9.3); ``camera`` names no topic. Errors are kept and raised by :meth:`check`."""
 
-    ``ros`` (a session in ROS 2): ROS 2's global ``/tf_static`` instead, every publisher's (transient local:
-    the messages of publishers that were there before come from their caches), ``camera`` unused."""
-
-    def __init__(self, session: zenoh.Session, camera: str, callback, timeout: float = 10.0, ros: bool = False):
-        self.key = "/tf_static" if ros else topics.tf_static(camera)
+    def __init__(self, session, camera: str = "", callback=None, timeout: float = 10.0):
+        if callback is None:
+            raise TypeError("StaticTransformSubscriber needs a callback")
+        self.key = ros.TF_STATIC_TOPIC
         self._callback = callback
         self._error: BaseException | None = None
-        self._closed = False
-        self._query = None
-        if ros:
-            self._subscriber = _ros_tf_subscriber(session, True, self._deliver_ros)
-            return
-        self._subscriber = session.declare_subscriber(self.key, lambda s: self._deliver(s.key_expr, s.encoding,
-                                                                                        s.payload))
-        self._query = threading.Thread(target=self._ask, args=(session, timeout), daemon=True)
-        self._query.start()
-        close_at_exit(self, f"the subscriber of {self.key}")  # its thread asks over Zenoh: stopped at the end
+        self._subscriber = ros.of(session).node.subscriber(ros.TF_STATIC_TOPIC, TFMessage.TYPE, self._take,
+                                                           ros.TF_STATIC_READ_QOS)
 
-    def _deliver_ros(self, payload: bytes, *_):
+    def _take(self, payload: bytes, sample):
         if self._error is not None:
             return
         try:
@@ -825,47 +799,23 @@ class StaticTransformSubscriber:
         except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
             self._error = error
 
-    def _ask(self, session: zenoh.Session, timeout: float):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and not self._closed:
-            answered = False
-            for reply in replies(session, self.key, 0.5):
-                if reply.ok is not None:
-                    answered = True
-                    self._deliver(reply.ok.key_expr, reply.ok.encoding, reply.ok.payload)
-            if answered:
-                return
-            time.sleep(0.1)
-
-    def _deliver(self, key, encoding, payload):
-        if self._error is not None:
-            return
-        try:
-            _check_encoding(str(key), str(encoding), TFMessage)
-            self._callback(TFMessage.deserialize(payload.to_bytes()))
-        except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
-            self._error = error
-
     def check(self):
+        self._subscriber.check()
         if self._error is not None:
             raise self._error
 
     def close(self):
-        forget_at_exit(self)
-        self._closed = True
-        _undeclare(self._subscriber)
-        if self._query is not None:
-            self._query.join()
+        self._subscriber.close()
 
 
 class TransformPublisher:
-    """A camera's moving transforms on ``<camera>/tf``, as ROS's ``/tf``: its pose in the world (parent frame
-    ``topics.WORLD``), one message per image, stamped as that image, so that a reader finds the pose an image was taken
-    from by its stamp. ``blocking`` as CountedPublisher's."""
+    """A camera's moving transforms on ROS's ``/tf``: its pose in the world (parent frame ``topics.WORLD``), one
+    message per image, stamped as that image, so that a reader finds the pose an image was taken from by its stamp.
+    ``blocking`` as CountedPublisher's."""
 
-    def __init__(self, session: zenoh.Session, camera: str, blocking: bool = False):
-        self.key = topics.tf(camera)
-        self._publisher = CountedPublisher(session, self.key, cdr_encoding(TFMessage), blocking=blocking, ros_tf=True)
+    def __init__(self, session, camera: str, blocking: bool = False):
+        self.key = ros.TF_TOPIC
+        self._publisher = CountedPublisher(session, self.key, TFMessage, blocking=blocking, ros_tf=True)
 
     def publish(self, transforms: list[TransformStamped]):
         self._publisher.put(bytes(TFMessage(transforms=list(transforms)).serialize()))
@@ -874,30 +824,19 @@ class TransformPublisher:
         self._publisher.close()
 
 
-def _ros_tf_subscriber(session, static: bool, callback):
-    """A subscription to ROS 2's global ``/tf`` or ``/tf_static`` (as tf2's listener: depth 100, the static one
-    transient local) for a session in ROS 2."""
-    if getattr(session, "ros", None) is None:
-        raise ValueError(f"reading ROS 2's /tf{'_static' if static else ''} needs {ros.NEEDS_ROS}")
-    return session.ros.node.subscriber("/tf_static" if static else "/tf", TFMessage.TYPE, callback,
-                                       ros.TF_STATIC_READ_QOS if static else ros.TF_QOS)
-
-
 class TransformSubscriber:
-    """Calls ``callback(TFMessage)`` with every message on a camera's ``<camera>/tf``, in Zenoh's thread. Errors
-    (another protocol version) stop the deliveries; :meth:`check` raises them. ``ros`` (a session in ROS 2):
-    ROS 2's global ``/tf`` instead, ``camera`` unused."""
+    """Calls ``callback(TFMessage)`` with every message on ROS's ``/tf``, in Zenoh's thread; it keeps every
+    transform (spec 9.3), ``camera`` names no topic. Errors stop the deliveries; :meth:`check` raises them."""
 
-    def __init__(self, session: zenoh.Session, camera: str, callback, ros: bool = False):
-        self.key = "/tf" if ros else topics.tf(camera)
+    def __init__(self, session, camera: str = "", callback=None):
+        if callback is None:
+            raise TypeError("TransformSubscriber needs a callback")
+        self.key = ros.TF_TOPIC
         self._callback = callback
         self._error: BaseException | None = None
-        if ros:
-            self._subscriber = _ros_tf_subscriber(session, False, lambda payload, *_: self._take(payload))
-        else:
-            self._subscriber = session.declare_subscriber(self.key, self._on_sample)
+        self._subscriber = ros.of(session).node.subscriber(ros.TF_TOPIC, TFMessage.TYPE, self._take, ros.TF_QOS)
 
-    def _take(self, payload: bytes):
+    def _take(self, payload: bytes, sample):
         if self._error is not None:
             return
         try:
@@ -905,21 +844,13 @@ class TransformSubscriber:
         except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
             self._error = error
 
-    def _on_sample(self, sample: zenoh.Sample):
-        if self._error is not None:
-            return
-        try:
-            _check_encoding(self.key, str(sample.encoding), TFMessage)
-            self._callback(TFMessage.deserialize(sample.payload.to_bytes()))
-        except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
-            self._error = error
-
     def check(self):
+        self._subscriber.check()
         if self._error is not None:
             raise self._error
 
     def close(self):
-        _undeclare(self._subscriber)
+        self._subscriber.close()
 
 
 class MaxRate:
@@ -963,7 +894,7 @@ def _stamp_of(payload: bytes) -> int:
 
 
 def _undeclare(subscriber):
-    """A Zenoh subscriber undeclared, a ROS one (ros.RosSubscriber) closed."""
+    """A ROS reader (ros.RosSubscriber) closed, a Zenoh subscriber undeclared."""
     if isinstance(subscriber, ros.RosSubscriber):
         subscriber.close()
     else:
@@ -979,78 +910,76 @@ def check_local(subscriber, local: str):
 
 
 class Subscription:
-    """The subscription of one stream (image or point cloud): a Zenoh subscriber on the topic of the transport in use,
-    keeping the newest sample. With ``transport="auto"`` the transport is chosen in a thread of its own from the
-    publishers' info records (whose ``kind`` must be ``KIND``): ``local`` on a publisher's host (``"shm"``, or
+    """The subscription of one stream (image or point cloud): a ROS reader (ros.RosSubscriber) of the form in use,
+    keeping the newest sample. With ``transport="auto"`` the form is chosen in a thread of its own (spec 7.3) from the
+    publishers' info records (whose ``kind`` must be ``KIND``): ``local`` on a publisher's PC (``"shm"``, or
     ``"cuda"``: the CUDA ring where the publisher offers one, else shm), ``remote`` elsewhere. The thread chooses again
     whenever a publisher of the stream comes or goes (their liveliness tokens), so that the order in which programs
     start does not matter: a subscription that reads a remote stream over the network moves to the ring of a relay
-    that starts later on its host, and back when the relay stops. While it moves it reads both routes, and the stamps
+    that starts later on its PC, and back when the relay stops. While it moves it reads both routes, and the stamps
     it hands out only grow, except after a restart of the stream: no frame twice, none out of order (``_Latest`` names
-    the other exceptions, and where frames are lost). Subclasses say what their transports are and decode the
-    samples. ``max_hz``: at most so many frames a second (MaxRate), the others skipped before they are decoded or read
-    from their ring and counted in ``skipped_max_hz``; None: every frame.
+    the other exceptions, and where frames are lost). Subclasses say what their forms are and decode the samples.
+    ``max_hz``: at most so many frames a second (MaxRate), the others skipped before they are decoded or read from
+    their ring and counted in ``skipped_max_hz``; None: every frame.
 
-    In a session in ROS 2, ``auto`` reads a stream of ours that no publisher of ours answers from its ROS form
-    (``ros_forms``: ``/<base>/image_raw``, else ``/<base>/image_raw/compressed``, else
-    ``/<base>/image_raw/compressedDepth``; a cloud's ``/<base>/cloud``) when a
-    ROS publisher of another program offers it. The ROS copies that our programs publish are never read in place of a
-    stream's own forms, and once a publisher of ours answers, the subscription moves to it.
+    A stream that no program of ours answers is read from a stock publisher of its topics (``STOCK_ORDER``: an image
+    stream's ``image_raw``, else its compressed, else its compressedDepth topic), and once a publisher of ours answers,
+    the subscription moves to it (spec 7.3.5, 7.3.6).
 
     ``base`` with a leading ``/`` is a ROS 2 topic as ROS's tools write it (``/image_raw``, ``/resize/image``, a
-    cloud's ``/points``), read from ROS publishers (``ros_topic``; a session in ROS 2): ``auto`` takes the form its
-    publishers offer (``ros_forms``: the topic itself, else image_transport's compressed topic of an image topic),
-    ``ros`` and ``raw`` the topic itself, ``compressed`` image_transport's compressed topic. After WAIT_HINT_S
-    without a sample of a ROS form, ROS's graph is looked at: a topic of another type, or a name that is no topic but
-    has image topics below it, is an error (a ValueError naming them), raised by ``latest``; nothing is chosen in
-    its place."""
+    cloud's ``/points``), read as bytes from its publishers (``ros_topic``): ``auto`` takes the form its publishers
+    offer (``STOCK_ORDER``), ``raw`` the topic itself, ``compressed`` and ``compressed_depth`` image_transport's
+    topics of an image topic. After WAIT_HINT_S without a sample, ROS's graph is looked at: a topic of another type, or
+    a name that is no topic but has topics of the kind below it, is an error (a ValueError naming them), raised by
+    ``latest``; nothing is chosen in its place. Every reader checks the type hash of each sample (spec 12;
+    ``strict_hash``)."""
 
     KIND = ""
-    TRANSPORTS: dict = {}  # transport -> topic function
-    TYPES: dict = {}  # transport -> message type
+    TRANSPORTS: tuple = ()
+    TYPES: dict = {}  # transport -> message type of its payload
     REMOTE: tuple = ()
+    STOCK_ORDER: tuple = ()  # the byte forms auto takes from stock publishers, in this order
 
-    def __init__(self, session: zenoh.Session, base: str, transport: str, local: str, remote: str, copy: bool,
-                 max_hz: float | None = None, device=None):
+    def __init__(self, session, base: str, transport: str, local: str, remote: str, copy: bool,
+                 max_hz: float | None = None, device=None, strict_hash: bool | None = None):
+        taking_part = ros.of(session)
+        if transport in REMOVED_TRANSPORTS:
+            raise ValueError(f"transport {transport!r}: removed in xblick 0.6, where every publisher is on ROS's "
+                             f"keys; {REMOVED_TRANSPORTS[transport]} reads the same topic")
         if transport not in self.TRANSPORTS and transport != AUTO:
             raise ValueError(f"transport {transport!r}: auto or one of {', '.join(self.TRANSPORTS)}")
         self.ros_topic = ros.is_topic(base)
         if self.ros_topic:
-            if getattr(session, "ros", None) is None:
-                raise ValueError(f"{base}: a ROS 2 topic (a leading /); reading it needs {ros.NEEDS_ROS}")
-            transport = self._ros_transport(ros.check_ros_name(base), transport)
-        elif transport == ROS and getattr(session, "ros", None) is None:
-            raise ValueError(f"transport ros reads the stream's ROS 2 topic: it needs {ros.NEEDS_ROS}")
+            ros.check_ros_name(base)
+            if transport in RING_FORMS:
+                raise ValueError(f"{base} is a ROS 2 topic: transport auto or one of {', '.join(self.STOCK_ORDER)}, "
+                                 f"not {transport}")
         if local not in LOCAL:
             raise ValueError(f"local {local!r}: one of {', '.join(LOCAL)}")
         if remote not in self.REMOTE:
             raise ValueError(f"remote {remote!r}: one of {', '.join(self.REMOTE)}")
-        if not copy and (transport in self.REMOTE or transport in ROS_FORMS):
+        if not copy and transport in BYTE_FORMS:
             raise ValueError("copy=False is for the shm and cuda transports (and auto)")
         self.base = base if self.ros_topic else topics.check_name(base)
-        self._ros_forms_error: Exception | None = None
-        try:
-            self.ros_forms = self._forms() if getattr(session, "ros", None) is not None else {}
-        except ros.RosError as error:  # a base that is no ROS name ("-" in it): no ROS form
-            self.ros_forms, self._ros_forms_error = {}, error
-        if transport in ROS_FORMS and transport not in self.ros_forms:
-            raise self._ros_forms_error or ValueError(f"{self.base}: no ROS form {transport}")
         self.requested = transport
         self.local = local
+        self.strict_hash = strict_hash
         # the GPU it works on (local auto: the CUDA ring if it is on it); None or "cpu": the CPU, so auto takes shm
         self._on_cpu = device is None or str(device) == "cpu"
         self.device = None if self._on_cpu else device_ordinal(device)
         self.transport_reason = ""  # why it took the transport it took (auto)
         self.remote = remote
         self.copy = copy
-        self.stale = 0  # descriptors whose data was overwritten before it could be read
+        self.stale = 0  # ring notes whose data was overwritten before it could be read
         self.max_rate = MaxRate(max_hz) if max_hz is not None else None
         self.skipped_max_hz = 0  # frames left out for max_hz, not decoded
         self._stuck_said = False  # MaxRate.stuck said (_say_stuck)
         self.decoded = 0  # frames decoded (or read from their ring) and handed out
         self._keep, self._on_put = 0, None  # keep_recent
         self._session = session
-        self._host = _core.host_id()
+        self._ros = taking_part
+        self._domain = taking_part.domain
+        self._host = taking_part.pc_id
         self._lock = threading.Lock()
         self._chosen = threading.Event()
         self._closed = threading.Event()
@@ -1058,24 +987,25 @@ class Subscription:
         self.transport: str | None = None
         self._subscriber = None
         self._rings = {}  # transport -> (name, reader)
-        self._gone: set[str] = set()  # rings of descriptors that could not be opened (their publisher stopped)
+        self._gone: set[str] = set()  # rings of notes that could not be opened (their publisher stopped)
+        self._other_pc_said = False
         self._latest = _Latest()
-        self._using: tuple[str, str] | None = None  # (transport, gpu of its CUDA ring) of the subscriber in use
-        self._route = 0  # the subscribers declared so far (numbers the routes of _Latest)
+        self._using: tuple[str, str] | None = None  # (transport, gpu of its CUDA ring) of the reader in use
+        self._route = 0  # the readers declared so far (numbers the routes of _Latest)
         self._recheck = threading.Event()  # a publisher came or went: choose again
         self._alive = None
         self._chooser = None
-        self._want = None  # the liveliness token that asks this host's relay for the stream (_tell_relay)
+        self._want = None  # the liveliness token that asks this PC's relay for the stream (_tell_relay)
         self._started = time.monotonic()
-        self._ros_checked = False  # the graph looked at, once, for a ROS form that brought nothing (_check_ros)
+        self._ros_checked = False  # the graph looked at, once, for a byte form that brought nothing (_check_ros)
         self._graph = None  # ROS's graph, listened to by auto for a ROS name
-        if self.ros_forms and (self.ros_topic or transport in ROS_FORMS):
-            self._graph = session.ros.graph  # made now, so that it knows the publishers when it is asked
+        if self.ros_topic:
+            self._graph = taking_part.graph  # made now, so that it knows the publishers when it is asked
         if transport == AUTO:
             if self.ros_topic:
                 self._graph.listen(self._recheck.set)
             else:
-                self._alive = session.liveliness().declare_subscriber(topics.alive_all(self.base),
+                self._alive = session.liveliness().declare_subscriber(topics.alive_all(self._domain, self.base),
                                                                       lambda sample: self._recheck.set(), history=True)
             self._chooser = threading.Thread(target=self._choose, name=f"xblick-auto {self.base}", daemon=True)
             self._chooser.start()
@@ -1085,21 +1015,9 @@ class Subscription:
         else:
             self._use(transport)
 
-    def _ros_transport(self, topic: str, transport: str) -> str:
-        """The transport of a ROS name (``ros_topic``): auto, ros for ``ros`` and ``raw`` (the topic itself),
-        ROS_COMPRESSED for ``compressed`` (image_transport's compressed topic, if the kind has one)."""
-        if transport in (ROS, "raw"):
-            return ROS
-        if transport == AUTO:
-            return AUTO
-        if transport == "compressed" and ROS_COMPRESSED in self.TYPES:
-            return ROS_COMPRESSED
-        kinds = "auto, ros, raw" + (" or compressed" if ROS_COMPRESSED in self.TYPES else "")
-        raise ValueError(f"{topic} is a ROS 2 topic: transport {kinds}, not {transport}")
-
-    def _forms(self) -> dict:
-        """ROS form -> (topic, message type), in the order auto takes them (``ros_forms``). Subclasses."""
-        return {}
+    def form_of(self, transport: str) -> tuple[str, str, str]:
+        """(topic, the topic's type name, ros form) that ``transport`` reads. Subclasses."""
+        raise NotImplementedError
 
     def keep_recent(self, n: int, on_put=None):
         """Keep the last ``n`` samples as they came (not decoded) for ``at``, a partner stream's frames taken at the
@@ -1115,11 +1033,20 @@ class Subscription:
             items = list(latest.recent or ())
         return [_stamp_of(item[0]) for item in items]
 
-    def _recent_at(self, stamp_ns: int, max_offset_ns: int):
-        """(payload, meta, key, receive_ns, transport) of the kept sample nearest to ``stamp_ns``, at most
-        ``max_offset_ns`` away; None if there is none."""
+    def _check_reader(self):
+        """Raises what stopped the subscription: its chooser's error, or its reader's (a sample of another type
+        hash, spec 12)."""
         if self._error is not None:
             raise self._error
+        subscriber = self._subscriber
+        if subscriber is not None and subscriber.error is not None:
+            self._error = subscriber.error
+            raise self._error
+
+    def _recent_at(self, stamp_ns: int, max_offset_ns: int):
+        """(payload, sample, key, receive_ns, transport) of the kept sample nearest to ``stamp_ns``, at most
+        ``max_offset_ns`` away; None if there is none."""
+        self._check_reader()
         latest = self._latest
         if self.transport is None:
             return None
@@ -1128,23 +1055,11 @@ class Subscription:
         best = min(items, key=lambda item: abs(_stamp_of(item[0]) - stamp_ns), default=None)
         if best is None or abs(_stamp_of(best[0]) - stamp_ns) > max_offset_ns:
             return None
-        payload, attachment, key, receive_ns, encoding_of_sample, transport = best
-        _check_encoding(key, encoding_of_sample, self.TYPES[transport])
-        return payload, parse_attachment(attachment), key, receive_ns, transport
+        return best
 
     # ------------------------------------------------------------------------------------- choosing (auto)
 
-    def _key(self, transport: str, gpu: str = topics.ANY_GPU) -> str:
-        """The key of the stream's ``transport`` for this subscriber: the rings' keys name this host, a CUDA ring's
-        the GPU too (``gpu``: its UUID; the default: the rings on every GPU of this host)."""
-        topic = self.TRANSPORTS[transport]
-        if transport == "shm":
-            return topic(self.base, self._host)
-        if transport == "cuda":
-            return topic(self.base, self._host, gpu)
-        return topic(self.base)
-
-    def _use(self, transport: str, gpu: str = topics.ANY_GPU):
+    def _use(self, transport: str, gpu: str = ""):
         """Reads the stream by ``transport`` from now on. With a transport in use already, both are read until the
         new one delivered its first frame (at most HANDOVER_S: a stream that sends nothing loses nothing), each frame
         handed out once (_Latest)."""
@@ -1154,11 +1069,11 @@ class Subscription:
             route = self._route
             old = self._subscriber
             latest.move(route)
-            if transport in ROS_FORMS:
-                self._subscriber = self._ros_subscriber(transport, latest, route)
-            else:
-                self._subscriber = self._session.declare_subscriber(
-                    self._key(transport, gpu), lambda sample: latest.put(sample, transport, route))
+            topic, type_name, form = self.form_of(transport)
+            self._subscriber = self._ros.node.subscriber(
+                topic, type_name,
+                lambda payload, sample: latest.offer((payload, sample, sample.key, time.time_ns(), transport), route),
+                cuda_device=self._ros_cuda_device(type_name, form), form=form, strict_hash=self.strict_hash)
             self.transport, self._using = transport, (transport, gpu)
             self._chosen.set()
         self._used(transport)
@@ -1167,85 +1082,86 @@ class Subscription:
         end = time.monotonic() + HANDOVER_S
         while not self._closed.is_set() and time.monotonic() < end and not latest.wait_moved(0.05):
             pass
-        # before the undeclare: Zenoh can still hand over a sample of the old subscriber while it is undeclared
+        # before the undeclare: Zenoh can still hand over a sample of the old reader while it is undeclared
         latest.leave_old()
         _undeclare(old)
 
     def _used(self, transport: str):
-        """Called after the subscription took ``transport`` (ImageSubscriber: its camera_info follows)."""
+        """Called after the subscription took ``transport``."""
 
-    def _ros_subscriber(self, transport: str, latest: _Latest, route: int):
-        """The ROS 2 subscription of a ROS form (``ros_forms``): its samples as ours of TYPES[transport], without our
-        attachment (no seq, source or publish time)."""
-        topic, message_type = self.ros_forms[transport]
-        return self._session.ros.node.subscriber(
-            topic, message_type.TYPE,
-            lambda payload, seq, stamp, publisher: latest.offer((payload, None, topic, time.time_ns(),
-                                                                 message_type.ENCODING, transport), route),
-            cuda_device=self._ros_cuda_device(message_type))
-
-    def _ros_cuda_device(self, message_type) -> int | None:
-        """The GPU on which a ROS form's frames are taken as CUDA buffers from ROS publishers that have them there
-        (ros_cuda.GpuReceiver): this subscriber's ``device`` for an image topic, unless XBLICK_ROS_CUDA is 0; None for
-        a subscriber on the CPU (it gets the bytes)."""
-        if self._on_cpu or message_type.TYPE not in ros_cuda.LINK_TYPES or not ros_cuda.enabled_by_environment():
+    def _ros_cuda_device(self, type_name: str, form: str) -> int | None:
+        """The GPU on which the bytes form's frames are taken as CUDA buffers from stock publishers that have them
+        there (ros_cuda.GpuReceiver): this subscriber's ``device`` for an image topic read as bytes from a stock
+        publisher (a ROS name, or a stream that only stock publishers offer), unless XBLICK_ROS_CUDA is 0; None for
+        a subscriber on the CPU (it gets the bytes). A reader of our publishers takes our GPU ring in its place."""
+        if (self._on_cpu or form != "bytes" or type_name not in ros_cuda.LINK_TYPES
+                or not ros_cuda.enabled_by_environment()):
+            return None
+        if not self.ros_topic and not self.transport_reason.endswith("(only a stock publisher offers it)"):
             return None
         return self.device
 
     def ros_gpu_stats(self) -> dict | None:
-        """The counters of the CUDA buffers taken from ROS publishers (ros_cuda.GpuReceiver.stats) while a ROS form
-        is read with a device; None otherwise."""
+        """The counters of the CUDA buffers taken from stock publishers (ros_cuda.GpuReceiver.stats) while they are
+        read with a device; None otherwise."""
         with self._lock:
             subscriber = self._subscriber
         gpu = getattr(subscriber, "gpu", None)
         return gpu.stats() if gpu is not None else None
 
-    def _ros_choice(self, foreign_only: bool = False) -> str | None:
-        """The first ROS form (``ros_forms``) that a ROS publisher offers now, of the form's type; None without one.
-        ``foreign_only``: publishers of other programs than ours (Graph.by_xblick): the ROS copies of a stream of
-        ours are never read in place of its own forms."""
-        for form, (topic, message_type) in self.ros_forms.items():
+    def _stock_choice(self, foreign_only: bool = False) -> str | None:
+        """The first byte form (``STOCK_ORDER``) whose topic a publisher offers now, of the form's type; None without
+        one. ``foreign_only``: stock publishers only (Graph.by_xblick): a program of ours answers its info record."""
+        if self._graph is None:  # made at the first need: a stream of ours that answers never needs it
+            self._graph = self._ros.graph
+        for form in self.STOCK_ORDER:
+            topic, type_name, _ = self.form_of(form)
             for token in self._graph.publishers(topic):
-                if token.type_name == message_type.TYPE and not (foreign_only and self._graph.by_xblick(token.zid)):
+                if token.type_name == type_name and not (foreign_only and self._graph.by_xblick(token.zid)):
                     return form
         return None
 
     def _check_ros(self):
-        """Once, WAIT_HINT_S after the start without a sample, for a subscription that reads or looks for a ROS form:
-        a ROS publisher of its topic with another type is a ProtocolError, a ROS name that is no topic but has topics
-        of the kind below it a ValueError naming them (both kept and raised by ``latest``); else one line that it
-        waits."""
-        if (self._ros_checked or self._latest.received or not self.ros_forms
+        """Once, WAIT_HINT_S after the start without a sample, for a ROS name or a byte form taken from stock
+        publishers: a publisher of its topic with another type is a ProtocolError, a ROS name that is no topic but
+        has topics of the kind below it a ValueError naming them (both kept and raised by ``latest``); else one line
+        that it waits."""
+        if (self._ros_checked or self._latest.received or self._graph is None
                 or time.monotonic() - self._started < WAIT_HINT_S):
             return
-        if not (self.ros_topic or self.transport in ROS_FORMS):
+        if not (self.ros_topic or self.transport_reason.endswith("(only a stock publisher offers it)")):
             return
         self._ros_checked = True
-        forms = ({self.transport: self.ros_forms[self.transport]} if self.transport in ROS_FORMS
-                 else self.ros_forms)
-        kinds = {m.TYPE for _, m in self.ros_forms.values()}
-        for topic, message_type in forms.values():
-            other = sorted({t.type_name for t in self._graph.publishers(topic)} - {message_type.TYPE})
+        forms = [self.transport] if self.transport in self.STOCK_ORDER else list(self.STOCK_ORDER)
+        kinds = {self.form_of(f)[1] for f in self.STOCK_ORDER}
+        for form in forms:
+            topic, type_name, _ = self.form_of(form)
+            other = sorted({t.type_name for t in self._graph.publishers(topic)} - {type_name})
             if other:
                 hint = ""
                 if other == [ros.COMPRESSED_TYPE] and topic.endswith("/" + ros.COMPRESSED):
                     hint = (f": image_transport's compressed topic of {topic.rpartition('/')[0]}, which transport "
                             "compressed reads")
                 elif other == [ros.COMPRESSED_TYPE] and topic.endswith("/" + ros.COMPRESSED_DEPTH):
-                    hint = (f": image_transport's compressedDepth topic of {topic.rpartition('/')[0]}, which auto "
-                            "reads where it is the only form")
-                self._error = ProtocolError(f"{topic}: its ROS publishers send {', '.join(other)}, this subscriber "
-                                            f"reads {message_type.TYPE}{hint}")
+                    hint = (f": image_transport's compressedDepth topic of {topic.rpartition('/')[0]}, which "
+                            "transport compressed_depth reads")
+                self._error = ProtocolError(f"{topic}: its publishers send {', '.join(other)}, this subscriber "
+                                            f"reads {type_name}{hint}")
                 raise self._error
-        if self.ros_topic and not any(self._graph.publishers(t) for t, _ in self.ros_forms.values()):
+        if self.ros_topic and not any(self._graph.publishers(self.form_of(f)[0]) for f in self.STOCK_ORDER):
             below = sorted({t.topic for t in self._graph.publishers() if t.type_name in kinds
                             and t.topic.startswith(self.base + "/")})
             if below:
                 self._error = ValueError(f"{self.base}: no ROS topic of this name, and these are below it: "
                                          f"{', '.join(below)}; name one of them")
                 raise self._error
-        log.info(f"{self.base}: no ROS publisher of {' or '.join(t for t, _ in forms.values())} within "
+        log.info(f"{self.base}: no publisher of {' or '.join(self.form_of(f)[0] for f in forms)} within "
                  f"{WAIT_HINT_S:g} s, waiting for one")
+
+    def _remote_of(self, records: list[dict]) -> str:
+        """The byte form to take from publishers on other PCs: ``remote``; for an image stream whose records offer
+        ``compressed_depth`` and no ``compressed``, that one (spec 9.1)."""
+        return self.remote
 
     def _choice(self, records: list[dict]) -> tuple[str, str, str, bool]:
         """(transport, gpu, why, local) for the publishers that answered ``<base>/info``."""
@@ -1255,27 +1171,27 @@ class Subscription:
                                     f"reads {self.KIND!r}")
         local = [r for r in records if r.get("host") == self._host and "shm" in r.get("transports", ())]
         if not local:
-            # a relay (xblick-relay) offers only its own host's rings: the network forms are the source's
+            # a relay (xblick-relay) offers only its own PC's rings: the network forms are the source's
             sources = [r for r in records if not r.get("relayed_from")] or records
-            if any(self.remote not in r.get("transports", (self.remote,)) for r in sources):
-                raise ProtocolError(f"{self.base}: its publisher on another host offers no {self.remote} "
-                                    "transport (a stream without a compressed form: subscribe with raw)")
-            return self.remote, topics.ANY_GPU, "publisher on another host", False
+            remote = self._remote_of(sources)
+            if any(remote not in r.get("transports", (remote,)) for r in sources):
+                raise ProtocolError(f"{self.base}: its publisher on another PC offers no {remote} form (a stream "
+                                    "without a compressed form: subscribe with raw)")
+            return remote, "", "publisher on another PC", False
         chosen, why = self._local_choice(local)
         gpus = {str(r.get("cuda_device_uuid")) for r in local}
-        # the key of the one ring the records name; rings on several GPUs (two publishers): all of this host
-        gpu = gpus.pop() if chosen == "cuda" and len(gpus) == 1 else topics.ANY_GPU
+        gpu = gpus.pop() if chosen == "cuda" and len(gpus) == 1 else ""
         return chosen, gpu, why, True
 
     def _tell_relay(self, records: list[dict]):
-        """Holds the token ``<base>/want/<host>/<id>`` while the stream has no source with a ring on this host: the
-        relay of this host (xblick-relay, where one runs) then brings the stream into rings here, and this
+        """Holds the token ``<base>/want/<PC>/<id>`` while the stream has no source with a ring on this PC: the
+        relay of this PC (xblick-relay, where one works) then brings the stream into rings here, and this
         subscription moves to them. Without a relay nothing follows from it."""
         here = any(r.get("host") == self._host and "shm" in r.get("transports", ()) and not r.get("relayed_from")
                    for r in records)
         if not here and self._want is None:
             self._want = self._session.liveliness().declare_token(
-                topics.want(self.base, self._host, topics.new_publisher_id()))
+                topics.want(self._domain, self.base, self._host, topics.new_publisher_id()))
         elif here and self._want is not None:
             self._want.undeclare()
             self._want = None
@@ -1292,14 +1208,14 @@ class Subscription:
                 self._recheck.clear()
                 if self._closed.is_set():  # after the clear: close() sets closed, then recheck
                     break
-                if self.ros_topic:  # a ROS name: ROS's publishers only, told by the graph's listener
-                    self._choose_ros()
+                if self.ros_topic:  # a ROS name: its publishers, told by the graph's listener
+                    self._choose_stock()
                     self._recheck.wait(ROS_RECHECK_S)
                     continue
                 records = query_info(self._session, self.base)
                 if not records and not self._closed.is_set():
                     self._check_not_below_a_stream()
-                    if self._choose_ros_only():
+                    if self._choose_stock(foreign_only=True, why="only a stock publisher offers it"):
                         waiting_since, hinted = time.monotonic(), False
                     elif not hinted and time.monotonic() - waiting_since >= WAIT_HINT_S:
                         hinted = True
@@ -1314,7 +1230,7 @@ class Subscription:
                     if (chosen, gpu) != self._using:
                         before = self.transport_reason
                         self.transport_reason = f"{chosen} ({why})"
-                        where = "this host" if local else "host " + ", ".join(str(r.get("host"))[:8] for r in records)
+                        where = "this PC" if local else "PC " + ", ".join(str(r.get("host"))[:8] for r in records)
                         sources = ", ".join(sorted({str(r.get("source")) for r in records if r.get("source")}))
                         log.info(f"{self.base}: publisher found on {where}" + (f" ({sources})" if sources else "")
                                  + f", reading {READS.get(chosen, chosen)}: {self.transport_reason}"
@@ -1328,29 +1244,19 @@ class Subscription:
             self._error = error
             self._chosen.set()
 
-    def _choose_ros(self, foreign_only: bool = False, why: str = "") -> bool:
-        """Takes the ROS form a ROS publisher offers (``_ros_choice``) when it is not the one in use. True when one is
-        offered."""
-        chosen = self._ros_choice(foreign_only)
+    def _choose_stock(self, foreign_only: bool = False, why: str = "") -> bool:
+        """Takes the byte form a publisher of the stream's topics offers (``_stock_choice``) when it is not the one in
+        use. True when one is offered."""
+        chosen = self._stock_choice(foreign_only)
         if chosen is None:
             return False
-        if (chosen, topics.ANY_GPU) != self._using:
+        if (chosen, "") != self._using:
             before = self.transport_reason
-            self.transport_reason = f"{chosen} ({why or 'a ROS publisher'})"
-            log.info(f"{self.base}: ROS publisher found, reading {READS[chosen]} {self.ros_forms[chosen][0]}"
+            self.transport_reason = f"{chosen} ({why or 'a publisher of the topic'})"
+            log.info(f"{self.base}: publisher of {self.form_of(chosen)[0]} found, reading {READS[chosen]}"
                      + (f" (was {before})" if before else ""))
             self._use(chosen)
         return True
-
-    def _choose_ros_only(self) -> bool:
-        """auto on a stream of ours that no publisher of ours answers: its ROS form (``ros_forms``) when a ROS
-        publisher of another program than ours offers it (a ROS camera, ``ros2 bag play``), never our programs' ROS
-        copies. Our forms keep priority: the next round with an answer takes them. True when a ROS form is offered."""
-        if not self.ros_forms:
-            return False
-        if self._graph is None:  # made at the first need: a stream of ours that answers never needs it
-            self._graph = self._session.ros.graph
-        return self._choose_ros(foreign_only=True, why="only a ROS publisher offers it")
 
     def _check_not_below_a_stream(self):
         """While no publisher answers the stream: StreamGivenAsCamera when the name before its last part answers as a
@@ -1365,7 +1271,7 @@ class Subscription:
         return device_uuid(self.device)
 
     def _local_choice(self, records: list[dict]) -> tuple[str, str]:
-        """(transport, why) for a publisher on this host: ``local`` shm; cuda (its CUDA ring where it offers one,
+        """(transport, why) for a publisher on this PC: ``local`` shm; cuda (its CUDA ring where it offers one,
         else shm); auto (its CUDA ring if that is on this subscriber's GPU, ``device``, by the GPU's UUID, which
         CUDA_VISIBLE_DEVICES does not renumber, or on another GPU that this process sees: the frames are then copied
         from GPU to GPU onto ``device``; else shm; without a device, shm)."""
@@ -1385,7 +1291,7 @@ class Subscription:
         if rings == {mine}:
             return "cuda", "on this subscriber's GPU"
         where = ", ".join(str(u)[:8] for u in sorted(rings, key=str))
-        # a ring on another GPU of this host: its frames are copied from GPU to GPU, if this process sees that GPU
+        # a ring on another GPU of this PC: its frames are copied from GPU to GPU, if this process sees that GPU
         if all(u and _core.cuda_device_ordinal(u) >= 0 for u in rings):
             return "cuda", f"on GPU {where}, copied to this subscriber's GPU"
         return "shm", f"the CUDA ring is on GPU {where}, which this process does not see"
@@ -1402,8 +1308,8 @@ class Subscription:
             return f"failed: {self._error}"
         if self.transport is None:
             if self.ros_topic:
-                return f"no ROS publisher of {self.base} yet"
-            return f"no publisher answers {topics.info(self.base)} yet"
+                return f"no publisher of {self.base} yet"
+            return f"no publisher answers {topics.info(self._domain, self.base)} yet"
         n = self.received
         limit = f", at most {self.max_rate.hz:g} Hz ({self.skipped_max_hz} skipped)" if self.max_rate else ""
         how = self.transport_reason or self.transport
@@ -1416,29 +1322,42 @@ class Subscription:
         return self._latest.overwritten
 
     def _take(self, consume: bool, timeout: float | None):
-        """(payload, meta, key, receive_ns, transport) of the newest sample, its type checked; None if there is
-        none."""
+        """(payload, sample, key, receive_ns, transport) of the newest sample; None if there is none."""
         start = time.monotonic()
-        if self._error is not None:
-            raise self._error
+        self._check_reader()
         self._check_ros()
         if not self._chosen.wait(timeout if timeout is not None else 0.0):
             return None
-        if self._error is not None:
-            raise self._error
+        self._check_reader()
         while True:
             remaining = None if timeout is None else max(0.0, timeout - (time.monotonic() - start))
             item = self._latest.take(consume, remaining)
             if item is None:
+                self._check_reader()
                 return None
-            payload, attachment, key, receive_ns, encoding_of_sample, transport = item
-            _check_encoding(key, encoding_of_sample, self.TYPES[transport])
+            payload = item[0]
             if consume and self.max_rate is not None and not self.max_rate.admit(stamp := _stamp_of(payload)):
                 self.skipped_max_hz += 1  # not decoded, its ring not read: wait for the next within the timeout
                 if self.max_rate.stuck == STUCK_FRAMES:  # stamps that do not advance
                     self._say_stuck(stamp)
                 continue
-            return payload, parse_attachment(attachment), key, receive_ns, transport
+            return item
+
+    def _decode(self, decode, item):
+        """``decode(*item)``; a sample of another type hash that does not decode stops the subscription (spec 12.5,
+        a ProtocolError naming the topic and both hashes)."""
+        sample = item[1]
+        try:
+            return decode(*item)
+        except (ProtocolError, StreamGivenAsCamera):
+            raise
+        except Exception as error:
+            if sample is None or not sample.foreign:
+                raise
+            mine = ros.hash_of(self.form_of(item[4])[1])
+            self._error = ProtocolError(f"{self.form_of(item[4])[0]}: a sample of another type (type hash "
+                                        f"{sample.type_hash} there, {mine} here) does not decode: {error}")
+            raise self._error from error
 
     def _say_stuck(self, stamp_ns: int):
         """One warning line: the publisher's stamps do not advance, and max_hz chooses by stamps (MaxRate)."""
@@ -1451,24 +1370,25 @@ class Subscription:
                     "frame (--max-hz none)")
 
     def _moved(self, message, transport: str) -> bool:
-        """True if the ring descriptor ``message`` is of another host: with auto, choose again; else raise."""
+        """True if the ring note ``message`` is of another PC: the reader drops it (spec 6.2.7). The ring addresses
+        are shared by the readers of every PC, so a publisher on another PC whose ring a relay reads sends its notes
+        here too."""
         if message.host == self._host:
             return False
-        if self.requested == AUTO:  # cannot be by the rings' keys (they name the host): choose again
-            log.info(f"{self.base}: a ring descriptor of host {str(message.host)[:8]}: choosing the transport again")
-            self._recheck.set()
-            return True
-        raise RuntimeError(f"{self.base}: the data is in a ring on host {message.host}, this is {self._host}; the "
-                           f"{transport} transport works on one host only (use auto or {' or '.join(self.REMOTE)})")
+        if not self._other_pc_said and self.requested != AUTO:
+            self._other_pc_said = True
+            log.info(f"{self.base}: a ring note of PC {str(message.host)[:8]} dropped: the {transport} transport "
+                     f"works on one PC only (use auto or {' or '.join(self.REMOTE)} for a publisher elsewhere)")
+        return True
 
     def _open(self, name: str, transport: str):
-        """The ring a descriptor names, opened once; None if it cannot be opened: a descriptor that came before its
-        publisher stopped and is read after it removed its ring (a camera's restart), its frame counted as stale and
-        the ring logged once."""
+        """The ring a note names, opened once; None if it cannot be opened: a note that came before its publisher
+        stopped and is read after it removed its ring (a camera's restart), its frame counted as stale and the ring
+        logged once."""
         opened = self._rings.get(transport)
         if opened is None or opened[0] != name:  # first time, or the publisher was restarted with a new ring
             try:
-                # a CUDA ring's copies arrive on this subscriber's GPU, from another GPU of the host too
+                # a CUDA ring's copies arrive on this subscriber's GPU, from another GPU of the PC too
                 ring = (_core.HostRingReader(name) if transport == "shm"
                         else _core.CudaRingReader(name, -1 if self.device is None else self.device))
             except _core.RingError as error:
@@ -1532,107 +1452,112 @@ class Subscription:
 class ImageSubscriber(Subscription):
     """The newest frame of one camera stream. ``transport``:
 
-    * ``"auto"``: ``local`` when the publisher is on this host (``"auto"``, the default: its CUDA ring if this process sees
-      the ring's GPU, the frames on ``device``, the GPU this subscriber works on, an ordinal or "cuda:N", copied from
-      GPU to GPU if the ring is on another one; None, the default, or "cpu": the CPU, so its
-      host ring; else its host ring; ``"shm"``;
-      ``"cuda"``: its CUDA ring where it offers one, the frames on ``device`` if one is given), else ``remote``
-      (``"compressed"``, the default, or ``"raw"``). Chosen from the publisher's info record when it is first found
-      (``transport`` says which, None until then) and again when the publisher shows up on another host.
-    * ``"compressed"`` (JPEG, PNG or RVL), ``"raw"`` (sensor_msgs/Image), ``"shm"`` (host ring, same host only) or ``"cuda"``
-      (CUDA ring, same host only; frames are gpu.CudaImage) to choose it yourself.
-    * ``"ros"``: the ROS 2 topic ``/<base>/image_raw`` (sensor_msgs/Image) of a ROS publisher, for a session in ROS 2;
-      with ``camera_info`` its ``/<base>/camera_info``. Its frames carry no seq, source or publish time.
+    * ``"auto"``: ``local`` when the publisher is on this PC (``"auto"``, the default: its CUDA ring if this process
+      sees the ring's GPU, the frames on ``device``, the GPU this subscriber works on, an ordinal or "cuda:N", copied
+      from GPU to GPU if the ring is on another one; None, the default, or "cpu": the CPU, so its host ring; else its
+      host ring; ``"shm"``; ``"cuda"``: its CUDA ring where it offers one, the frames on ``device`` if one is given),
+      else ``remote`` (``"compressed"``, the default, which takes the compressedDepth topic of an RVL stream, or
+      ``"raw"``). Chosen from the publisher's info record when it is first found (``transport`` says which, None
+      until then) and again when publishers come or go. A stream that only stock publishers offer is read from
+      ``/<base>/image_raw``, else its compressed, else its compressedDepth topic.
+    * ``"raw"`` (sensor_msgs/Image), ``"compressed"`` (JPEG or PNG), ``"compressed_depth"`` (RVL, or a stock
+      publisher's compressedDepth), ``"shm"`` (host ring, same PC only) or ``"cuda"`` (CUDA ring, same PC only; frames
+      are gpu.CudaImage) to choose it yourself.
 
     A ``base`` with a leading ``/`` is a ROS 2 image topic of any name, as ROS publishes it (``/image_raw``,
     ``/resize/image``; Subscription): ``auto`` reads the topic, else image_transport's compressed topic
     ``<topic>/compressed``, else its compressedDepth topic ``<topic>/compressedDepth`` (16-bit or 32FC1 depth,
-    codecs.compressed_depth), the first a publisher offers; ``ros`` or ``raw`` the topic, ``compressed`` the
-    compressed one. Its camera_info is ROS's convention, ``camera_info`` beside the image topic (``/resize/image`` ->
-    ``/resize/camera_info``), or the topic ``camera_info`` names. With a ``device``, the frames that a ROS publisher has
-    as CUDA buffers on that GPU arrive there as gpu.CudaImage (ros_cuda.GpuReceiver;
-    ``ros_gpu_stats``), the others as arrays in host memory.
+    codecs.compressed_depth), the first a publisher offers. Its camera_info is ROS's convention, ``camera_info``
+    beside the image topic (``/resize/image`` -> ``/resize/camera_info``), or the topic ``camera_info`` names. With a
+    ``device``, the frames that a stock publisher has as CUDA buffers on that GPU arrive there as gpu.CudaImage
+    (ros_cuda.GpuReceiver; ``ros_gpu_stats``), the others as arrays in host memory. Frames of a stock publisher carry
+    no seq, source or publish time.
 
     With ``copy=False`` the shm and cuda transports hand out views into the ring instead of copies: check
     ``Frame.is_valid()`` after using one. With ``camera_info=True`` the stream's CameraInfo is received as well
-    (``camera_info``: the newest one); a ROS topic (``/cam/info``) as ``camera_info`` reads that one while a ROS form
-    is read. ``max_hz``: at most so many frames a second, the newest (Subscription)."""
+    (``camera_info``: the newest one); a ROS topic (``/cam/info``) as ``camera_info`` reads that one. ``max_hz``: at
+    most so many frames a second, the newest (Subscription). ``strict_hash``: stop at a sample of another type hash
+    (spec 12; default: the session's ``--strict-hash``)."""
 
     KIND = "image"
     TRANSPORTS = TRANSPORTS
     TYPES = _TYPES
     REMOTE = REMOTE
+    STOCK_ORDER = BYTE_FORMS
 
-    def __init__(self, session: zenoh.Session, base: str, transport: str = "compressed",
+    def __init__(self, session, base: str, transport: str = "compressed",
                  camera_info: bool | str = False, copy: bool = True, remote: str = "compressed", local: str = "auto",
-                 max_hz: float | None = None, device=None):
+                 max_hz: float | None = None, device=None, strict_hash: bool | None = None):
         if isinstance(camera_info, str):
             ros.check_ros_name(camera_info, "camera_info topic")
-            if not (ros.is_topic(base) or transport in (ROS, AUTO)):
-                raise ValueError(f"camera_info {camera_info}: a ROS topic, for a ROS form (a base with a leading /, "
-                                 f"transport ros or auto), not transport {transport}")
         self._info_latest = _Latest() if camera_info else None
         self._info_named = camera_info if isinstance(camera_info, str) else None
-        self._info_lock = threading.Lock()
-        self._info_subscriber = None  # our key's
-        self._ros_info = None  # a ROS form's, while one is read (_used)
+        self._info_subscriber = None
         self._info_hinted = False
-        super().__init__(session, base, transport, local, remote, copy, max_hz, device)
-        if camera_info and not self.ros_topic and transport != ROS:
-            self._info_subscriber = session.declare_subscriber(topics.camera_info(self.base), self._info_latest.put)
+        super().__init__(session, base, transport, local, remote, copy, max_hz, device, strict_hash)
+        if camera_info:
+            latest = self._info_latest
+            self._info_subscriber = self._ros.node.subscriber(
+                self.info_topic(), CameraInfo.TYPE,
+                lambda payload, sample: latest.offer((payload, sample, sample.key, time.time_ns(), "camera_info")),
+                strict_hash=strict_hash)
 
-    def _forms(self) -> dict:
-        image = self.base if self.ros_topic else ros.topic_of(topics.image_raw(self.base))
-        return {ROS: (image, Image), ROS_COMPRESSED: (ros.compressed_topic(image), CompressedImage),
-                ROS_COMPRESSED_DEPTH: (ros.compressed_depth_topic(image), CompressedImage)}
+    @property
+    def image_topic(self) -> str:
+        """The stream's image topic: the base itself for a ROS name, else ``/<base>/image_raw``."""
+        return self.base if self.ros_topic else topics.image_raw(self.base)
+
+    def form_of(self, transport: str) -> tuple[str, str, str]:
+        image = self.image_topic
+        if transport == "compressed":
+            return ros.compressed_topic(image), CompressedImage.TYPE, "bytes"
+        if transport == "compressed_depth":
+            return ros.compressed_depth_topic(image), CompressedImage.TYPE, "bytes"
+        if transport in ("raw", "shm", "cuda"):
+            return image, Image.TYPE, "bytes" if transport == "raw" else transport
+        raise ValueError(f"transport {transport!r}")
+
+    def _remote_of(self, records: list[dict]) -> str:
+        if (self.remote == "compressed" and records
+                and all("compressed_depth" in r.get("transports", ()) and "compressed" not in r.get("transports", ())
+                        for r in records)):
+            return "compressed_depth"
+        return self.remote
 
     def info_topic(self) -> str | None:
-        """The ROS topic of the camera_info read with a ROS form: the one named, else image_transport's beside the
-        image topic; None without camera_info or a ROS form."""
-        if self._info_latest is None or not self.ros_forms:
-            return None
-        return self._info_named or ros.camera_info_topic(self.ros_forms[ROS][0])
-
-    def _used(self, transport: str):
-        """A ROS form taken: its camera_info read from ROS too (``info_topic``); our form taken: no longer."""
+        """The topic of the camera_info read: the one named, else image_transport's beside the image topic; None
+        without camera_info."""
         if self._info_latest is None:
-            return
-        with self._info_lock:
-            if transport in ROS_FORMS and self._ros_info is None:
-                topic = self.info_topic()
-                self._ros_info = self._session.ros.node.subscriber(
-                    topic, CameraInfo.TYPE, lambda payload, *_: self._info_latest.offer(
-                        (payload, None, topic, time.time_ns(), CameraInfo.ENCODING, ROS)))
-            elif transport not in ROS_FORMS and self._ros_info is not None:
-                self._ros_info.close()
-                self._ros_info = None
+            return None
+        return self._info_named or ros.camera_info_topic(self.image_topic)
 
     def latest(self, consume: bool = True, timeout: float | None = None) -> Frame | None:
         """The newest frame; with ``consume`` each frame is returned once (None until the next arrives). With a
         ``timeout`` (seconds) wait that long for a new frame. None as well for a frame that was overwritten in its
-        ring before it could be read (counted in ``stale``). Raises ProtocolError for a publisher of another
-        protocol version."""
+        ring before it could be read (counted in ``stale``). Raises ProtocolError for a sample of another type
+        hash that does not decode, and with ``strict_hash`` for any sample of another type hash."""
         taken = self._take(consume, timeout)
-        return None if taken is None else self._frame(*taken)
+        return None if taken is None else self._decode(self._frame, taken)
 
     def at(self, stamp_ns: int, max_offset_ns: int = 0) -> Frame | None:
         """The kept frame (keep_recent) whose stamp is nearest to ``stamp_ns``, at most ``max_offset_ns`` away,
         decoded now (the others never are); None if there is none (yet), or its ring slot was overwritten."""
         taken = self._recent_at(stamp_ns, max_offset_ns)
-        return None if taken is None else self._frame(*taken)
+        return None if taken is None else self._decode(self._frame, taken)
 
-    def _frame(self, payload, meta, key, receive_ns, transport) -> Frame | None:
+    def _frame(self, payload, sample, key, receive_ns, transport) -> Frame | None:
+        meta = sample.meta if sample is not None else {}
         valid = None
-        if transport in ("compressed", ROS_COMPRESSED, ROS_COMPRESSED_DEPTH):
+        if transport in ("compressed", "compressed_depth"):
             message = CompressedImage.deserialize(payload)
             image, encoding = decompress(message)
-        elif transport == ROS and getattr(payload, "parsed", None) is not None:  # a CUDA buffer (ros_cuda.Received)
+        elif transport == "raw" and getattr(payload, "parsed", None) is not None:  # a CUDA buffer (ros_cuda.Received)
             got = self._from_ros_gpu(payload)
             if got is None:
                 self.stale += 1
                 return None
             message, image, encoding = got
-        elif transport in ("raw", ROS):
+        elif transport == "raw":
             message = Image.deserialize(payload)
             image, encoding = image_to_numpy(message), message.encoding
         else:
@@ -1687,22 +1612,23 @@ class ImageSubscriber(Subscription):
     def camera_info(self) -> CameraInfo | None:
         if self._info_latest is None:
             raise RuntimeError("this subscriber was created without camera_info=True")
+        if self._info_subscriber is not None:
+            self._info_subscriber.check()
         item = self._info_latest.take(consume=False, timeout=None)
         if item is None:
             self._hint_info()
             return None
-        _check_encoding(item[2], item[4], CameraInfo)
         return CameraInfo.deserialize(item[0])
 
     def _hint_info(self):
-        """Once, while a ROS form is read and frames came for WAIT_HINT_S but no camera_info: one line naming the
-        CameraInfo topics in ROS's graph (none is taken in its place)."""
-        if (self._info_hinted or self._ros_info is None or not self.received
-                or time.monotonic() - self._started < WAIT_HINT_S):
+        """Once, while frames came for WAIT_HINT_S but no camera_info: one line naming the CameraInfo topics in ROS's
+        graph (none is taken in its place)."""
+        if self._info_hinted or not self.received or time.monotonic() - self._started < WAIT_HINT_S:
             return
         self._info_hinted = True
         topic = self.info_topic()
-        others = sorted({t.topic for t in self._graph.publishers() if t.type_name == ros.CAMERA_INFO_TYPE} - {topic})
+        graph = self._graph or self._ros.graph
+        others = sorted({t.topic for t in graph.publishers() if t.type_name == ros.CAMERA_INFO_TYPE} - {topic})
         log.warning(f"{self.base}: frames, but no CameraInfo on {topic}"
                     + ("" if self._info_named else " (ROS's convention: camera_info beside the image topic)")
                     + (f"; CameraInfo topics in ROS's graph: {', '.join(others)}; name one (camera_info=TOPIC)"
@@ -1711,9 +1637,5 @@ class ImageSubscriber(Subscription):
     def close(self):
         super().close()
         if self._info_subscriber is not None:
-            self._info_subscriber.undeclare()
+            self._info_subscriber.close()
             self._info_subscriber = None
-        with self._info_lock:
-            if self._ros_info is not None:
-                self._ros_info.close()
-                self._ros_info = None

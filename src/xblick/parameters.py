@@ -11,24 +11,19 @@ files. docs/reference/parameters.md has the whole of it; C++ ``xblick::Parameter
     params.check_overrides()                                   # all declared: unknown names given at the start refused
     params["threshold"]                                        # the value now (changed over Zenoh meanwhile)
 
-Keys (protocol.hpp), the node's key ``<namespace>/<name>`` (its fully qualified name ``/<namespace>/<name>``):
+The parameters are the six services of the program's ROS node (spec 9.5): ``/<node>/list_parameters``,
+``describe_parameters``, ``get_parameters``, ``get_parameter_types``, ``set_parameters``,
+``set_parameters_atomically`` (rcl_interfaces/srv/<Service>, the request and the response in CDR), and its events on
+ROS's ``/parameter_events`` (rcl_interfaces/msg/ParameterEvent, ``node`` the node's fully qualified name), after each
+change and at each declaration, so that ``ros2 param`` works on it. That node is ``/<namespace>/<name>`` (each part
+as ros.node_of writes it) unless the program was given a node name (``--ros-node``); a program's further
+Parameters are ROS nodes of their own (ros.Ros.parameters_node).
 
-* ``<node>/list_parameters``, ``describe_parameters``, ``get_parameters``, ``get_parameter_types``,
-  ``set_parameters``, ``set_parameters_atomically``: queryables, the query's payload the service's request in CDR
-  (``rcl_interfaces/srv/<Service>_Request``), the reply its response;
-* ``parameter_events``: every node's ``rcl_interfaces/msg/ParameterEvent`` (one key, as ROS's ``/parameter_events``;
-  ``node`` the node's fully qualified name), after each change and at each declaration;
-* the liveliness token ``<node>/parameters`` while it offers them (``find_nodes``).
-
-With a session that takes part in ROS 2 (the default, ros.py) the program's ROS node serves them as well: the same
-six services on rmw_zenoh's keys (``<node>/get_parameters``, ...) and its events on ROS's ``/parameter_events``, so
-that ``ros2 param`` works on it. That node is ``/<namespace>/<name>`` (each part as ros.node_of writes it) unless the
-program was given a node name (``--ros-node``); a program's further Parameters are ROS nodes of their own
-(ros.Ros.parameters_node). By default its ROS services answer reads only and refuse
-sets. With ``--ros-params-writable`` a ROS client may set them: such a set is unchecked and uncounted (no node check,
-no deadline; two nodes of one name both execute it, and the ROS client shows one success; docs/integrations/ros2.md).
-Our own callers keep using our keys with the check. ``ParameterClient(..., ros=True)`` reads and sets a ROS node's
-parameters through ROS's keys.
+Our callers (ParameterClient, ``xblick param``) put our command object after ROS's 33 bytes of a set (node and
+deadline, session.ask_once), and the node checks both (session.CommandQuery); every reply carries the node's answer
+object. A set without our object (a stock ROS client) is refused, every parameter with ROS_SETS_OFF, unless the
+program was started with ``--ros-params-writable``. Such a set is then unchecked and uncounted (no node check, no
+deadline; two nodes of one name both execute it, and the ROS client shows one success; docs/integrations/ros2.md).
 """
 
 from __future__ import annotations
@@ -46,16 +41,16 @@ from pathlib import Path
 import zenoh
 
 from . import _core, ros, topics
-from .camera import cdr_encoding
 from .msg import (DescribeParametersRequest, DescribeParametersResponse, FloatingPointRange, GetParametersRequest,
                   GetParametersResponse, GetParameterTypesRequest, GetParameterTypesResponse, IntegerRange,
                   ListParametersRequest, ListParametersResponse, Parameter, ParameterDescriptor, ParameterEvent,
                   ParameterType, ParameterValue, SetParametersAtomicallyRequest, SetParametersAtomicallyResponse,
                   SetParametersRequest, SetParametersResponse, SetParametersResult, Time)
 from .paths import expand_path
-from .ros import NEEDS_ROS, check_ros_name
-from .session import (ASK_PERIOD, CommandQuery, CommandRefused, answer_attachment, ask, checked, close_at_exit, command,
-                      count, forget_at_exit, log, node_id, one_node, refuse, replies, timed_out)
+from .ros import check_ros_name
+from .session import (ASK_PERIOD, COMMAND_FIELD, CommandQuery, CommandRefused, answer_attachment, checked,
+                      close_at_exit, command, command_clock_ns, count, forget_at_exit, log, node_id, refuse, replies,
+                      target_of, timed_out)
 
 P = _core.protocol
 SERVICES = {P.LIST_PARAMETERS: (ListParametersRequest, ListParametersResponse),
@@ -79,8 +74,8 @@ NONE_SERVE_PERIOD_S = 0.05  # the same for a program node without parameters (no
 # ROS calls answered per ROS service and round (_serve): a ROS client that floods a node does not hold up our own
 # (checked) calls, which are all answered every round
 ROS_CALLS_PER_ROUND = 4
-ROS_SETS_OFF = ("sets through ROS 2 are off on this node: its ROS parameter services answer reads only (start it with "
-                "--ros-params-writable to allow them)")
+ROS_SETS_OFF = ("sets of stock ROS clients are off on this node: its parameter services answer their reads only (start "
+                "it with --ros-params-writable to allow them)")
 _CLOSED = object()  # Parameters._next: a queryable's channel closed with its session
 # options declare_options leaves out: argparse's, the parameters' own, the Zenoh connection's (session.add_arguments)
 OWN_OPTIONS = {"help", "param", "params_file", "dump_params", "params_read_only", "connect", "listen", "zenoh_mode",
@@ -186,11 +181,10 @@ class _Declared:
 
 
 class Parameters:
-    """The parameters of one node ``<namespace>/<name>`` (module docstring), answering ROS 2's parameter services.
-    ``session`` None: no services (a node's own use, tests). A session in ROS 2: the services on ROS's keys too,
-    on the program's ROS node (module docstring)."""
+    """The parameters of one node ``<namespace>/<name>`` (module docstring), answering ROS 2's parameter services on
+    the program's ROS node. ``session`` None: no services (a node's own use, tests)."""
 
-    def __init__(self, session: zenoh.Session | None, name: str, namespace: str = "", read_only_access: bool = False):
+    def __init__(self, session, name: str, namespace: str = "", read_only_access: bool = False):
         self.key = node_key(namespace, name)
         self.name = fully_qualified(self.key)
         self.read_only_access = read_only_access
@@ -198,7 +192,7 @@ class Parameters:
         self._overrides: dict[str, tuple[object, str]] = {}  # name -> (value as given, where from)
         self._dump: Path | None = None
         self._lock = threading.RLock()
-        self._events = self._queryables = self._token = self._server = None
+        self._server = None
         self._ros_node = self._ros_events = None
         self._ros_own_node = False  # a ROS node of their own (not the program's: ros.Ros.parameters_node)
         self._ros_none = False      # none_on: a program node's services while it has no parameters
@@ -207,30 +201,23 @@ class Parameters:
         self._stop = threading.Event()
         self._zid = node_id(session) if session is not None else ""  # names this node in its replies (commands)
         if session is not None:
-            self._events = session.declare_publisher(P.PARAMETER_EVENTS, encoding=cdr_encoding(ParameterEvent))
-            # channels, answered by a daemon thread of the node's own: a Python callback would run in zenoh-python's
-            # own thread, which is no daemon, and a node that ends with an exception before close() (an interrupt
-            # while its model loads) would then wait for it for good
-            self._queryables = [(service, session.declare_queryable(f"{self.key}/{service}")) for service in SERVICES]
-            taking_part = getattr(session, "ros", None)
-            if taking_part is not None:  # the program's ROS node (ros.Ros.parameters_node): the services, the events
-                self._ros_node, self._ros_own_node = taking_part.parameters_node(self.name)
-                try:
-                    self._ros_name = self._ros_node.fully_qualified
-                    for service in SERVICES:
-                        self._ros_services.append(
-                            (service, self._ros_node.service(f"{self._ros_name}/{service}", ROS_SERVICES[service])))
-                    self._ros_events = self._ros_node.publisher("/parameter_events", ParameterEvent.TYPE,
-                                                                ros.PARAMETERS_QOS)
-                except BaseException:
-                    self._undo_ros()
-                    for _, q in self._queryables:
-                        q.undeclare()
-                    self._events.undeclare()
-                    raise
+            # the program's ROS node (ros.Ros.parameters_node): the services, the events
+            self._ros_node, self._ros_own_node = ros.of(session).parameters_node(self.name)
+            try:
+                self._ros_name = self._ros_node.fully_qualified
+                for service in SERVICES:
+                    self._ros_services.append(
+                        (service, self._ros_node.service(f"{self._ros_name}/{service}", ROS_SERVICES[service])))
+                self._ros_events = self._ros_node.publisher("/parameter_events", ParameterEvent.TYPE,
+                                                            ros.PARAMETERS_QOS)
+            except BaseException:
+                self._undo_ros()
+                raise
+            # answered by a daemon thread of the node's own: a Python callback would run in zenoh-python's own
+            # thread, which is no daemon, and a node that ends with an exception before close() (an interrupt while
+            # its model loads) would then wait for it for good
             self._server = threading.Thread(target=self._serve, name=f"parameters {self.key}", daemon=True)
             self._server.start()
-            self._token = session.liveliness().declare_token(f"{self.key}/{P.PARAMETERS_TOKEN}")
             close_at_exit(self, f"the parameters of {self.key}")  # their thread answers queries: stopped at the end
 
     # ---------------------------------------------------------------------------------------------- at the start
@@ -508,40 +495,26 @@ class Parameters:
             return results
 
     def _publish_event(self, new=(), changed=()):
-        if self._events is not None:
-            event = ParameterEvent(Time.from_ns(time.time_ns()), self.name, list(new), list(changed))
-            payload = bytes(event.serialize())
-            self._events.put(payload)
-            if self._ros_events is not None and self._ros_events.matched:
-                if self._ros_name != self.name:  # ROS's event names the ROS node
-                    event.node = self._ros_name
-                    payload = bytes(event.serialize())
-                self._ros_events.put(payload)
+        if self._ros_events is not None and self._ros_events.matched:
+            # the event names the ROS node
+            event = ParameterEvent(Time.from_ns(time.time_ns()), self._ros_name, list(new), list(changed))
+            self._ros_events.put(bytes(event.serialize()))
 
     # ---------------------------------------------------------------------------------------------- the services
 
     def _serve(self, period: float = SERVE_PERIOD_S):
-        """The services' queries, answered as they come (looked for every ``period`` seconds), until close(), or
-        until the session closed (its queryables' channels close with it: a node that closed its session first)."""
+        """The services' queries, answered as they come (looked for every ``period`` seconds), until close(); a
+        service whose node or session closed has none."""
         while not self._stop.is_set():
-            for service, queryable in self._queryables:
-                while (query := self._next(queryable)) is not None:
-                    if query is _CLOSED:
-                        return
-                    self._answer(service, query)
             for service, server in self._ros_services:
-                for _ in range(ROS_CALLS_PER_ROUND):  # at most so many: our own calls come first each round
-                    query = self._next_ros(server)
-                    if query is None:
-                        break
-                    self._answer_ros(service, server, query)
+                while (query := self._next_ros(server)) is not None:
+                    self._answer(service, server, query)
             self._stop.wait(period)
 
     @staticmethod
     def _next_ros(server: ros.RosService):
-        """A ROS service's next query; None when there is none now, also when the service or its channel closed (its
-        ROS node closed before the session: Session.close does so; Zenoh then says "Undeclared queryable" or
-        "closed"). Our own services go on; the session's end ends them."""
+        """A service's next query; None when there is none now, also when the service or its channel closed (its ROS
+        node closed before the session: Session.close does so; Zenoh then says "Undeclared queryable" or "closed")."""
         if server.closed:
             return None
         try:
@@ -551,74 +524,52 @@ class Parameters:
                 return None
             raise
 
-    @staticmethod
-    def _next(queryable):
-        """The queryable's next query, None when there is none now, _CLOSED when its channel closed (its session
-        closed; Zenoh says so by ZError "channel is empty and closed", the only error of try_recv)."""
-        try:
-            return queryable.try_recv()
-        except zenoh.ZError as error:
-            if "closed" in str(error):
-                return _CLOSED
-            raise
-
-    def _answer(self, service: str, query: zenoh.Query):
-        """A service's query answered, whatever it holds (no input ends the server thread). A set (a command) is
-        checked twice (session.CommandQuery): the node it is meant for on receipt, before anything else, so that a node
-        it is not meant for never answers in its own name; the deadline just before its first change (``_set``).
-        Every reply names this node and its clock (session.answer_attachment), so that a sender can address a command
-        to it."""
-        request_type, _ = SERVICES[service]
-        received = None
-        try:
-            if service in (P.SET_PARAMETERS, P.SET_PARAMETERS_ATOMICALLY):
-                received = CommandQuery(query, self._zid, f"{self.key}/{service}")
-                received.check_node()
-            payload = query.payload
-            request = request_type.deserialize(payload.to_bytes()) if payload is not None else request_type()
-            response = self._respond(service, request, received.check_deadline if received is not None else None)
-        except CommandRefused as refused:
-            log.warning(str(refused))
-            refuse(query, refused)
-            return
-        except Exception as error:  # noqa: BLE001 - the asker gets the reason
-            query.reply_err(f"{self.name}/{service}: {type(error).__name__}: {error}")
-            return
-        query.reply(query.key_expr, bytes(response.serialize()), encoding=cdr_encoding(type(response)),
-                    attachment=answer_attachment(self._zid, received.checked if received is not None else ()))
-
-    def _answer_ros(self, service: str, server: ros.RosService, query: zenoh.Query):
-        """A ROS client's call on ROS's key, whatever it holds (no input ends the server thread). It carries ROS's
-        attachment (sequence number, client gid), no node and no deadline. A set is refused, every parameter with
-        ROS_SETS_OFF, unless the session was started with ``--ros-params-writable``. Then it is executed without a
-        node check and without a deadline (``gate`` None), and uncounted: every node of the name gets it from a ROS
-        client and executes it. Read-only access and each parameter's checks apply as always. A set whose writer
-        blocks holds the parameters' lock, for our own calls too, as any set does. The reply carries the request's
-        sequence number and client gid, as rmw_zenoh's. Replied to and dropped at once (``query`` goes out of scope
-        here)."""
+    def _answer(self, service: str, server: ros.RosService, query: zenoh.Query):
+        """A service's query answered, whatever it holds (no input ends the server thread). It carries ROS's
+        attachment (sequence number, client gid) and, from our callers, our command object after it. A set with our
+        object (a command) is checked twice (session.CommandQuery): the node it is meant for on receipt, before
+        anything else, so that a node it is not meant for never answers in its own name; the deadline just before
+        its first change (``_set``). A set without it (a stock ROS client) is refused, every parameter with
+        ROS_SETS_OFF, unless the session was started with ``--ros-params-writable``; then it is executed without a
+        node check and without a deadline, and uncounted. Read-only access and each parameter's checks apply as
+        always. Every reply carries the request's sequence number and client gid, and our answer object (this node
+        and its clock, session.answer_attachment), so that a sender can address a command to it. Replied to and
+        dropped at once (``query`` goes out of scope here)."""
         request_type, _ = SERVICES[service]
         try:
             try:
                 request_id = server.request_of(query)
-            except ros.RosError as error:  # not a ROS client's: refused, nothing done
-                query.reply_err(f"{self.name}/{service}: {error}")
+            except ros.RosError as error:  # no ROS client's: refused, nothing done
+                query.reply_err(f"{self._ros_name}/{service}: {error}")
                 return
+            received = None
+            plain = b'"' + COMMAND_FIELD.encode() + b'"' not in request_id.tail  # a stock ROS client's request
+            writable = self._ros_node.ros.params_writable
             try:
+                if service in SETS and not plain:
+                    received = CommandQuery(query, self._zid, f"{self._ros_name}/{service}", ros_head=True)
+                    received.check_node()
                 payload = query.payload
                 request = request_type.deserialize(payload.to_bytes()) if payload is not None else request_type()
-                if service in SETS and not self._ros_node.ros.params_writable:
+                if service in SETS and plain and not writable:
                     response = self._ros_sets_off(service, request)
                 else:
-                    response = self._respond(service, request)
-                if service == P.DESCRIBE_PARAMETERS and not self._ros_node.ros.params_writable:
+                    response = self._respond(service, request,
+                                             received.check_deadline if received is not None else None)
+                if service == P.DESCRIBE_PARAMETERS and plain and not writable:
                     for descriptor in response.descriptors:  # a ROS tool shows no field editable that refuses every set
                         descriptor.read_only = True
-            except Exception as error:  # noqa: BLE001 - the asker gets the reason
-                query.reply_err(f"{self.name}/{service}: {type(error).__name__}: {error}")
+            except CommandRefused as refused:
+                log.warning(str(refused))
+                refuse(query, refused)
                 return
-            server.reply(query, response.serialize(), request_id)
+            except Exception as error:  # noqa: BLE001 - the asker gets the reason
+                query.reply_err(f"{self._ros_name}/{service}: {type(error).__name__}: {error}")
+                return
+            server.reply(query, response.serialize(), request_id,
+                         answer_attachment(self._zid, received.checked if received is not None else ()).encode())
         except Exception as error:  # noqa: BLE001 - a reply that cannot go out (the session closing): said, not raised
-            log.warning(f"{self.name}/{service}: a ROS call not answered: {type(error).__name__}: {error}")
+            log.warning(f"{self._ros_name}/{service}: a call not answered: {type(error).__name__}: {error}")
 
     @staticmethod
     def _ros_sets_off(service: str, request):
@@ -658,12 +609,12 @@ class Parameters:
 
     @classmethod
     def none_on(cls, ros_node: ros.RosNode) -> Parameters:
-        """No parameters, as the six services of ``ros_node`` on ROS's keys only: a program's ROS node until its
-        first Parameters (ros.Ros), so that ROS's parameter tools get an answer from every node, as from ROS's own.
-        Nothing on our keys. Every set is refused (no such parameter)."""
+        """No parameters, as the six services of ``ros_node``: a program's ROS node until its first Parameters
+        (ros.Ros), so that ROS's parameter tools get an answer from every node, as from ROS's own. Every set is
+        refused (no such parameter)."""
         p = cls(None, ros_node.name, ros_node.namespace.strip("/"))
         p._ros_node, p._ros_name, p._ros_none = ros_node, ros_node.fully_qualified, True
-        p._queryables = []
+        p._zid = ros_node.ros.zid
         p._ros_services = [(service, ros_node.service(f"{p._ros_name}/{service}", ROS_SERVICES[service]))
                            for service in SERVICES]
         p._server = threading.Thread(target=p._serve, args=(NONE_SERVE_PERIOD_S,), name=f"parameters {p._ros_name}",
@@ -677,17 +628,10 @@ class Parameters:
         forget_at_exit(self)
         if self._server is None:
             return
-        if self._token is not None:
-            self._token.undeclare()
         self._stop.set()
         self._server.join(timeout=2.0)
         self._server = None
-        for _, q in self._queryables or []:
-            q.undeclare()
-        if self._events is not None:
-            self._events.undeclare()
         self._undo_ros()
-        self._token = None
 
     def _undo_ros(self):
         """What these parameters put on their ROS node closed (close; a constructor that failed after
@@ -736,75 +680,30 @@ def _under(name: str, prefixes: list[str], depth: int) -> bool:
 
 
 class ParameterClient:
-    """Another node's parameters over Zenoh (``key``: its ``<namespace>/<name>``): ROS 2's services, and its events
-    (``on_event``). Reads: TimeoutError when it does not answer within ``timeout``, RuntimeError when several do.
-    Sets: not sent unless exactly one node answers first (``_call``); then sent once, to that node with a deadline
-    when that node takes part (its answer names it, session.one_node): NotReached (a TimeoutError, nothing sent),
-    Expired (refused by the node, past its deadline: not applied), NoAnswer (no TimeoutError: sent once, no answer;
-    not sent again). ``last_checked``: the node of the last set said that it checked node and deadline before
-    applying it (session.checked).
+    """Another node's parameters (``key``: its ``<namespace>/<name>``, the ROS node ``/<key>``): ROS 2's services,
+    and its events (``on_event``). Reads: TimeoutError when it does not answer within ``timeout``, RuntimeError when
+    several do. Sets: not sent unless exactly one node answers a list_parameters read first (``_call``); then sent
+    once, to that node with a deadline when its answer names it (session.one_node: a node of ours does): NotReached (a
+    TimeoutError, nothing sent), Expired (refused by the node, past its deadline: not applied), NoAnswer (no
+    TimeoutError: sent once, no answer; not sent again). ``last_checked``: the node of the last set said that it
+    checked node and deadline before applying it (session.checked). A stock ROS node's answer names no node: its set
+    goes without node and deadline, and ``last_checked`` stays False."""
 
-    ``ros`` (a session in ROS 2): the ROS node ``/<key>``'s parameters through ROS 2's keys (any ROS node's, or
-    a Durchblick node's). Reads as above. A set: not sent unless exactly one node answered a
-    list_parameters read first, then sent once, without node or deadline (ROS has neither: the receiver cannot
-    refuse a late set, ``last_checked`` stays False); NotReached, NoAnswer, PartlyAnswered and SeveralExecuted as
-    above. ``on_event``: ROS's ``/parameter_events``."""
-
-    def __init__(self, session: zenoh.Session, key: str, timeout: float = 2.0, ros: bool = False):
+    def __init__(self, session, key: str, timeout: float = 2.0):
         self.key = topics.check_name(key.strip("/"))
         self.name = fully_qualified(self.key)
         self.timeout = timeout
         self.last_checked = False
         self._session = session
         self._subscribers = []
-        self._ros_clients: dict[str, ros.RosClient] | None = None
-        if ros:
-            if getattr(session, "ros", None) is None:
-                raise ValueError(f"{self.name}: a ROS node's parameters need {NEEDS_ROS}")
-            check_ros_name(self.name, "node")
-            self._ros_clients = {service: session.ros.node.client(f"{self.name}/{service}", ROS_SERVICES[service])
-                                 for service in SERVICES}
+        check_ros_name(self.name, "node")
+        self._clients = {service: ros.of(session).node.client(f"{self.name}/{service}", ROS_SERVICES[service])
+                         for service in SERVICES}
 
-    def _call(self, service: str, request):
-        """One service call: a read (list, describe, get, types) asked again while nothing answers (session.ask);
-        a set (a command: a node may act on it) sent once (session.command), and only after a read (list_parameters)
-        had exactly one answer and no "Timeout" reply (session.one_node: a best-effort check of two nodes on the key,
-        which would both apply it), to the node that answered it (with a deadline, when that node takes part).
-        NotReached, Expired, NoAnswer, PartlyAnswered: as session.command. Ordinary reads keep the one answer that came
-        and ignore a "Timeout" reply, which says that another node had not finished the read: a read changes
-        nothing."""
-        if self._ros_clients is not None:
-            return self._call_ros(service, request)
-        _, response_type = SERVICES[service]
-        key = f"{self.key}/{service}"
-        if service in (P.SET_PARAMETERS, P.SET_PARAMETERS_ATOMICALLY):
-            list_key = f"{self.key}/{P.LIST_PARAMETERS}"
-            self.last_checked = False
-            try:
-                to = one_node(self._session, list_key, self.timeout,
-                              payload=bytes(ListParametersRequest([], 0).serialize()))
-            except RuntimeError as error:
-                raise RuntimeError(f"{error} (the set to {key})") from None
-            except TimeoutError as error:
-                raise TimeoutError(f"{error} (the set to {key})") from None
-            ok = command(self._session, key, self.timeout, to, payload=bytes(request.serialize()))
-            self.last_checked = checked(ok[0], to)
-            return response_type.deserialize(ok[0].payload.to_bytes())
-        answers = ask(self._session, key, self.timeout, payload=bytes(request.serialize()))
-        errors = [reply.err.payload.to_string() for reply in answers if reply.err is not None and not timed_out(reply)]
-        if errors:
-            raise RuntimeError(errors[0])
-        ok = [reply.ok for reply in answers if reply.ok is not None]
-        if not ok:
-            raise TimeoutError(f"no answer from {key} within {self.timeout:g} s")
-        if len(ok) > 1:
-            raise RuntimeError(f"{len(ok)} nodes answer {key}: one name, one node")
-        return response_type.deserialize(ok[0].payload.to_bytes())
-
-    def _read_ros(self, service: str, request) -> list:
-        """A read of a ROS node's service: one request (its own sequence number) after the other until a reply came
-        or the timeout passed (as session.ask)."""
-        client = self._ros_clients[service]
+    def _read(self, service: str, request) -> list:
+        """A read: one request (its own sequence number) after the other until a reply came or the timeout passed (as
+        session.ask)."""
+        client = self._clients[service]
         end = time.monotonic() + self.timeout
         while True:
             answers = replies(self._session, client.key, max(end - time.monotonic(), 0.01),
@@ -813,27 +712,34 @@ class ParameterClient:
                 return answers
             time.sleep(min(ASK_PERIOD, max(0.0, end - time.monotonic())))
 
-    def _call_ros(self, service: str, request):
-        """``_call`` on ROS's keys. A set (a command) only after a list_parameters read had exactly one answer and no
-        "Timeout" reply (session.count, best effort), then sent once (session.command without a target: ROS's
-        services take no node or deadline). Replies of a ROS service carry no answer attachment of ours, so nothing is
-        checked. session.command waits for the key's queryable with Zenoh's default target, while the set goes with
+    def _call(self, service: str, request):
+        """One service call: a read (list, describe, get, types) asked again while nothing answers; a set (a command:
+        a node may act on it) sent once (session.command), and only after a read (list_parameters) had exactly one
+        answer and no "Timeout" reply (session.count: a best-effort check of two nodes on the name, which would both
+        apply it), to the node that answered it (with a deadline, when its answer names it). NotReached, Expired,
+        NoAnswer, PartlyAnswered: as session.command. Ordinary reads keep the one answer that came and ignore a
+        "Timeout" reply, which says that another node had not finished the read: a read changes nothing.
+        session.command waits for the key's queryable with Zenoh's default target, while the set goes with
         ALL_COMPLETE: a non-complete queryable on the key (a storage on ``**``) can then make it a NoAnswer although
-        no ROS service got it (on the safe side: "may have run")."""
+        no service got it (on the safe side: "may have run")."""
         _, response_type = SERVICES[service]
-        client = self._ros_clients[service]
+        client = self._clients[service]
         if service in SETS:
             self.last_checked = False
-            lister = self._ros_clients[P.LIST_PARAMETERS]
+            lister = self._clients[P.LIST_PARAMETERS]
             try:
-                count(self._read_ros(P.LIST_PARAMETERS, ListParametersRequest([], 0)), lister.topic)
+                answers = self._read(P.LIST_PARAMETERS, ListParametersRequest([], 0))
+                answered = command_clock_ns()
+                (sample,) = count(answers, lister.topic)
+                to = target_of(sample, answered, ros_head=True)
             except RuntimeError as error:
                 raise RuntimeError(f"{error} (the set to {client.topic})") from None
             except TimeoutError as error:
                 raise TimeoutError(f"{error} (the set to {client.topic})") from None
-            ok = command(self._session, client.key, self.timeout, None, **client.request_options(request.serialize()))
+            ok = command(self._session, client.key, self.timeout, to, client, payload=bytes(request.serialize()))
+            self.last_checked = checked(ok[0], to, ros_head=True)
             return response_type.deserialize(ok[0].payload.to_bytes())
-        answers = self._read_ros(service, request)
+        answers = self._read(service, request)
         errors = [reply.err.payload.to_string() for reply in answers if reply.err is not None and not timed_out(reply)]
         if errors:
             raise RuntimeError(errors[0])
@@ -869,43 +775,49 @@ class ParameterClient:
         return self.describe(names), self.get(names)
 
     def on_event(self, callback: Callable[[ParameterEvent], None]):
-        """``callback(event)`` for each of its ParameterEvents (of this node only), in Zenoh's thread."""
-        def receive(sample: zenoh.Sample):
-            take(sample.payload.to_bytes())
-
-        def take(payload: bytes, *_):
+        """``callback(event)`` for each of its ParameterEvents on ROS's ``/parameter_events`` (of this node only), in
+        Zenoh's thread."""
+        def take(payload: bytes, sample):
             event = ParameterEvent.deserialize(payload)
             if event.node == self.name:
                 callback(event)
 
-        if self._ros_clients is not None:
-            self._subscribers.append(self._session.ros.node.subscriber("/parameter_events", ParameterEvent.TYPE, take,
+        self._subscribers.append(ros.of(self._session).node.subscriber("/parameter_events", ParameterEvent.TYPE, take,
                                                                        ros.PARAMETERS_QOS))
-        else:
-            self._subscribers.append(self._session.declare_subscriber(P.PARAMETER_EVENTS, receive))
 
     def close(self):
         for s in self._subscribers:
-            s.close() if isinstance(s, ros.RosSubscriber) else s.undeclare()
+            s.close()
         self._subscribers = []
-        for client in (self._ros_clients or {}).values():
+        for client in self._clients.values():
             client.close()
-        self._ros_clients = None if self._ros_clients is None else {}
+        self._clients = {}
 
 
 def _parameters(values: dict) -> list[Parameter]:
     return [Parameter(n, v if isinstance(v, ParameterValue) else ParameterValue.of(v)) for n, v in values.items()]
 
 
-def find_nodes(session: zenoh.Session, timeout: float = 1.0) -> list[str]:
-    """The keys (``<namespace>/<name>``) of the nodes offering parameters now (their liveliness tokens), asked
-    again every ASK_PERIOD seconds until ``timeout``: a session just opened knows no token yet (session.ask)."""
-    suffix = "/" + P.PARAMETERS_TOKEN
+def find_nodes(session, timeout: float = 1.0) -> list[str]:
+    """The keys (``<namespace>/<name>``) of the nodes of our programs that serve parameters now: the ROS nodes whose
+    list_parameters service token is in ROS's graph and whose session declared a program of ours (ros.Graph), asked
+    again every ASK_PERIOD seconds until ``timeout``: a session just opened knows no token yet."""
+    from . import declaration
+    taking_part = ros.of(session)
+    pattern = "/".join([ros.ADMIN_SPACE, str(taking_part.domain), "*", "*", "*", ros.SERVICE, "**"])
     found = set()
     end = time.monotonic() + timeout
     while (remaining := end - time.monotonic()) > 0:
-        found.update(str(r.ok.key_expr)[:-len(suffix)]
-                     for r in replies(session, "**" + suffix, remaining, liveliness=True) if r.ok is not None)
+        ours = declaration.alive(session, min(remaining, 0.5))
+        for reply in replies(session, pattern, max(end - time.monotonic(), 0.01), liveliness=True):
+            if reply.ok is None:
+                continue
+            try:
+                token = ros.parse_token(str(reply.ok.key_expr))
+            except ros.RosError:
+                continue
+            if token.zid in ours and token.zid != taking_part.zid and token.topic.endswith("/" + P.LIST_PARAMETERS):
+                found.add(token.topic[:-len(P.LIST_PARAMETERS) - 1].lstrip("/"))
         time.sleep(max(0.0, min(ASK_PERIOD, end - time.monotonic())))
     return sorted(found)
 

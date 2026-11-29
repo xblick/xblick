@@ -112,7 +112,6 @@ class GpuLink:
         self.socket_dir, self.shm_dir = self._link.socket_dir, self._link.shm_dir
         self.hold_limit_s = hold_limit_s
         self._lock = threading.Lock()
-        self._outs: dict[str, object] = {}  # buffer key -> its zenoh publisher
         token = publisher.token
         pattern = "/".join([ros.ADMIN_SPACE, str(token.domain), "*", "*", "*", ros.SUBSCRIPTION, "*", "*", "*",
                             ros.mangle(publisher.topic), ros.dds_type(publisher.type_name), token.type_hash, "**"])
@@ -131,15 +130,15 @@ class GpuLink:
             return
         key = str(sample.key_expr)
         if sample.kind != ros.zenoh.SampleKind.PUT:
-            gid = link.remove(key)
-            with self._lock:
-                out = self._outs.pop(self._buf_key(gid), None) if gid is not None else None
-            if out is not None:
-                out.undeclare()
+            link.remove(key)
             return
         try:
             token = ros.parse_token(key)
         except ros.RosError:
+            return
+        # only a reader on a private address (spec 6.1.4): one with exactly backends:cpu: reads the publisher's
+        # K/_buf_cpu, one without a backends part gets nothing
+        if token.backends is None or token.backends == ros.CPU_BACKENDS:
             return
         qos = token.qos or ros.Qos()
         link.add(key, ros.gid(key), token.backends, qos.history == ros.KEEP_ALL, qos.depth,
@@ -167,29 +166,12 @@ class GpuLink:
         self._say(link)
         return plan
 
-    def _out(self, key: str):
-        with self._lock:
-            out = self._outs.get(key)
-        if out is None:
-            qos = self.publisher.qos
-            out = self.publisher._raw.declare_publisher(key, reliability=ros._reliability(qos),
-                                                        congestion_control=ros._congestion(qos))
-            with self._lock:
-                self._outs[key] = out
-        return out
-
-    def send_cpu(self, plan, payload, attachment: bytes) -> list[str]:
-        """The CPU form (the message's CDR) to the readers of ``plan`` that take it."""
-        sent = []
-        keys = ([ros.cpu_group_key(self.publisher.key)] if plan.cpu_group else []) + \
-            [self._buf_key(gid) for gid in plan.cpu]
-        for key in keys:
-            self._out(key).put(bytes(payload), attachment=attachment)
-            sent.append(key)
-        return sent
+    def gpu_gids(self, plan) -> set[bytes]:
+        """The readers of ``plan`` that get descriptors: the publisher sends the others the bytes."""
+        return {gid for gid, _ in plan.gpu} if plan is not None else set()
 
     def send_gpu(self, plan, ring, slot: int, nbytes: int, header, height: int, width: int, encoding: str,
-                 step: int, attachment: bytes) -> list[str]:
+                 step: int, outgoing: ros.Outgoing, tail=None) -> list[str]:
         """The frame in slot ``slot`` of the CUDA ring ``ring`` (``_core.CudaRingWriter``, this link's device) into
         a free block, its descriptor to the GPU readers of ``plan``. Nothing when every block is held (the pool
         counts it) or the link is closed: the writer never waits."""
@@ -201,9 +183,8 @@ class GpuLink:
         self._say(link)
         sent = []
         for gid, payload in messages:
-            key = self._buf_key(gid)
-            self._out(key).put(payload, attachment=attachment)
-            sent.append(key)
+            if self.publisher.put_private(outgoing, gid, payload, tail):
+                sent.append(self._buf_key(gid))
         return sent
 
     def stats(self) -> dict | None:
@@ -218,10 +199,6 @@ class GpuLink:
         if tokens is None:
             return
         tokens.undeclare()
-        with self._lock:
-            outs, self._outs = list(self._outs.values()), {}
-        for out in outs:
-            out.undeclare()
         self._link = None  # removes its pool's sockets, records and blocks
 
 

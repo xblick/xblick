@@ -11,6 +11,7 @@ configuration file replaces everything (``config_file``).
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import ipaddress
 import json
@@ -92,7 +93,7 @@ def make_config(connect: Sequence[str] = (), listen: Sequence[str] = (), mode: s
 def open_session(connect: Sequence[str] = (), listen: Sequence[str] = (), mode: str = "peer",
                  multicast_scouting: bool = False, config_file: str | None = None,
                  local_router: bool = True, program: str | None = None, declare: bool = True,
-                 ros_options: RosOptions | bool | None = None) -> Session:
+                 ros_options: RosOptions | None = None) -> Session:
     """A session (``make_config``). It keeps the endpoints of ``across_pcs`` for ``why_nothing``. OpenError (a
     zenoh.ZError) when Zenoh cannot open it, with a message that says why in one line.
 
@@ -100,17 +101,18 @@ def open_session(connect: Sequence[str] = (), listen: Sequence[str] = (), mode: 
     (default ``program_name()``), its version (``declaration.program_version``), host, command line, process id and
     start time. ``declare=False``: a session that does not (a test standing in for an older program).
 
-    The session takes part in ROS 2 as well (``Session.ros``, ros.py): a ROS node, and the publishers, subscribers
-    and parameters made with the session offer themselves to ROS too (docs/integrations/ros2.md). ``ros_options``:
-    None (the default) as ``XBLICK_ROS`` says (0: no part; 1 or unset: ``default_ros_options`` of ``program``),
-    True those defaults, a RosOptions those, False no part: nothing of ROS is sent. RosError (a ValueError) for an
-    ``XBLICK_ROS`` or ``ROS_DOMAIN_ID`` that is not understood."""
+    The session is a ROS 2 node (``Session.ros``, ros.py): its publishers, readers and parameters are ROS's
+    (docs/integrations/ros2.md). ``ros_options``: None (the default) ``default_ros_options`` of ``program``, or a
+    RosOptions. RosError (a ValueError) for a ``ROS_DOMAIN_ID`` that is not understood, for ``XBLICK_ROS`` (removed
+    in 0.6) and for ``ros_options`` that is no RosOptions (0.5's False and True)."""
     from . import declaration, ros
 
+    ros.check_environment()
     if ros_options is None:
-        ros_options = ros.enabled_by_environment()
-    if ros_options is True:
         ros_options = default_ros_options(program or program_name())
+    if not isinstance(ros_options, RosOptions):
+        raise ros.RosError(f"ros_options={ros_options!r}: None or a RosOptions; every session of xblick 0.6 is a ROS "
+                           "2 node (0.5's ros_options=False is removed)")
     config = make_config(connect, listen, mode, multicast_scouting, config_file, local_router)
     try:
         opened = zenoh.open(config)
@@ -120,21 +122,21 @@ def open_session(connect: Sequence[str] = (), listen: Sequence[str] = (), mode: 
     if declare:
         program = program or program_name()
         try:
-            declared = declaration.Declaration(opened, program, declaration.program_version(program))
+            declared = declaration.Declaration(opened, program, declaration.program_version(program),
+                                               domain=ros_options.domain)
         except BaseException:
             close(opened)
             raise
-    taking_part = None
-    if ros_options:
-        try:
-            taking_part = ros.Ros(opened, ros_options.domain, ros_options.node, ros_options.namespace,
-                                  params_writable=ros_options.params_writable,
-                                  follow_parameters=ros_options.follow_parameters, clock=ros_options.clock)
-        except BaseException:
-            if declared is not None:
-                declared.close()
-            close(opened)
-            raise
+    try:
+        taking_part = ros.Ros(opened, ros_options.domain, ros_options.node, ros_options.namespace,
+                              params_writable=ros_options.params_writable,
+                              follow_parameters=ros_options.follow_parameters, clock=ros_options.clock,
+                              strict_hash=ros_options.strict_hash)
+    except BaseException:
+        if declared is not None:
+            declared.close()
+        close(opened)
+        raise
     return Session(opened, across_pcs(connect, listen, mode, config_file), declared, taking_part)
 
 
@@ -262,13 +264,13 @@ def add_arguments(parser, prefix: str = ""):
                              "router (a router does not route between peers)")
     parser.add_argument(f"{p}config", default=None, metavar="FILE",
                         help="a Zenoh JSON5 configuration file instead of the endpoints")
-    parser.add_argument(f"{p}ros", action="store_true",
-                        help="accepted and does nothing: every program takes part in ROS 2 by default (rmw_zenoh, "
-                             f"ROS 2 Jazzy and Lyrical); --{prefix}no-ros turns it off")
-    parser.add_argument(f"{p}no-ros", action="store_true",
-                        help="take no part in ROS 2: no ROS node, nothing on ROS's keys (default: a part, as a ROS "
-                             "node, beside our own keys, which stay as they are; XBLICK_ROS=0 turns it off too, "
-                             "XBLICK_ROS=1 or unset leaves it on; docs/integrations/ros2.md)")
+    # removed in 0.6 (every program is a ROS 2 node): given, they end the program with one line
+    parser.add_argument(f"{p}ros", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(f"{p}no-ros", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(f"{p}strict-hash", action="store_true",
+                        help="every reader of this program stops at a sample of another type hash (another "
+                             "definition of its message type); default: one warning line per publisher, and the "
+                             "samples are decoded")
     parser.add_argument(f"{p}ros-domain", type=int, default=None, metavar="ID",
                         help="the ROS domain id (default: ROS_DOMAIN_ID, else 0)")
     parser.add_argument(f"{p}ros-node", default=None, metavar="NAME",
@@ -281,8 +283,8 @@ def add_arguments(parser, prefix: str = ""):
                              "sets are refused). A ROS set is unchecked and uncounted: no node check, no deadline, "
                              "and two nodes of one name both execute it while the ROS client shows one success")
     parser.add_argument(f"{p}ros-clock", default=None, metavar="KEY",
-                        help="a clock key this program publishes (rosgraph_msgs/Clock, e.g. sim/clock) goes to ROS's "
-                             "global /clock instead of /KEY, for ROS nodes with use_sim_time (default: none)")
+                        help="a clock topic this program publishes (rosgraph_msgs/Clock, e.g. sim/clock) also goes to "
+                             "ROS's global /clock, for ROS nodes with use_sim_time (default: none)")
     # the program's name as the parser sees it (its prog): the default ROS node name (ros_options_from_args)
     parser.set_defaults(**{f"{prefix.replace('-', '_')}ros_program": parser.prog})
 
@@ -298,7 +300,8 @@ class RosOptions:
     params_writable: bool = False  # --ros-params-writable: ROS clients may set parameters
     namespace: str = "/"
     follow_parameters: bool = False
-    clock: str | None = None       # --ros-clock: the key of ours that goes to ROS's /clock
+    clock: str | None = None       # --ros-clock: the clock topic of ours that also goes to ROS's /clock
+    strict_hash: bool = False      # --strict-hash: every reader stops at a sample of another type hash
 
 
 def default_ros_options(program: str, camera: str | None = None) -> RosOptions:
@@ -312,43 +315,42 @@ def default_ros_options(program: str, camera: str | None = None) -> RosOptions:
 
 def ros_options_from_args(args, prefix: str = "", prog: str | None = None,
                           camera: str | None = None) -> RosOptions | None:
-    """The ROS options of a script's arguments (``add_arguments``); None with ``--no-ros`` or ``XBLICK_ROS=0``.
-    ``--ros`` changes nothing. The node name defaults to ``prog``, else the parser's prog (as the parser sees the
-    program: a node started from ``python -c`` or a test gets its parser's name), else ``program_name()``, in the
-    namespace of ``camera``, else of ``args.camera`` when that is one name (a node's ``--camera``), else ``/``; such a
+    """The ROS options of a script's arguments (``add_arguments``). The node name defaults to ``prog``, else the
+    parser's prog (as the parser sees the program: a node started from ``python -c`` or a test gets its parser's
+    name), else ``program_name()``, in the namespace of ``camera``, else of ``args.camera`` when that is one name (a node's ``--camera``), else ``/``; such a
     default name gives way to the name of the program's first parameters. ValueError (ros.RosError) for a domain or
-    node name ROS does not take, an ``XBLICK_ROS`` other than 0 and 1, or for ``--ros-domain``, ``--ros-node``,
-    ``--ros-params-writable`` or ``--ros-clock`` while ROS is off."""
+    node name ROS does not take, and for the options and the variable that 0.6 removed (``--ros``, ``--no-ros``,
+    ``XBLICK_ROS``)."""
     from . import ros
     key = prefix.replace("-", "_")
     domain, node = getattr(args, f"{key}ros_domain", None), getattr(args, f"{key}ros_node", None)
     writable = getattr(args, f"{key}ros_params_writable", False)
     clock = getattr(args, f"{key}ros_clock", None)
-    off = getattr(args, f"{key}no_ros", False)
-    if off or not ros.enabled_by_environment():
-        if domain is not None or node is not None or writable or clock is not None:
-            raise ros.RosError(f"--{prefix}ros-domain, --{prefix}ros-node, --{prefix}ros-params-writable and "
-                               f"--{prefix}ros-clock need ROS 2, which "
-                               + (f"--{prefix}no-ros" if off else f"{ros.ENABLE_ENV}=0") + " turns off")
-        return None
+    strict = bool(getattr(args, f"{key}strict_hash", False))
+    for removed in ("ros", "no_ros"):
+        if getattr(args, f"{key}{removed}", False):
+            raise ros.RosError(f"--{prefix}{removed.replace('_', '-')}: removed in xblick 0.6, where every program is "
+                               "a ROS 2 node; leave it out")
+    ros.check_environment()
     if clock is not None:
         from .topics import check_name
         check_name(clock.strip("/"))
     if node is not None:
         namespace, name = ros.split_node(node) if node.startswith("/") else ("/", ros.check_node_name(node))
-        return RosOptions(ros.domain_from(domain), name, bool(writable), namespace, False, clock)
+        return RosOptions(ros.domain_from(domain), name, bool(writable), namespace, False, clock, strict)
     program = prog or getattr(args, f"{key}ros_program", None) or program_name()
     if camera is None and isinstance(getattr(args, "camera", None), str):
         camera = args.camera
     default = default_ros_options(program, camera)
-    return dataclasses.replace(default, domain=ros.domain_from(domain), params_writable=bool(writable), clock=clock)
+    return dataclasses.replace(default, domain=ros.domain_from(domain), params_writable=bool(writable), clock=clock,
+                               strict_hash=strict)
 
 
 def open_from_args(args, prefix: str = "", prog: str | None = None, camera: str | None = None) -> Session:
     """The session of a script's options (``add_arguments``), declaring the program ``prog`` (default:
-    ``program_name()``, a node's console script) on the network (``open_session``), in ROS 2 as well unless
-    ``--no-ros`` or ``XBLICK_ROS=0`` (``ros_options_from_args``; ``camera``: the camera the program serves, for the
-    node's namespace, by default ``args.camera``). A peer that connects only to other PCs and listens on loopback
+    ``program_name()``, a node's console script) on the network (``open_session``), as a ROS 2 node
+    (``ros_options_from_args``; ``camera``: the camera the program serves, for the node's namespace, by default
+    ``args.camera``). A peer that connects only to other PCs and listens on loopback
     only (``across_pcs``) is said on stderr first, as ``<prog>: ...``. Only a notice: the session opens as given. A
     session that Zenoh cannot open (OpenError) ends the program with one line, ``<prog>: ...``, and exit code 1."""
     key = prefix.replace("-", "_")
@@ -366,14 +368,13 @@ def open_from_args(args, prefix: str = "", prog: str | None = None, camera: str 
     say_across_pcs(connect, listen, mode, config_file, prog, prefix)
     try:
         session = open_session(connect=connect, listen=listen, mode=mode, config_file=config_file, program=prog,
-                               ros_options=ros_options or False)
+                               ros_options=ros_options)
     except OpenError as error:
         raise SystemExit(f"{prog}: {error}") from None
-    if session.ros is not None:
-        session.ros.prog = prog
-        clock = f"; {session.ros.clock} on /clock" if session.ros.clock else ""
-        print(f"{prog}: in ROS 2 as node {session.ros.node.fully_qualified} on domain {session.ros.domain} "
-              f"(rmw_zenoh keys besides our own{clock}; --no-ros: none)", file=sys.stderr, flush=True)
+    session.ros.prog = prog
+    clock = f"; {session.ros.clock} also on /clock" if session.ros.clock else ""
+    print(f"{prog}: ROS 2 node {session.ros.node.fully_qualified} on domain {session.ros.domain}{clock}",
+          file=sys.stderr, flush=True)
     return session
 
 
@@ -598,8 +599,9 @@ def _field(record: dict, key: str, kind: type):
     return v if type(v) is kind else None
 
 
-def _parse_attachment(attachment) -> tuple[str, str, dict]:
-    """``(kind, problem, fields)`` of a query's or reply's attachment by the rules of command.hpp, never raising:
+def _parse_attachment(attachment, ros_head: bool = False) -> tuple[str, str, dict]:
+    """``(kind, problem, fields)`` of a query's or reply's attachment by the rules of command.hpp, never raising
+    (``ros_head``: a request or reply of a ROS service, our object after ROS's 33 bytes, spec 5.2):
     kind ``none`` (no attachment, or another program's: no bytes ``"xblick_command"``), ``invalid`` (problem says
     why) or ``ours``, with the known fields of their types (``version``, ``node``, ``deadline_ns``, ``zid``,
     ``clock_ns``, ``checked``; a field of another type is None). Unknown fields are ignored."""
@@ -607,6 +609,12 @@ def _parse_attachment(attachment) -> tuple[str, str, dict]:
         data = attachment.to_bytes() if attachment is not None else b""
     except Exception as error:  # noqa: BLE001 - no input may end a receiver
         return "invalid", f"its attachment cannot be read: {error}", {}
+    if ros_head:
+        from . import ros
+        try:
+            data = ros.decode_attachment(data).tail
+        except ros.RosError as error:
+            return "invalid", f"its attachment is no ROS attachment: {error}", {}
     if f'"{COMMAND_FIELD}"'.encode() not in data:
         return "none", "", {}
     what = f"its {COMMAND_FIELD} attachment "
@@ -692,7 +700,7 @@ class CommandQuery:
     ``answer_attachment(zid, checked)``; a refusal goes back with ``refuse``. ``checked``: what was checked
     (``CHECKS``), empty before ``check_deadline`` or without a target."""
 
-    def __init__(self, query: zenoh.Query, zid: str, what: str):
+    def __init__(self, query: zenoh.Query, zid: str, what: str, ros_head: bool = False):
         self.what, self.zid = what, zid
         self.checked: list[str] = []
         try:
@@ -700,7 +708,7 @@ class CommandQuery:
         except Exception as error:  # noqa: BLE001 - no input may end a receiver
             self.kind, self.problem, self.fields = "invalid", f"its attachment cannot be read: {error}", {}
             return
-        self.kind, self.problem, self.fields = _parse_attachment(attachment)
+        self.kind, self.problem, self.fields = _parse_attachment(attachment, ros_head)
 
     @property
     def node(self) -> str | None:
@@ -759,7 +767,7 @@ class CommandTarget:
         return deadline
 
 
-def target_of(sample, answered_ns: int) -> CommandTarget | None:
+def target_of(sample, answered_ns: int, ros_head: bool = False) -> CommandTarget | None:
     """The target of a command from the one answer of the read before it (``sample``, the reply's ok) and the time
     the read ended (``answered_ns``, ``command_clock_ns()`` once it returned). None when the answer carries no
     ``answer_attachment``: its receiver does not take part (whatever its version), and nothing new is sent. The node
@@ -767,7 +775,7 @@ def target_of(sample, answered_ns: int) -> CommandTarget | None:
     deadline on its clock comes out early by at most the read's round trip, late only by the clocks' rate difference
     (``CommandTarget.deadline_ns``). RuntimeError ("not sent") for an attachment it cannot read, of a version other
     than 1 among them: a receiver keeps answering version 1."""
-    kind, _, fields = _parse_attachment(sample.attachment)
+    kind, _, fields = _parse_attachment(sample.attachment, ros_head)
     if kind == "none":
         return None
     if (kind != "ours" or fields["version"] != COMMAND_VERSION or not fields["zid"] or fields["clock_ns"] is None
@@ -787,11 +795,11 @@ def one_node(session: zenoh.Session, selector: str, timeout: float, **get_option
     return target_of(sample, answered)
 
 
-def checked(sample, to: CommandTarget | None) -> bool:
+def checked(sample, to: CommandTarget | None, ros_head: bool = False) -> bool:
     """True when the answer ``sample`` to a command sent to ``to`` says that the node checked the node and the
     deadline before executing it (``answer_attachment``). False otherwise; a sender cannot know it in advance, nor
     after a command without an answer."""
-    kind, _, fields = _parse_attachment(sample.attachment)
+    kind, _, fields = _parse_attachment(sample.attachment, ros_head)
     return (to is not None and kind == "ours" and fields["version"] == COMMAND_VERSION and fields["zid"] == to.node
             and set(CHECKS) <= set(fields["checked"] or ()))
 
@@ -802,11 +810,12 @@ def _schema(reply) -> str:
 
 
 def ask_once(session: zenoh.Session, selector: str, timeout: float, to: CommandTarget | None = None,
-             **get_options) -> list:
+             ros_client=None, **get_options) -> list:
     """The replies to a command (a parameter set, a controller switch, a torque step, a recorder command): sent once
     to each queryable of ``selector``, after the session knows one. NotReached when none became known within
     ``timeout`` (nothing sent). The replies as they came, possibly none; ``command`` interprets them.
 
+    ``ros_client`` (ros.RosClient): a ROS service's request, its attachment ROS's 33 bytes and then our object.
     ``to`` (``one_node``): the node it is meant for. The query's attachment then names it and the deadline, ``timeout``
     from the moment it is sent (the time Zenoh ends the query), converted into the node's clock (``CommandTarget``).
     A receiver that checks (``CommandQuery``) and is not that node does not execute it, nor does that node once the
@@ -844,9 +853,14 @@ def ask_once(session: zenoh.Session, selector: str, timeout: float, to: CommandT
             time.sleep(0.01)
     finally:
         querier.undeclare()
+    tail = None
     if to is not None:  # taken last: the deadline is never later than the time Zenoh ends the query
-        get_options["attachment"] = json.dumps({COMMAND_FIELD: COMMAND_VERSION, "node": to.node,
-                                                "deadline_ns": to.deadline_ns(timeout)}, separators=(",", ":"))
+        tail = json.dumps({COMMAND_FIELD: COMMAND_VERSION, "node": to.node, "deadline_ns": to.deadline_ns(timeout)},
+                          separators=(",", ":")).encode()
+    if ros_client is not None:  # a ROS service's request: ROS's 33 bytes, then our object (spec 5.2.4)
+        get_options.update(ros_client.request_options(get_options.pop("payload", b""), tail))
+    elif tail is not None:
+        get_options["attachment"] = tail
     return replies(session, selector, timeout, **get_options)
 
 
@@ -862,7 +876,7 @@ def no_answer_text(selector: str, timeout: float, to: CommandTarget | None) -> s
 
 
 def command(session: zenoh.Session, selector: str, timeout: float, to: CommandTarget | None = None,
-            **get_options) -> list:
+            ros_client=None, **get_options) -> list:
     """A command sent with ``ask_once`` (``to``: the node it is meant for) and its answers checked: the successful
     replies (one or more), else NotReached (not sent), RuntimeError with the first error reply's text (an error reply
     other than Zenoh's own timeout and the refusals below), Expired (refused by its node: its deadline had passed, not
@@ -875,7 +889,7 @@ def command(session: zenoh.Session, selector: str, timeout: float, to: CommandTa
 
     A receiver replies and drops the query at once: one that keeps the query after its reply keeps it open until the
     timeout, and the "Timeout" reply that the session then adds looks like a second node."""
-    answers = ask_once(session, selector, timeout, to, **get_options)
+    answers = ask_once(session, selector, timeout, to, ros_client, **get_options)
     errors = [r for r in answers if r.err is not None and not timed_out(r)]
     plain = [r.err.payload.to_string() for r in errors if _schema(r) not in (EXPIRED, NOT_TARGET)]
     if plain:

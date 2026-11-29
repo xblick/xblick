@@ -6,7 +6,7 @@ names it by its program and its camera or node, not by the keys it declared.
     programs = declaration.query(session)             # zid -> Program, of every session that declares itself
 
 A session opened by ``session.open_session`` (and so by ``open_from_args``, every ``xblick`` command and every node
-on the library) declares at once, below ``xblick/sessions/<its zid>`` (``topics.SESSIONS``, protocol.hpp):
+on the library) declares at once, below ``xblick/<domain>/sessions/<its zid>`` (``topics.own``):
 
 * the liveliness token ``.../program`` while the session is open: a program appears and disappears at once (a killed
   one when its links close, which the kernel does for a killed process);
@@ -37,21 +37,23 @@ from . import _core, topics
 LANGUAGE = "python"
 SERVE_PERIOD_S = 0.02  # how often the declaration looks for queries: an answer waits at most this much longer
 JOIN_S = 2.0  # how long close() waits for the serving thread
-ALL = f"{topics.SESSIONS}/*/{topics.PROGRAM}"  # every program's key
+def all_key(domain: int) -> str:
+    """The key expression of every program's declaration on ``domain``."""
+    return topics.own(domain, f"{topics.SESSIONS}/*/{topics.PROGRAM}")
 
 
-def key(zid: str) -> str:
-    """``xblick/sessions/<zid>/program``: a session's declaration (token and queryable)."""
-    return f"{topics.SESSIONS}/{zid}/{topics.PROGRAM}"
+def key(zid: str, domain: int) -> str:
+    """``xblick/<domain>/sessions/<zid>/program``: a session's declaration (token and queryable)."""
+    return topics.own(domain, f"{topics.SESSIONS}/{zid}/{topics.PROGRAM}")
 
 
 def zid_of(key_expr: str) -> str | None:
-    """The zid of a declaration's key, None for another key."""
-    prefix, suffix = topics.SESSIONS + "/", "/" + topics.PROGRAM
-    if not (key_expr.startswith(prefix) and key_expr.endswith(suffix)):
+    """The zid of a declaration's key (of any domain), None for another key."""
+    parts = str(key_expr).split("/")
+    if (len(parts) != 5 or parts[0] != topics.OWN or not parts[1].isdigit() or parts[2] != topics.SESSIONS
+            or parts[4] != topics.PROGRAM or not parts[3]):
         return None
-    zid = key_expr[len(prefix):-len(suffix)]
-    return zid if zid and "/" not in zid else None
+    return parts[3]
 
 
 def command_line() -> list[str]:
@@ -102,9 +104,9 @@ class Declaration:
     """A session's declaration (the module's docstring): the token and the queryable on ``key(zid)``, the record
     (``record``) with ``names`` added by ``add_name``. ``close`` undeclares both (the session's close does too)."""
 
-    def __init__(self, session: zenoh.Session, program: str, version: str | None = None, names=()):
+    def __init__(self, session: zenoh.Session, program: str, version: str | None = None, names=(), *, domain: int):
         self.zid = str(session.info.zid())
-        self.key = key(self.zid)
+        self.key = key(self.zid, domain)
         self._lock = threading.Lock()
         self._record = {"zid": self.zid, **program_record(program, version)}
         self._payload = b""
@@ -237,7 +239,7 @@ def query(session: zenoh.Session, timeout: float = 0.5) -> tuple[dict[str, Progr
     from .session import replies
 
     programs, errors = {}, []
-    for reply in replies(session, ALL, timeout):
+    for reply in replies(session, all_key(topics.domain_of(session)), timeout):
         if reply.ok is None:
             continue
         key_expr = str(reply.ok.key_expr)
@@ -255,5 +257,5 @@ def alive(session: zenoh.Session, timeout: float = 0.5) -> set[str]:
     """The zids whose declaration token is alive."""
     from .session import replies
 
-    return {z for r in replies(session, ALL, timeout, liveliness=True) if r.ok is not None
+    return {z for r in replies(session, all_key(topics.domain_of(session)), timeout, liveliness=True) if r.ok is not None
             and (z := zid_of(str(r.ok.key_expr))) is not None}

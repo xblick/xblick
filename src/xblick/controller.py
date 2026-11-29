@@ -1,5 +1,7 @@
-"""A robot's controller over Durchblick (topics.py, protocol.hpp): what it is told on
-``<robot>/controller/<instance>/command`` and what it reports below ``<robot>/controller/<instance>``.
+"""A robot's controller over Durchblick (topics.py): what it is told on the command topic
+``/<robot>/controller/<instance>/command`` and what it reports on the topics below ``/<robot>/controller/<instance>``
+(its diagnostics on ROS's ``/diagnostics``, ``hardware_id`` the controller). A command reader is strict on the type
+hash and refuses a command without xblick's part of the attachment (ros.RosSubscriber, spec 9.9).
 
 The sides, each usable on its own: a client sends commands (CommandPublisher) and reads the state
 (ControllerSubscriber); a controller, or a simulation in its place, takes the commands (CommandSubscriber) and
@@ -46,7 +48,7 @@ from typing import Callable
 import numpy as np
 import zenoh
 
-from . import topics
+from . import ros, topics
 from .camera import CountedPublisher, cdr_encoding
 from .diagnostics import DiagnosticsPublisher
 from .msg import (DiagnosticArray, DiagnosticStatus, Float64MultiArray, Header, JointState, KeyValue,
@@ -151,7 +153,11 @@ class CommandSubscriber:
         self._last_ns = -1
         self._closed = False
         self._error: BaseException | None = None
-        self._subscriber = session.declare_subscriber(topics.controller_command(robot, controller), self._on_sample)
+        # a command topic: strict on the type hash, and a command without our part of the attachment is refused
+        # (ros.RosSubscriber, spec 9.9)
+        self._subscriber = ros.of(session).node.subscriber(topics.controller_command(robot, controller),
+                                                           RobotState.TYPE, self._on_sample,
+                                                           on_refused=self._refuse)
         self._thread = threading.Thread(target=self._run, name="xblick-commands", daemon=True)
         self._thread.start()
         close_at_exit(self, f"the command subscriber of {robot}/{controller}")  # its thread runs the callback
@@ -160,15 +166,17 @@ class CommandSubscriber:
         if self._error is not None:
             raise self._error
 
-    def _on_sample(self, sample: zenoh.Sample):
+    def _refuse(self, reason: str):
+        with self._lock:
+            self._queue.append(f"command: {reason}")
+            self._lock.notify_all()
+
+    def _on_sample(self, payload: bytes, sample):
         try:
-            if str(sample.encoding) != str(cdr_encoding(RobotState)):
-                item = f"command: {sample.encoding}, not {cdr_encoding(RobotState)}"
-            else:
-                command = command_of(RobotState.deserialize(sample.payload.to_bytes()))
-                item = command
-                if command.poses and not command.frame:
-                    item = "command: poses without their frame (multi_dof_joint_state.header.frame_id)"
+            command = command_of(RobotState.deserialize(payload))
+            item = command
+            if command.poses and not command.frame:
+                item = "command: poses without their frame (multi_dof_joint_state.header.frame_id)"
         except ValueError as error:
             item = f"command: {error}"
         with self._lock:
@@ -211,7 +219,17 @@ class CommandSubscriber:
             self._closed = True
             self._lock.notify_all()
         self._thread.join(timeout=2.0)
-        self._subscriber.undeclare()
+        self._subscriber.close()
+
+
+def _typed_reader(session, topic: str, message_type: type, callback: Callable, failed: Callable):
+    """A reader of ``topic`` that calls ``callback(message)``; ``failed(error)`` for one that does not decode."""
+    def take(payload: bytes, sample):
+        try:
+            callback(message_type.deserialize(payload))
+        except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
+            failed(error)
+    return ros.of(session).node.subscriber(topic, message_type.TYPE, take)
 
 
 def _status_array(name: str, hardware_id: str, values: dict) -> DiagnosticArray:
@@ -247,11 +265,11 @@ class ControllerPublisher:
                        index[f"{a.name}/reference_pose/x"], index[f"{a.name}/target_pose/x"],
                        index[f"{a.name}/commanded_wrench/fx"]) for a in arms]
         self._names = [j for a in arms for j in a.joints]
-        self._state = RobotStatePublisher(session, self.key)
+        self._state = RobotStatePublisher(session, self.key, tf_topic=topics.controller(robot, instance, topics.TF))
         self._hands = RobotStatePublisher(session, f"{self.key}/hands")
         self._records = CountedPublisher(session, topics.controller(robot, instance, topics.RECORD),
                                          cdr_encoding(Float64MultiArray))
-        self._diagnostics = DiagnosticsPublisher(session, self.key, "controller", instance)
+        self._diagnostics = DiagnosticsPublisher(session, self.key, "controller")  # hardware_id: <ctl>
         self._status = CountedPublisher(session, topics.controller(robot, instance, topics.STATUS),
                                         cdr_encoding(DiagnosticArray))
         self._instance = instance
@@ -329,40 +347,33 @@ class ControllerSubscriber:
                 time.sleep(0.2)
         self._on_records = on_records
         self._error: BaseException | None = None
-        self._records = session.declare_subscriber(topics.controller(robot, instance, topics.RECORD), self._on_sample)
+        self._records = _typed_reader(session, topics.controller(robot, instance, topics.RECORD), Float64MultiArray,
+                                      self._on_record, self._fail)
         self._hands = (RobotStateSubscriber(session, topics.joint_states(f"{self.key}/hands"), JointState,
                                             lambda m: on_hands(list(m.name), np.asarray(m.position)))
                        if on_hands is not None else None)
         self._on_diagnostics = on_diagnostics
-        self._diagnostics = (session.declare_subscriber(
-            topics.diagnostics(self.key), lambda s: self._on_diagnostic_array(s, "diagnostics", on_diagnostics))
+        hardware_id = self.key.lstrip("/")
+        # /diagnostics carries every program's; this controller's statuses name it in hardware_id (spec 9.7)
+        self._diagnostics = (_typed_reader(
+            session, topics.diagnostics(), DiagnosticArray,
+            lambda m: [on_diagnostics(st) for st in m.status if st.hardware_id == hardware_id], self._fail)
             if on_diagnostics is not None else None)
-        self._status = (session.declare_subscriber(
-            topics.controller(robot, instance, topics.STATUS),
-            lambda s: self._on_diagnostic_array(s, "status", on_status))
-            if on_status is not None else None)
+        self._status = (_typed_reader(session, topics.controller(robot, instance, topics.STATUS), DiagnosticArray,
+                                      lambda m: [on_status(st) for st in m.status], self._fail)
+                        if on_status is not None else None)
 
-    def _on_diagnostic_array(self, sample: zenoh.Sample, name: str, callback: Callable):
-        if self._error is not None:
-            return
-        try:
-            if str(sample.encoding) != str(cdr_encoding(DiagnosticArray)):
-                raise TypeError(f"{self.key}/{name}: {sample.encoding}, not {cdr_encoding(DiagnosticArray)}")
-            for status in DiagnosticArray.deserialize(sample.payload.to_bytes()).status:
-                callback(status)
-        except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
+    def _fail(self, error: BaseException):
+        if self._error is None:
             self._error = error
 
     def index(self, name: str) -> int:
         return self.fields.index(name)
 
-    def _on_sample(self, sample: zenoh.Sample):
+    def _on_record(self, m: Float64MultiArray):
         if self._error is not None:
             return
         try:
-            if str(sample.encoding) != str(cdr_encoding(Float64MultiArray)):
-                raise TypeError(f"{self.key}/record: {sample.encoding}, not {cdr_encoding(Float64MultiArray)}")
-            m = Float64MultiArray.deserialize(sample.payload.to_bytes())
             count, stride = (m.layout.dim[0].size, m.layout.dim[1].size) if len(m.layout.dim) == 2 else (0, 0)
             if stride != len(self.fields) or len(m.data) != count * stride:
                 raise ValueError(f"{self.key}/record: {count} x {stride} values, the fields name {len(self.fields)}")
@@ -377,12 +388,12 @@ class ControllerSubscriber:
             self._hands.check()
 
     def close(self):
-        self._records.undeclare()
+        self._records.close()
         if self._hands is not None:
             self._hands.close()
         for s in (self._diagnostics, self._status):
             if s is not None:
-                s.undeclare()
+                s.close()
 
 
 class JointPositionSubscriber:
@@ -400,19 +411,12 @@ class JointPositionSubscriber:
         self._measured = RobotStateSubscriber(session, topics.joint_states(self.key), JointState, on_measured)
         self._target = (RobotStateSubscriber(session, topics.joint_states(f"{self.key}/target"), JointState, on_target)
                         if on_target is not None else None)
-        self._status = (session.declare_subscriber(topics.controller(robot, instance, topics.STATUS),
-                                                   lambda s: self._on_status(s, on_status))
+        self._status = (_typed_reader(session, topics.controller(robot, instance, topics.STATUS), DiagnosticArray,
+                                      lambda m: [on_status(st) for st in m.status], self._fail)
                         if on_status is not None else None)
 
-    def _on_status(self, sample: zenoh.Sample, callback: Callable):
-        if self._error is not None:
-            return
-        try:
-            if str(sample.encoding) != str(cdr_encoding(DiagnosticArray)):
-                raise TypeError(f"{self.key}/status: {sample.encoding}, not {cdr_encoding(DiagnosticArray)}")
-            for status in DiagnosticArray.deserialize(sample.payload.to_bytes()).status:
-                callback(status)
-        except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
+    def _fail(self, error: BaseException):
+        if self._error is None:
             self._error = error
 
     def check(self):
@@ -427,4 +431,4 @@ class JointPositionSubscriber:
         if self._target is not None:
             self._target.close()
         if self._status is not None:
-            self._status.undeclare()
+            self._status.close()

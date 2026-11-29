@@ -32,7 +32,7 @@ import json
 import zenoh
 
 from . import topics
-from .camera import CountedPublisher, cdr_encoding
+from .camera import CountedPublisher, JsonPublisher, cdr_encoding
 from .msg import Clock, JointState, Message, Odometry, TFMessage, Time
 from .robot import RobotStatePublisher
 
@@ -91,9 +91,9 @@ class SimPublisher:
         def publisher(key: str, encoding, ros_tf: bool = False) -> CountedPublisher:
             return CountedPublisher(session, key, encoding, blocking=blocking, source=source, ros_tf=ros_tf)
 
-        self._bodies = publisher(topics.tf(world), cdr_encoding(TFMessage), ros_tf=True)  # in ROS 2: ROS's /tf
+        self._bodies = publisher(topics.tf(world), cdr_encoding(TFMessage), ros_tf=True)  # ROS's /tf
         self._clock = publisher(topics.clock(world), cdr_encoding(Clock))
-        self._events = publisher(topics.events(world), zenoh.Encoding.APPLICATION_JSON)
+        self._events = JsonPublisher(session, f"{self.world}/{topics.EVENTS}", blocking=blocking, source=source)
         self._command_joints = publisher(topics.command(robot, "joints"), cdr_encoding(JointState))
         self._command_tf = publisher(topics.command(robot, "tf"), cdr_encoding(TFMessage))
         self._rates = {name: Rate(control_hz) for name in ("joint_states", "clock", "command_joints", "command_tf")}
@@ -101,10 +101,11 @@ class SimPublisher:
 
     @property
     def keys(self) -> list[str]:
-        """The key expressions of everything it publishes (the wrenches as ``<robot>/wrench/*``): what to record."""
-        return [topics.joint_states(self.robot_name), topics.tf(self.robot_name), topics.odom(self.robot_name),
-                f"{self.robot_name}/{topics.WRENCH}/*", self._bodies.key, self._clock.key, self._events.key,
-                self._command_joints.key, self._command_tf.key]
+        """The topics and our keys (by their names below ``xblick/<domain>/``) of everything it publishes (the
+        wrenches as ``/<robot>/wrench/*``): what to record."""
+        return [topics.joint_states(self.robot_name), topics.tf(), topics.odom(self.robot_name),
+                f"/{self.robot_name}/{topics.WRENCH}/*", self._clock.topic, self._events.name,
+                self._command_joints.topic, self._command_tf.topic]
 
     def _due(self, name: str, message: Message) -> bool:
         return self._rates[name].due(_stamp_of(message))

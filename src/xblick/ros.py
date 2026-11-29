@@ -1,43 +1,34 @@
-"""ROS 2 on Zenoh: the keys, type names, type hashes, attachments, QoS strings and liveliness tokens of rmw_zenoh_cpp
-0.2.13 (ROS 2 Jazzy) and 0.10.6 or newer (ROS 2 Lyrical), so that every program takes part in ROS 2 as well (by
-default; ``--no-ros`` or ``XBLICK_ROS=0`` turn it off; docs/integrations/ros2.md). Durchblick's payloads are the
-CDR bytes ROS 2 writes already (protocol.md); ROS needs them on its own keys, with its own attachment, and announces
-every entity by a liveliness token.
+"""ROS 2 on Zenoh, the only wire format of xblick 0.6 (docs/project/one-wire-format-spec.md, "the spec"): the keys,
+type names, type hashes, attachments, QoS strings and liveliness tokens of rmw_zenoh_cpp 0.10.6 or newer (ROS 2
+Lyrical). Every program is one ROS node. Its payloads are CDR (protocol.md).
 
-* data key: ``<domain>/<topic without the leading />/<pkg>::msg::dds_::<Name>_/RIHS01_<type hash>``;
-  a service's key the same with the service's name and ``<pkg>::srv::dds_::<Name>_`` and the service type's hash;
-* attachment of every sample, service request and reply: int64 sequence number, int64 source timestamp (ns since
-  the epoch), the gid (one length byte 16, 16 bytes), zenoh-ext's serialization, 33 bytes; a ROS subscriber drops a
-  sample without it;
+* key of a topic: ``<domain>/<topic without the leading />/<pkg>::msg::dds_::<Name>_/RIHS01_<type hash>``; of a
+  service the same with the service's name, ``<pkg>::srv::dds_::<Name>_`` and the service type's hash (spec 3);
+* readers of a topic subscribe with ``*`` in place of the hash (``data_pattern``) and check the hash of each
+  sample (spec 12); services, clients and transient-local readers use the exact key;
+* attachment of every sample, request and reply: ROS's 33 bytes (int64 sequence number, int64 source time, a
+  length byte 16 and the gid), then on some samples our JSON object (``encode_attachment``, spec 5);
 * liveliness token of a node: ``@ros2_lv/<domain>/<zid>/<node id>/<node id>/NN/<enclave>/<namespace>/<node>``; of a
   publisher (MP), subscription (MS), service (SS), client (SC): ``@ros2_lv/<domain>/<zid>/<node id>/<entity
-  id>/<kind>/<enclave>/<namespace>/<node>/<topic>/<type>/RIHS01_<hash>/<qos>``, every ``/`` inside a name written
-  as ``%`` (``/`` alone: ``%``); Lyrical adds an optional 14th part ``backends:<name>:<meta>;...`` (below);
-* buffer types (Lyrical): a message type with a ``uint8[]`` field, its own or a nested type's (``BUFFER_FIELDS``),
-  goes from a Lyrical publisher to a volatile subscription only on ``<key>/_buf_cpu`` (a subscription whose token
-  says ``backends:cpu:``) and ``<key>/_buf/<subscription gid>`` (any other), never on the key itself while it knows
-  every subscription. Our volatile subscriptions of such a type say ``backends:cpu:`` and take ``<key>/_buf_cpu``
-  as well as the key; the bytes there are the same CDR with the same attachment. A publisher sends each message on
-  the key or on these keys, never on both. Jazzy reads the 14th part and ignores it; a Lyrical subscription reads the
-  key whatever the publisher's token says, so our publishers stay as they are;
-* a transient-local publisher (``/tf_static``) is a zenoh-ext AdvancedPublisher with a cache of ``depth`` samples
-  and publisher detection (and sample-miss detection with a sporadic heartbeat of 0.5 s when reliable); a
-  transient-local subscription an AdvancedSubscriber that asks late-detected publishers for their history;
-* a service is a queryable declared ``complete`` (a ROS client queries with target ALL_COMPLETE and reaches no other
-  queryable); its reply carries the request's sequence number and client gid with the reply's own timestamp.
+  id>/<kind>/<enclave>/<namespace>/<node>/<topic>/<type>/RIHS01_<hash>/<qos>[/<backends>]``, every ``/`` inside a
+  name written as ``%`` (spec 4);
+* buffer types (``BUFFER_FIELDS``: a ``uint8[]`` field of their own or of a type they use): a volatile topic of such
+  a type has the addresses ``K/_buf_cpu`` (the bytes), ``K/_buf_xblick_shm`` and ``K/_buf_xblick_cuda`` (our ring
+  notes) and ``K/_buf/<gid>`` (one stock reader with a backend). Our publishers never put on ``K`` itself (spec 6);
+* a transient-local publisher (``/tf_static``, a cloud's rays) is zenoh-ext's AdvancedPublisher with a cache of
+  ``depth`` samples, a transient-local reader an AdvancedSubscriber (spec 13.4);
+* a service is a queryable declared ``complete``; a client queries with target ALL_COMPLETE.
 
 The gid: rmw_zenoh derives an entity's gid from its token key with XXH3-128 (low 64 bits, then high 64 bits, little
-endian). ``gid`` does the same through ``_core.ros_gid`` (the C++ core's, cpp/include/xblick/ros_gid.hpp), so a
-sample's gid is the one of its entity in ROS's graph.
+endian). ``gid`` does the same through ``_core.ros_gid`` (cpp/include/xblick/ros_gid.hpp).
 
-Type hashes (RIHS01, REP 2011): ``TYPE_HASHES`` for every type Durchblick carries to ROS. All are ROS's own
-(``share/<pkg>/msg/<Name>.json`` of ROS 2 Jazzy, vision_msgs those of ros-jazzy-vision-msgs 4.1.1). ``message_hash`` and
-``service_hash`` are rosidl's algorithm, checked against every type of a ROS 2 Jazzy install by tests/test_ros.py.
+Type hashes (RIHS01, REP 2011): ``TYPE_HASHES``. ROS's types take ROS's hashes; our types (``xblick_msgs``) and the
+types of packages a base install lacks (``moveit_msgs``) take the hash of our definitions (``message_hash`` over
+msgdefs.py, ``service_hash``), checked by tests/test_ros.py.
 """
 
 from __future__ import annotations
 
-import collections
 import dataclasses
 import hashlib
 import itertools
@@ -55,13 +46,15 @@ import zenoh
 
 log = logging.getLogger("xblick")
 
-RMW_ZENOH = "0.2.13"           # the rmw_zenoh_cpp version this module follows (ROS 2 Jazzy)
+RMW_ZENOH = "0.10.8"           # the rmw_zenoh_cpp version this module follows (ROS 2 Lyrical; 0.10.6 or newer)
 ADMIN_SPACE = "@ros2_lv"       # the liveliness tokens' prefix
 DOMAIN_ENV = "ROS_DOMAIN_ID"   # ROS's variable for the domain id
 DEFAULT_DOMAIN = 0             # ROS's default domain id
+REMOVED_ENV = "XBLICK_ROS"     # 0.5's switch, removed in 0.6: a program that finds it set ends with one line
 GID_SIZE = 16
 _ATTACHMENT = struct.Struct(f"<qqB{GID_SIZE}s")  # seq, source timestamp, length byte, gid
 ATTACHMENT_SIZE = _ATTACHMENT.size              # 33
+TAIL_VERSION = 1   # "v" of our JSON object after the 33 bytes (spec 5.2: the attachment of 0.5, unchanged)
 HEARTBEAT_S = 0.5  # sample-miss detection of a reliable transient-local publisher (rmw_zenoh: 500 ms, sporadic)
 
 # rmw's QoS enums (rmw/types.h)
@@ -69,16 +62,25 @@ SYSTEM_DEFAULT, RELIABLE, BEST_EFFORT = 0, 1, 2
 TRANSIENT_LOCAL, VOLATILE = 1, 2
 KEEP_LAST, KEEP_ALL = 1, 2
 
-CPU_BACKENDS = "backends:cpu:"  # the 14th token part of a subscription that takes buffer types as plain CDR
-CPU_GROUP = "_buf_cpu"          # below a buffer type's key: what Lyrical's publishers send to such subscriptions
-# the 14th token part of a subscription that takes CUDA buffers (ros_cuda.GpuReceiver), as a stock one with
-# acceptable_buffer_backends "any" says it; Lyrical's publishers send to it on <key>/_buf/<its gid>
+# the addresses below a buffer type's key K (spec 6)
+KEY = ""                        # K itself: a full message; our publishers never put there
+CPU_GROUP = "_buf_cpu"          # K/_buf_cpu: the bytes, for every byte reader
+SHM_GROUP = "_buf_xblick_shm"   # K/_buf_xblick_shm: our host ring notes, for our host ring readers of every PC
+CUDA_GROUP = "_buf_xblick_cuda"  # K/_buf_xblick_cuda: our GPU ring notes
+BUFFER_GROUP = "_buf"           # K/_buf/<gid>: one stock reader with a backend
+ADDRESSES = (KEY, CPU_GROUP, SHM_GROUP, CUDA_GROUP)
+
+BACKENDS = "backends:"          # the start of a token's 14th part
+CPU_BACKENDS = "backends:cpu:"  # the 14th part of a reader of a buffer type that takes the bytes on K/_buf_cpu
+# the 14th part of a reader that takes NVIDIA's CUDA descriptors (ros_cuda.GpuReceiver), as a stock one with
+# acceptable_buffer_backends "any" says it; a stock publisher sends to it on K/_buf/<its gid>
 CUDA_BACKENDS = "backends:cuda:"
-BUFFER_GROUP = "_buf"
+XBLICK_BACKEND = "xblick"       # the backend that our publishers' tokens name, with their PC id as its metadata
 
 NODE, PUBLISHER, SUBSCRIPTION, SERVICE, CLIENT = "NN", "MP", "MS", "SS", "SC"
 KINDS = (NODE, PUBLISHER, SUBSCRIPTION, SERVICE, CLIENT)
 
+MAX_NAME = 247  # rmw's RMW_TOPIC_MAX_NAME_LENGTH (spec 2.2)
 _TOKEN_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TYPE_NAME = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)/(msg|srv)/([A-Za-z_][A-Za-z0-9_]*)$")
 
@@ -95,6 +97,9 @@ def check_ros_name(name: str, what: str = "topic") -> str:
     do not start with a digit, no empty token. RosError otherwise, saying why."""
     if not name.startswith("/") or name == "/":
         raise RosError(f"{what} {name!r} is no fully qualified ROS name (/a/b)")
+    if len(name) > MAX_NAME:
+        raise RosError(f"{what} {name[:60]!r}...: {len(name)} characters, ROS takes at most {MAX_NAME} "
+                       "(RMW_TOPIC_MAX_NAME_LENGTH)")
     for token in name[1:].split("/"):
         if not _TOKEN_NAME.match(token):
             raise RosError(f"{what} {name!r} is no ROS name: {token!r} is not letters, digits and _ (not starting "
@@ -144,32 +149,23 @@ def node_of(name: str) -> tuple[str, str]:
     return namespace_of(namespace), node_name_of(last)
 
 
-ENABLE_ENV = "XBLICK_ROS"  # 0: no part in ROS 2; 1 or unset: ROS 2 beside our own keys (the default)
+def check_environment():
+    """RosError when ``XBLICK_ROS`` is set: 0.5's switch is gone, every program of 0.6 is a ROS node."""
+    value = os.environ.get(REMOVED_ENV)
+    if value is not None:
+        raise RosError(f"{REMOVED_ENV}={value!r}: removed in xblick 0.6, where every program is a ROS 2 node; unset it")
 
 
-def enabled_by_environment() -> bool:
-    """False when ``XBLICK_ROS`` is 0, True when it is 1 or unset; RosError for any other value."""
-    value = os.environ.get(ENABLE_ENV)
-    if value is None or value == "1":
-        return True
-    if value == "0":
-        return False
-    raise RosError(f"{ENABLE_ENV}={value!r}: 0 (no part in ROS 2) or 1 (ROS 2 beside our own keys, the default)")
+NEEDS_SESSION = ("a session of session.open_session or session.open_from_args (a plain zenoh.open has no ROS node, "
+                 "which every publisher and reader of xblick 0.6 needs)")
 
 
-# what a reader of ROS's topics needs, said when it was opened without
-NEEDS_ROS = ("a session that takes part in ROS 2 (the default of open_session and every program; not one opened with "
-             "--no-ros, XBLICK_ROS=0 or ros_options=False, nor a plain zenoh.open)")
-
-
-def offered_topic(key: str) -> str | None:
-    """The ROS topic of one of our keys (``topic_of``), or None with one warning line for a key that is no ROS name
-    (``-`` in it): such a key stays ours only, the program goes on."""
-    try:
-        return topic_of(key)
-    except RosError as error:
-        log.warning(f"{key}: not offered to ROS ({error})")
-        return None
+def of(session) -> Ros:
+    """The ROS part (Ros) of a session of ours; RosError naming NEEDS_SESSION for another one."""
+    taking_part = getattr(session, "ros", None)
+    if taking_part is None:
+        raise RosError(f"this needs {NEEDS_SESSION}")
+    return taking_part
 
 
 def dds_type(type_name: str) -> str:
@@ -190,9 +186,49 @@ def type_of_dds(dds: str) -> str:
 
 
 def data_key(domain: int, name: str, type_name: str, type_hash: str) -> str:
-    """The Zenoh key of a topic or service (``name`` fully qualified)."""
+    """The Zenoh key of a topic or service (``name`` fully qualified, at most MAX_NAME characters; spec 3.1)."""
     check_ros_name(name)
     return f"{domain}/{name.strip('/')}/{dds_type(type_name)}/{type_hash}"
+
+
+def data_pattern(domain: int, name: str, type_name: str) -> str:
+    """The key expression of a topic with ``*`` in place of the hash: a reader's (spec 3.6)."""
+    return data_key(domain, name, type_name, "*")
+
+
+def address(key: str, group: str) -> str:
+    """The address ``group`` (KEY, CPU_GROUP, SHM_GROUP, CUDA_GROUP) below a key or key expression (spec 6)."""
+    return f"{key}/{group}" if group else key
+
+
+def cpu_group_key(key: str) -> str:
+    """``K/_buf_cpu``: the bytes of a buffer type, for every byte reader."""
+    return address(key, CPU_GROUP)
+
+
+def shm_group_key(key: str) -> str:
+    """``K/_buf_xblick_shm``: our host ring notes."""
+    return address(key, SHM_GROUP)
+
+
+def cuda_group_key(key: str) -> str:
+    """``K/_buf_xblick_cuda``: our GPU ring notes."""
+    return address(key, CUDA_GROUP)
+
+
+def buffer_key(key: str, gid_: bytes) -> str:
+    """``K/_buf/<gid>``: the private address of one stock reader with a backend (its gid, 32 hex digits)."""
+    return f"{key}/{BUFFER_GROUP}/{gid_.hex()}"
+
+
+def hash_of_key(key: str) -> str | None:
+    """The type hash in a sample's key: the chunk right after the only chunk with ``::`` (spec 12.2); None for a
+    key without one."""
+    parts = str(key).split("/")
+    for i, part in enumerate(parts[:-1]):
+        if "::" in part:
+            return parts[i + 1]
+    return None
 
 
 def mangle(name: str) -> str:
@@ -222,21 +258,61 @@ def domain_from(value) -> int:
 # ------------------------------------------------------------------------------------------------------ attachment
 
 
-def encode_attachment(seq: int, source_ns: int, gid: bytes) -> bytes:
-    """rmw_zenoh's attachment: zenoh-ext serializes int64, int64 and std::array<uint8_t, 16> (a length byte 16,
-    then the bytes)."""
+def encode_attachment(seq: int, source_ns: int, gid: bytes, tail: dict | bytes | None = None) -> bytes:
+    """The one function that writes every attachment (spec 5): ROS's 33 bytes (zenoh-ext serializes int64, int64 and
+    std::array<uint8_t, 16>: a length byte 16, then the bytes), then ``tail``, our JSON object (a dict, written as
+    compact JSON, or its bytes), when given."""
     if len(gid) != GID_SIZE:
         raise RosError(f"a gid has {GID_SIZE} bytes, not {len(gid)}")
-    return _ATTACHMENT.pack(seq, source_ns, GID_SIZE, bytes(gid))
+    head = _ATTACHMENT.pack(seq, source_ns, GID_SIZE, bytes(gid))
+    if tail is None:
+        return head
+    if isinstance(tail, dict):
+        tail = json.dumps(tail, separators=(",", ":")).encode()
+    return head + bytes(tail)
 
 
-def decode_attachment(data) -> tuple[int, int, bytes]:
-    """(sequence number, source timestamp ns, gid) of an rmw_zenoh attachment; RosError for anything else."""
+@dataclasses.dataclass(frozen=True)
+class Attachment:
+    """A decoded attachment: ROS's fields and the bytes after them (``tail``, empty for 33 bytes)."""
+
+    seq: int
+    source_ns: int
+    gid: bytes
+    tail: bytes = b""
+
+    def __iter__(self):  # (seq, source_ns, gid), as 0.5's decode_attachment returned
+        return iter((self.seq, self.source_ns, self.gid))
+
+    def tail_object(self) -> dict | None:
+        """The tail as a JSON object; None when it is empty or no JSON object."""
+        if not self.tail:
+            return None
+        try:
+            value = json.loads(self.tail)
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+
+def decode_attachment(data) -> Attachment:
+    """ROS's 33 bytes and the tail of an attachment; RosError when it is missing, shorter than 33 bytes or its byte 16
+    is not 16 (spec 5.3.1, 5.3.2: such a sample is dropped)."""
     data = bytes(data) if data is not None else b""
-    if len(data) != ATTACHMENT_SIZE or data[16] != GID_SIZE:
-        raise RosError(f"no rmw_zenoh attachment ({len(data)} bytes; {ATTACHMENT_SIZE} expected, length byte 16)")
-    seq, stamp, _, gid = _ATTACHMENT.unpack(data)
-    return seq, stamp, gid
+    if len(data) < ATTACHMENT_SIZE or data[16] != GID_SIZE:
+        raise RosError(f"no rmw_zenoh attachment ({len(data)} bytes; at least {ATTACHMENT_SIZE} expected, length "
+                       "byte 16)")
+    seq, stamp, _, gid_ = _ATTACHMENT.unpack_from(data)
+    return Attachment(seq, stamp, gid_, data[ATTACHMENT_SIZE:])
+
+
+def frame_meta(attachment: Attachment) -> dict | None:
+    """Our fields of a topic's sample (spec 5.3.3 to 5.3.5): {} for 33 bytes, the object for a tail that is a JSON
+    object with ``v`` TAIL_VERSION, None for any other tail (the sample is kept, as 33 bytes; the caller says it)."""
+    if not attachment.tail:
+        return {}
+    value = attachment.tail_object()
+    return value if value is not None and value.get("v") == TAIL_VERSION else None
 
 
 def gid(token_key: str) -> bytes:
@@ -321,6 +397,17 @@ class Token:
     qos: Qos | None = None
     backends: str | None = None   # the optional 14th part (rmw_zenoh 0.10.5 and later), ``backends:...``
 
+    @property
+    def backend_map(self) -> dict[str, str] | None:
+        """The 14th part's backends, name -> metadata, unescaped (``parse_backends``); None without the part."""
+        return None if self.backends is None else parse_backends(self.backends)
+
+    @property
+    def pc(self) -> str | None:
+        """The PC id that a publisher of ours names as its ``xblick`` backend; None for any other token."""
+        backends = self.backend_map
+        return None if backends is None else backends.get(XBLICK_BACKEND)
+
     def key(self) -> str:
         parts = [ADMIN_SPACE, str(self.domain), self.zid, self.node_id, self.entity_id, self.kind, mangle(self.enclave),
                  mangle(self.namespace), mangle(self.node)]
@@ -351,17 +438,68 @@ def parse_token(key: str) -> Token:
         return Token(*base)
     if len(parts) not in (13, 14):
         raise RosError(f"{key!r}: an entity's token has 13 parts, or 14 with backends")
-    if len(parts) == 14 and not parts[13].startswith("backends:"):
-        raise RosError(f"{key!r}: an entity's 14th token part starts with 'backends:'")
+    if len(parts) == 14:
+        parse_backends(parts[13], key)
     return Token(*base, demangle(parts[9]), type_of_dds(parts[10]), parts[11], Qos.parse(parts[12]),
                  parts[13] if len(parts) == 14 else None)
 
 
+_ESCAPES = (("%", "%25"), (";", "%3B"), (":", "%3A"), ("/", "%2F"))  # rmw_zenoh's, % first (spec 4.8)
+
+
+def escape_backend_field(text: str) -> str:
+    """A backend's name or metadata as a token's 14th part writes it (spec 4.8)."""
+    for raw, escaped in _ESCAPES:
+        text = text.replace(raw, escaped)
+    return text
+
+
+def unescape_backend_field(text: str) -> str:
+    for raw, escaped in reversed(_ESCAPES):
+        text = text.replace(escaped, raw)
+    return text
+
+
+def backends_part(backends: dict[str, str]) -> str:
+    """The 14th part of a token: ``backends:`` and the ``<name>:<metadata>`` pairs sorted by name, joined by ``;``."""
+    return BACKENDS + ";".join(f"{escape_backend_field(n)}:{escape_backend_field(m)}"
+                               for n, m in sorted(backends.items()))
+
+
+def parse_backends(part: str, key: str | None = None) -> dict[str, str]:
+    """name -> metadata of a 14th part; RosError for one rmw_zenoh would not read."""
+    where = key if key is not None else part
+    if not part.startswith(BACKENDS):
+        raise RosError(f"{where!r}: an entity's 14th token part starts with {BACKENDS!r}")
+    found = {}
+    for pair in filter(None, part[len(BACKENDS):].split(";")):
+        name, sep, meta = pair.partition(":")
+        if not sep or not name:
+            raise RosError(f"{where!r}: backend {pair!r} is no <name>:<metadata> pair")
+        found[unescape_backend_field(name)] = unescape_backend_field(meta)
+    return found
+
+
+def publisher_backends(pc_id: str) -> str:
+    """The 14th part of every publisher of ours of a buffer type: ``backends:cpu:;xblick:<PC id>`` (spec 6.1.5). The
+    one place that writes it."""
+    return backends_part({"cpu": "", XBLICK_BACKEND: pc_id})
+
+
 # ------------------------------------------------------------------------------------------- type hashes (RIHS01)
 
-# from ROS 2 Jazzy's share/<package>/<msg|srv>/<Name>.json, vision_msgs from ros-jazzy-vision-msgs 4.1.1 (not part of
-# a base install); tests/test_ros.py checks them against an install and against message_hash over msgdefs.py
+# ROS's types: from ROS 2 Jazzy's share/<package>/<msg|srv>/<Name>.json (a Lyrical install has the same for the types
+# tests/test_ros_lyrical.py compares), vision_msgs from ros-jazzy-vision-msgs 4.1.1 (not part of a base install).
+# xblick_msgs, moveit_msgs and controller_manager_msgs: message_hash and service_hash over our definitions
+# (msgdefs.py; spec 8). tests/test_ros.py checks every value.
 TYPE_HASHES = {
+    "controller_manager_msgs/srv/ListControllers":
+        "RIHS01_4f8e36bb1fa5afdeba45c2d56ae6a2097b1493a253f961dd6290c085033bd189",
+    "controller_manager_msgs/srv/SwitchController":
+        "RIHS01_d4ad10aa5da7808bc522d55d4123d8ef79de73d049d165639d7663ac37cc9895",
+    "controller_manager_msgs/srv/UnloadController":
+        "RIHS01_4055728e84c041348648d7f808c6681562000e3a9ce9fbb42c3350df25773f16",
+    "moveit_msgs/msg/RobotState": "RIHS01_7c516dc15713e545cb2836c5ca745fbdcfcc10de4855a41c83e6b4bf1afc3f83",
     "builtin_interfaces/msg/Time": "RIHS01_b106235e25a4c5ed35098aa0a61a3ee9c9b18d197f398b0e4206cea9acf9c197",
     "diagnostic_msgs/msg/DiagnosticArray": "RIHS01_5a8a36efb05fb25070fa0fb3810290c0e6cd4862b54a8fb975a1ee8dc55a333e",
     "geometry_msgs/msg/WrenchStamped": "RIHS01_8dc3deaf06b2ab281f9f9a742a8961c328ca7cec16e3fd6586d3a5c83fa78f77",
@@ -387,13 +525,24 @@ TYPE_HASHES = {
     "vision_msgs/msg/Classification": "RIHS01_f74db28d0eaef3afb78f48bf2161cd709a1383a0309d3454383b25be11345143",
     "vision_msgs/msg/Detection2DArray": "RIHS01_214274120007f4a683866481336b70310268cfa107aebe9d594a6acf75bda968",
     "vision_msgs/msg/Detection3DArray": "RIHS01_793f5eab9595ac1c0da07873cc859db42eae51f0ee76056db8562515d830e018",
+    "xblick_msgs/msg/CompressedPointCloud2": "RIHS01_4bf028eda97b77d5ecfa61321c5552fb02a6eb3bcf1845998d9227c5748007b1",
+    "xblick_msgs/msg/CudaImage": "RIHS01_f3bb3377002180bbe17396199728a4cf519b140ce721067c35b0f8b1c69563f6",
+    "xblick_msgs/msg/CudaPointCloud2": "RIHS01_93413df7997edec69a7b4c292ca88af30e38381f9fb30cfb5e887e59c2b78654",
+    "xblick_msgs/msg/Rays": "RIHS01_fb27c0a96089442b3cf85289402b194a7a3bd300800eca6ba0be0c8dcf904ddb",
+    "xblick_msgs/msg/ShmImage": "RIHS01_1bb0d18e6867c519bba51bbdcb6c37aa98b4b73d8040e2cf95e30fa315796b1e",
+    "xblick_msgs/msg/ShmPointCloud2": "RIHS01_7416bea9a82942ee441c5bd24374104387c2ba9e85ac11cd69d567b934677ba2",
+    "xblick_msgs/srv/CreateController": "RIHS01_a35cb2f8fc1e2892a653c74e83be36d9995ff9cc54adba79c87271f518cfbd27",
+    "xblick_msgs/srv/GetConfigFile": "RIHS01_f72d342dc0d297c924ad249fc0dee0315aab43b39c09ef0fd91cf626e9a8eb7e",
+    "xblick_msgs/srv/GetControllerConfig": "RIHS01_5e93a401067be8f1b67f6bffaba5189d62a727933f619978e2973ea3e3bbf8f1",
+    "xblick_msgs/srv/TorqueStep": "RIHS01_bec2df1879558c3293f3c801ee3a4b743a51e70f408a9daa9045092616248908",
 }
 
 
-# Every message type of TYPE_HASHES: True when ROS 2 Lyrical's typesupport says it has Buffer fields (rosidl
-# has_buffer_fields_<pkg>__msg__<Name>(): an unbounded uint8[] field of its own or of a type it uses), asked of a
-# Lyrical install (rmw_zenoh_cpp 0.10.6, vision_msgs 4.2.0); tests/test_ros.py checks that every message type is here
+# Every message type of TYPE_HASHES: True when it has Buffer fields (rosidl has_buffer_fields_<pkg>__msg__<Name>(): an
+# unbounded uint8[] field of its own or of a type it uses). ROS's: asked of a Lyrical install (rmw_zenoh_cpp 0.10.6,
+# vision_msgs 4.2.0); ours by the same rule (spec 6.1). tests/test_ros.py checks every message type over msgdefs.py
 BUFFER_FIELDS = {
+    "moveit_msgs/msg/RobotState": False,
     "builtin_interfaces/msg/Time": False,
     "diagnostic_msgs/msg/DiagnosticArray": False,
     "geometry_msgs/msg/WrenchStamped": False,
@@ -412,28 +561,34 @@ BUFFER_FIELDS = {
     "vision_msgs/msg/Classification": False,
     "vision_msgs/msg/Detection2DArray": False,
     "vision_msgs/msg/Detection3DArray": False,
+    "xblick_msgs/msg/CompressedPointCloud2": True,
+    "xblick_msgs/msg/CudaImage": False,
+    "xblick_msgs/msg/CudaPointCloud2": False,
+    "xblick_msgs/msg/Rays": True,
+    "xblick_msgs/msg/ShmImage": False,
+    "xblick_msgs/msg/ShmPointCloud2": False,
 }
 
 
-def backends_of(kind: str, type_name: str, qos: Qos) -> str | None:
-    """The 14th token part of an entity of ours: ``CPU_BACKENDS`` for a subscription of a buffer type that is not
-    transient local (rmw_zenoh uses no buffer keys for transient local), else None. RosError for a subscription's
-    message type of unknown buffer status (not in ``BUFFER_FIELDS``)."""
-    if kind != SUBSCRIPTION:
-        return None
+def is_buffer(type_name: str, qos: Qos) -> bool:
+    """True for a volatile entity of a buffer type: it has the addresses of spec 6. RosError for a message type of
+    unknown buffer status (not in ``BUFFER_FIELDS``)."""
     if type_name not in BUFFER_FIELDS:
-        raise RosError(f"{type_name}: not known whether ROS 2 Lyrical sends it on buffer keys (ros.BUFFER_FIELDS)")
-    return CPU_BACKENDS if BUFFER_FIELDS[type_name] and qos.durability != TRANSIENT_LOCAL else None
+        raise RosError(f"{type_name}: not known whether it is a buffer type (ros.BUFFER_FIELDS)")
+    return BUFFER_FIELDS[type_name] and qos.durability != TRANSIENT_LOCAL
 
 
-def cpu_group_key(key: str) -> str:
-    """The key on which Lyrical's publishers send a buffer type to ``backends:cpu:`` subscriptions."""
-    return f"{key}/{CPU_GROUP}"
-
-
-def buffer_key(key: str, gid: bytes) -> str:
-    """The key on which Lyrical's publishers send a buffer type to one other buffer-aware subscription (its gid)."""
-    return f"{key}/{BUFFER_GROUP}/{gid.hex()}"
+def backends_of(kind: str, type_name: str, qos: Qos, pc_id: str | None = None) -> str | None:
+    """The 14th token part of an entity of ours (spec 6): ``publisher_backends(pc_id)`` for a publisher of a buffer
+    type, exactly ``CPU_BACKENDS`` for a subscription of one (ring readers too: a reader token of ours never names
+    ``xblick``), None for a transient-local entity, another type, a service or a client."""
+    if kind not in (PUBLISHER, SUBSCRIPTION) or not is_buffer(type_name, qos):
+        return None
+    if kind == SUBSCRIPTION:
+        return CPU_BACKENDS
+    if not pc_id:
+        raise RosError(f"{type_name}: a publisher of a buffer type names its PC id in its token")
+    return publisher_backends(pc_id)
 
 
 def hash_of(type_name: str) -> str:
@@ -441,7 +596,7 @@ def hash_of(type_name: str) -> str:
     try:
         return TYPE_HASHES[type_name]
     except KeyError:
-        raise RosError(f"{type_name}: no ROS 2 type hash known for it, so it is not offered to ROS") from None
+        raise RosError(f"{type_name}: no type hash known for it (ros.TYPE_HASHES)") from None
 
 
 # rosidl's type ids (type_description_interfaces/msg/FieldType.msg); a .msg's char is uint8, byte is octet
@@ -702,7 +857,7 @@ class Graph:
         self._listeners: list[Callable] = []
         self._xblick: set[str] = set()  # the zids that declared a program of ours
         raw = _raw(ros_.session)
-        self._declarations = raw.liveliness().declare_subscriber(declaration.ALL, history=True)
+        self._declarations = raw.liveliness().declare_subscriber(declaration.all_key(ros_.domain), history=True)
         self._publishers = raw.liveliness().declare_subscriber(publisher_pattern(ros_.domain), history=True)
         # the declarations there now, asked after both subscribers exist: the publishers' tokens are held until it
         # has its replies (the class's docstring)
@@ -719,7 +874,7 @@ class Graph:
         from . import declaration
         from .session import replies
         try:
-            self._history = [str(r.ok.key_expr) for r in replies(raw, declaration.ALL, HISTORY_TIMEOUT_S,
+            self._history = [str(r.ok.key_expr) for r in replies(raw, declaration.all_key(self._ros.domain), HISTORY_TIMEOUT_S,
                                                                  liveliness=True) if r.ok is not None]
         except zenoh.ZError:  # closed with its session
             self._history = []
@@ -813,48 +968,6 @@ def subscription_pattern(domain: int) -> str:
     return "/".join([ADMIN_SPACE, str(domain), "*", "*", "*", SUBSCRIPTION, "**"])
 
 
-class Readers:
-    """The ROS subscriptions on a session's domain, as a liveliness subscriber with history keeps their tokens (made
-    at the first ``RosPublisher.matched``, ``Ros.readers``, closed with the session's part in ROS): ``reads(topic,
-    type_name)``, whether one of them reads the topic in that type. Every ROS subscription has such a token (rmw_zenoh
-    declares it with its subscriber, ours too, this session's own as well), a Zenoh subscriber on ``**`` (a storage,
-    ``z_sub``, a traffic meter) has none: a publisher sends its ROS form for ROS's subscribers only. Polled as
-    _Polled (one thread)."""
-
-    def __init__(self, ros_: Ros):
-        self._lock = threading.Lock()
-        self._tokens: dict[str, tuple[str, str]] = {}  # key -> (topic, type)
-        self._count: collections.Counter = collections.Counter()  # (topic, type) -> its tokens
-        self._polled = _Polled(_raw(ros_.session).liveliness().declare_subscriber(
-            subscription_pattern(ros_.domain), history=True), self._seen, f"ros readers {ros_.domain}")
-
-    def _seen(self, sample):
-        key = str(sample.key_expr)
-        if sample.kind == zenoh.SampleKind.PUT:
-            try:
-                token = parse_token(key)
-            except RosError:
-                return
-            read = (token.topic, token.type_name)
-        with self._lock:
-            if sample.kind != zenoh.SampleKind.PUT:
-                read = self._tokens.pop(key, None)
-                if read is not None:
-                    self._count[read] -= 1
-                    if not self._count[read]:
-                        del self._count[read]
-            elif key not in self._tokens:
-                self._tokens[key] = read
-                self._count[read] += 1
-
-    def reads(self, topic: str, type_name: str) -> bool:
-        with self._lock:
-            return (topic, type_name) in self._count
-
-    def close(self):
-        self._polled.undeclare()
-
-
 def _below(topic: str, prefix: str) -> bool:
     """``topic`` is ``/<prefix>`` or below it (every topic for an empty prefix)."""
     below = "/" + prefix.strip("/") if prefix.strip("/") else ""
@@ -863,8 +976,8 @@ def _below(topic: str, prefix: str) -> bool:
 
 def camera_topics(graph: Graph, prefix: str = "") -> list[tuple[str, str, list[str]]]:
     """(topic, its types' names, its publishers' nodes) of the ROS topics of image, compressed image, point cloud and
-    camera info types (CAMERA_TYPES) below ``prefix``, sorted, as ``graph`` knows them now. Only ROS's own publishers:
-    the ROS copies of the streams our programs publish (Graph.by_xblick) are the streams of ours."""
+    camera info types (CAMERA_TYPES) below ``prefix``, sorted, as ``graph`` knows them now. Only stock publishers: a
+    program of ours (Graph.by_xblick) publishes streams, which find_streams lists by their info records."""
     found: dict[str, tuple[set, set]] = {}
     for token in graph.publishers():
         if token.type_name not in CAMERA_TYPES or graph.by_xblick(token.zid) or not _below(token.topic, prefix):
@@ -894,9 +1007,10 @@ def camera_streams(graph: Graph, prefix: str = "") -> dict[str, list[str]]:
     return {"images": sorted(images), "clouds": sorted(clouds)}
 
 
+TF_TOPIC = "/tf"  # ROS's global transforms
 CLOCK_TOPIC = "/clock"  # ROS's global clock, which a node with use_sim_time reads
 TF_STATIC_TOPIC = "/tf_static"  # ROS's global static transforms (tf2's static broadcaster and listener)
-CLOCK_WAIT_S = 1.0  # --ros-clock: a program that has made no publisher of its clock key by then is told (C++ too)
+CLOCK_WAIT_S = 1.0  # --ros-clock: a program that has made no publisher of its clock topic by then is told (C++ too)
 TF_TOLERANCE = 1e-6     # m and quaternion units: two static transforms of one frame that differ less are the same
 
 
@@ -918,26 +1032,32 @@ def _static_differs(a: tuple, b: tuple) -> str:
 
 
 class Ros:
-    """A session's part in ROS 2 (every program's by default): ``domain``, and the nodes it shows ROS: its own
+    """A session's part in ROS 2 (every session's): ``domain``, and the nodes it shows ROS: its own
     ``node``, made at the start, which carries its publishers, subscribers and its first parameters' services
     (``parameters_node``; until then six services without parameters, Parameters.none_on), and those ``add_node``
     adds (further parameters of one program). Entity ids count up per
     session, as rmw_zenoh's per context. ``params_writable`` (``--ros-params-writable``): ROS clients may set the
     parameters of this session's nodes; by default the ROS parameter services answer reads only and refuse sets.
     ``follow_parameters``: the node's name is a default, and the program's first parameters give it theirs.
-    ``clock`` (``--ros-clock``): the key of ours that goes to ROS's ``/clock`` (``mirror``).
+    ``clock`` (``--ros-clock``): a clock topic of ours (``/<world>/clock``) that also goes to ROS's ``/clock``
+    (RosNode.publisher makes the second publisher). ``strict_hash`` (``--strict-hash``): every reader of the session
+    stops at a sample of another type hash (spec 12.7). ``pc_id``: this PC's id (``_core.host_id``), in the tokens
+    of its publishers of buffer types.
 
     Another node of the node's fully qualified name in ROS's graph (at the start or later) is said in one warning
     line, as ROS's tools only warn. A static transform of ours whose frame another program sends on ``/tf_static``
     with another parent or transform is said in one error line (``check_tf``)."""
 
     def __init__(self, session, domain: int, node: str, namespace: str = "/", params_writable: bool = False,
-                 follow_parameters: bool = False, clock: str | None = None):
+                 follow_parameters: bool = False, clock: str | None = None, strict_hash: bool = False):
+        from . import _core
         self.session = session
+        self.strict_hash = strict_hash
+        self.pc_id = _core.host_id()
         self.domain = domain
         self.params_writable = params_writable
         self.follow_parameters = follow_parameters
-        self.clock = clock.strip("/") if clock else None
+        self.clock = "/" + clock.strip("/") if clock else None
         self.prog: str | None = None  # set by session.open_from_args: a rename of the node is said as "<prog>: ..."
         self.zid = str(_raw(session).info.zid())
         self._ids = itertools.count()
@@ -956,7 +1076,6 @@ class Ros:
         self._no_parameters = None
         self._closed = False
         self._graph: Graph | None = None
-        self._readers: Readers | None = None
         self._clock_published = False
         self._clock_check = None
         self.node = self.add_node(node, namespace)
@@ -1051,12 +1170,12 @@ class Ros:
 
     def _check_clock(self):
         """``--ros-clock``: one warning line when the program has made no publisher of the clock key within
-        CLOCK_WAIT_S (``mirror`` notes it). A warning, not an error: a program may make it later (a simulation that
+        CLOCK_WAIT_S (RosNode.publisher notes it). A warning, not an error: a program may make it later (a simulation that
         loads its scene first), and ROS nodes with use_sim_time wait for /clock meanwhile."""
         if not self._clock_published and not self._closed:
-            log.warning(f"--ros-clock {self.clock}: this program has published no {self.clock} within "
+            log.warning(f"--ros-clock {self.clock}: this program has made no publisher of {self.clock} within "
                         f"{CLOCK_WAIT_S:g} s, so ROS's /clock stays empty until it does (ROS nodes with use_sim_time "
-                        "wait for it); check the key")
+                        "wait for it); check the topic")
 
     @property
     def graph(self) -> Graph:
@@ -1067,30 +1186,18 @@ class Ros:
                 self._graph = Graph(self)
             return self._graph
 
-    @property
-    def readers(self) -> Readers:
-        """ROS's subscriptions on the domain (Readers), made at the first use: a program that offers nothing to ROS
-        keeps none."""
-        with self._lock:
-            if self._closed:
-                raise RosError("the session's part in ROS 2 is closed")
-            if self._readers is None:
-                self._readers = Readers(self)
-            return self._readers
-
     def close(self):
-        """Closes every part (the graph, the readers, the services without parameters, the duplicate watch, the nodes), each also
+        """Closes every part (the graph, the services without parameters, the duplicate watch, the nodes), each also
         when one before it raised (their threads stop); the first error is raised after the last part."""
         if self._clock_check is not None:
             self._clock_check.cancel()
         with self._lock:
             self._closed = True
             graph, self._graph = self._graph, None
-            readers, self._readers = self._readers, None
             no_parameters, self._no_parameters = self._no_parameters, None
             duplicates, self._duplicates = self._duplicates, None
             nodes, self._nodes = self._nodes, []
-        steps = ([graph.close] if graph is not None else []) + ([readers.close] if readers is not None else []) \
+        steps = ([graph.close] if graph is not None else []) \
             + ([no_parameters.close] if no_parameters is not None else []) \
             + ([duplicates.undeclare] if duplicates is not None else []) + [node.close for node in nodes]
         first = None
@@ -1113,10 +1220,10 @@ class Ros:
         self._static_reader = self.node.subscriber("/tf_static", TFMessage.TYPE, self._on_static, TF_STATIC_READ_QOS,
                                                    daemon=True)
 
-    def _on_static(self, payload: bytes, seq, stamp, publisher: bytes):
+    def _on_static(self, payload: bytes, sample: Sample):
         from .msg import TFMessage
         with self._lock:
-            if publisher in self._own_gids:
+            if sample.gid in self._own_gids:
                 return
         for t in TFMessage.deserialize(payload).transforms:
             theirs = _static_of(t)
@@ -1166,57 +1273,20 @@ class Ros:
             self._read_static()
 
 
-def commanding(key: str) -> bool:
-    """True for a key that carries what a robot is told: a part ``command`` (a controller's
-    ``<robot>/controller/<instance>/command``, a simulated robot's ``<robot>/command/joints`` and ``command/tf``).
-    Such a key is never offered to ROS, whatever its type: a ROS driver could take its targets."""
+def commanding(name: str) -> bool:
+    """True for a command topic (spec 9.9, 12.8): a part ``command`` (a controller's
+    ``/<robot>/controller/<instance>/command``, a robot's ``/<robot>/command/joints`` and ``command/tf``). Its readers
+    are always strict on the type hash, and they refuse a sample without our part of the attachment
+    (``accepts_plain_command``)."""
     from .topics import COMMAND
-    return COMMAND in str(key).strip("/").split("/")
+    return COMMAND in str(name).strip("/").split("/")
 
 
-def mirror(session, key: str, encoding, topic: str | None = None, qos: Qos = STREAM_QOS) -> RosPublisher | None:
-    """The ROS publisher that mirrors one of our keys when ``session`` takes part in ROS (the default), else None.
-    ``encoding``: the key's Zenoh encoding (``application/cdr;<ROS type>``); ``topic``: ROS's topic, by default the
-    key's (``topic_of``), ``/clock`` for the session's clock key (``--ros-clock``; RosError when its type is not
-    rosgraph_msgs/msg/Clock). A command key (``commanding``), a key whose type ROS has no hash for (Durchblick's own
-    types, JSON, moveit_msgs) and a key that is no ROS name (``-`` in it) are not offered: one warning line, None."""
-    taking_part = getattr(session, "ros", None)
-    if taking_part is None:
-        return None
-    if commanding(key):
-        log.warning(f"{key}: not offered to ROS (a command key: what a robot is told never goes to ROS)")
-        return None
-    schema = str(encoding).partition(";")
-    type_name = schema[2] if schema[0] == "application/cdr" else ""
-    if taking_part.clock is not None and str(key).strip("/") == taking_part.clock:
-        if type_name != "rosgraph_msgs/msg/Clock":
-            raise RosError(f"--ros-clock {key}: its type is {type_name or str(encoding)}, not rosgraph_msgs/msg/Clock")
-        topic = CLOCK_TOPIC
-        taking_part._clock_published = True
-    if not type_name or "@" in type_name or type_name not in TYPE_HASHES:
-        log.warning(f"{key}: not offered to ROS ({type_name or str(encoding)} has no ROS type hash here)")
-        return None
-    topic = topic or offered_topic(key)
-    if topic is None:
-        return None
-    return taking_part.node.publisher(topic, type_name, qos)
-
-
-def mirror_tf(session, static: bool = False, key: str = "") -> RosPublisher | None:
-    """The publisher on ROS's global ``/tf`` (``/tf_static`` with ``static``, transient local) when ``session`` takes
-    part in ROS, else None; None too for a command key (``commanding``, one warning line). Its ``put`` checks the
-    frames for a second parent and, static, for other programs' transforms of the same frames (``Ros.check_tf``)."""
-    taking_part = getattr(session, "ros", None)
-    if taking_part is None:
-        return None
-    if commanding(key):
-        log.warning(f"{key}: not offered to ROS (a command key: what a robot is told never goes to ROS)")
-        return None
-    from .msg import TFMessage
-    publisher = taking_part.node.publisher("/tf_static" if static else "/tf", TFMessage.TYPE,
-                                           TF_STATIC_QOS if static else TF_QOS)
-    publisher.check = lambda payload: taking_part.check_tf(payload, static)
-    return publisher
+def accepts_plain_command() -> bool:
+    """Whether a command (a sample of a command topic, a request of a command service) without our part of the
+    attachment is taken. The one place of this rule: False in 0.6, such a command is refused with one line (spec
+    9.9.3). An option to accept them is issue #52 (github.com/xblick/xblick/issues/52)."""
+    return False
 
 
 class RosNode:
@@ -1254,7 +1324,7 @@ class RosNode:
 
     def entity_token(self, kind: str, name: str, type_name: str, qos: Qos, backends: str | None = None) -> Token:
         """An entity's token; ``backends``: its 14th part in place of ``backends_of``'s."""
-        default = backends_of(kind, type_name, qos)
+        default = backends_of(kind, type_name, qos, self.ros.pc_id)
         return Token(self.ros.domain, self.ros.zid, self.id, self.ros.next_id(), kind, "/", self.namespace, self.name,
                      check_ros_name(name), type_name, hash_of(type_name), qos,
                      backends if backends is not None else default)
@@ -1272,12 +1342,23 @@ class RosNode:
             if entity in self._entities:
                 self._entities.remove(entity)
 
-    def publisher(self, topic: str, type_name: str, qos: Qos = STREAM_QOS) -> RosPublisher:
-        return self._add(RosPublisher(self, topic, type_name, qos))
+    def publisher(self, topic: str, type_name: str, qos: Qos = STREAM_QOS, rings: tuple = ()) -> RosPublisher:
+        """A publisher of ``topic``; ``rings``: the ring addresses it puts notes on (SHM_GROUP, CUDA_GROUP). The
+        session's ``--ros-clock`` topic gets a second publisher on ROS's ``/clock`` (``RosPublisher.twin``)."""
+        publisher = self._add(RosPublisher(self, topic, type_name, qos, rings))
+        if self.ros.clock is not None and topic == self.ros.clock:
+            if type_name != "rosgraph_msgs/msg/Clock":
+                publisher.close()
+                raise RosError(f"--ros-clock {topic}: its type is {type_name}, not rosgraph_msgs/msg/Clock")
+            publisher.twin = self._add(RosPublisher(self, CLOCK_TOPIC, type_name, qos))
+            self.ros._clock_published = True
+        return publisher
 
     def subscriber(self, topic: str, type_name: str, callback: Callable, qos: Qos = STREAM_QOS,
-                   daemon: bool = False, cuda_device: int | None = None) -> RosSubscriber:
-        return self._add(RosSubscriber(self, topic, type_name, callback, qos, daemon, cuda_device))
+                     daemon: bool = False, cuda_device: int | None = None, form: str = "bytes",
+                   strict_hash: bool | None = None, on_refused: Callable | None = None) -> RosSubscriber:
+        return self._add(RosSubscriber(self, topic, type_name, callback, qos, daemon, cuda_device, form,
+                                       strict_hash, on_refused))
 
     def service(self, name: str, type_name: str, qos: Qos = PARAMETERS_QOS) -> RosService:
         return self._add(RosService(self, name, type_name, qos))
@@ -1366,104 +1447,273 @@ class _Entity:
                 declared.undeclare()
 
 
-class RosPublisher(_Entity):
-    """A ROS publisher: ``put(payload)`` sends the CDR bytes on ROS's key with ROS's attachment. Transient local
-    (``/tf_static``): zenoh-ext's AdvancedPublisher with a cache, as rmw_zenoh, so that a late subscriber gets the
-    last ``depth`` samples."""
+class ProtocolError(RuntimeError):
+    """A sample of another type or type hash than the reader reads (spec 12), or of a stream of another kind."""
 
-    def __init__(self, node: RosNode, topic: str, type_name: str, qos: Qos = STREAM_QOS):
+
+@dataclasses.dataclass(frozen=True)
+class Sample:
+    """What a reader's callback gets beside the payload: ROS's fields of the attachment, our fields (``meta``, {}
+    without them), the sample's key and its type hash (``foreign``: another hash than the reader's)."""
+
+    seq: int
+    source_ns: int
+    gid: bytes
+    meta: dict
+    key: str
+    type_hash: str | None
+    foreign: bool = False
+
+
+class Outgoing:
+    """One message of a publisher (spec 5.1.7): it takes the next sequence number at its first put, and every
+    address it is put on gets that number. Each put reads the clock right before it (``publish_ns``)."""
+
+    __slots__ = ("publisher", "seq")
+
+    def __init__(self, publisher: RosPublisher):
+        self.publisher, self.seq = publisher, None
+
+    def attachment(self, tail=None) -> bytes:
+        """The attachment of a put now: ``tail`` None, a dict, or a callable of the source time that gives one."""
+        if self.seq is None:
+            self.seq = self.publisher._next_seq()
+        ns = time.time_ns()
+        return encode_attachment(self.seq, ns, self.publisher.gid, tail(ns) if callable(tail) else tail)
+
+    def put(self, group: str, payload, tail=None):
+        """The message on the address ``group`` (KEY, CPU_GROUP, SHM_GROUP or CUDA_GROUP)."""
+        self.publisher._outs[group].put(payload, attachment=self.attachment(tail))
+
+
+class RosPublisher(_Entity):
+    """A ROS publisher (spec 6.1). A volatile publisher of a buffer type puts the bytes on ``K/_buf_cpu`` and its
+    ring notes on the ring addresses it was made with (``rings``), never on ``K``; any other one puts on ``K``.
+    Transient local (``/tf_static``, a cloud's rays): zenoh-ext's AdvancedPublisher with a cache, so that a late
+    reader gets the last ``depth`` samples. ``matched``: a subscriber of the bytes' address exists (Zenoh's matching
+    status, any subscriber counts); ``matches(group)`` of another address. ``put(payload, tail)`` is one message on
+    the bytes' address and on the private addresses (``private``); ``message()`` one message on several addresses.
+    ``twin``: a second publisher that gets every payload too (``--ros-clock``).
+
+    ``private``: the gids of the readers of the topic whose token's backends part is not exactly ``backends:cpu:``
+    (a stock reader with a backend, such as ``backends:cuda:``). Such a reader listens on ``K`` and on
+    ``K/_buf/<gid>`` only, so the publisher puts the bytes there for it (spec 6.1.4; ros_cuda.GpuLink sends a CUDA
+    descriptor in their place where it can). A reader without a backends part (13 parts) gets nothing."""
+
+    def __init__(self, node: RosNode, topic: str, type_name: str, qos: Qos = STREAM_QOS, rings: tuple = ()):
         super().__init__(node, PUBLISHER, topic, type_name, qos)
-        self.check = None  # called with each payload before it goes out (mirror_tf: the frames' parents)
+        self.check = None  # called with each payload before it goes out (the transforms' parents: Ros.check_tf)
+        self.twin: RosPublisher | None = None
         self._seq = itertools.count(1)
         self._seq_lock = threading.Lock()
+        self.buffer = is_buffer(type_name, qos)
+        if rings and not self.buffer:
+            raise RosError(f"{topic}: ring notes go below a volatile topic of a buffer type, not {type_name}")
+        self.bytes_group = CPU_GROUP if self.buffer else KEY
+        options = dict(reliability=_reliability(qos), congestion_control=_congestion(qos))
         if qos.durability == TRANSIENT_LOCAL:
             import zenoh.ext as ext
             miss = ext.MissDetectionConfig(heartbeat=None, sporadic_heartbeat=HEARTBEAT_S) \
                 if qos.reliability != BEST_EFFORT else None
             self._declared = ext.declare_advanced_publisher(
                 self._raw, self.key, cache=ext.CacheConfig(qos.depth), publisher_detection=True,
-                sample_miss_detection=miss, reliability=_reliability(qos), congestion_control=_congestion(qos))
+                sample_miss_detection=miss, **options)
+            self._outs = {KEY: self._declared}
         else:
-            self._declared = self._raw.declare_publisher(self.key, reliability=_reliability(qos),
-                                                         congestion_control=_congestion(qos))
+            self._outs = {self.bytes_group: self._raw.declare_publisher(address(self.key, self.bytes_group), **options)}
+            for group in rings:
+                # a camera never waits for a slow ring reader (spec 13.3.4)
+                self._outs[group] = self._raw.declare_publisher(
+                    address(self.key, group), reliability=_reliability(qos),
+                    congestion_control=zenoh.CongestionControl.DROP)
+            self._declared = self._outs[self.bytes_group]
+        self._private: dict[bytes, object] = {}  # gid -> its private address's publisher
+        self._private_tokens: dict[str, bytes] = {}  # token key -> gid
+        self._private_lock = threading.Lock()
+        self._readers = None
+        if self.buffer:
+            pattern = "/".join([ADMIN_SPACE, str(node.ros.domain), "*", "*", "*", SUBSCRIPTION, "*", "*", "*",
+                                mangle(topic), dds_type(type_name), "**"])
+            self._readers = _Polled(self._raw.liveliness().declare_subscriber(pattern, history=True),
+                                    self._on_reader, f"ros readers {topic}")
         self._announce()
+
+    def _on_reader(self, sample):
+        """A reader's token came or went: one with a backends part other than exactly cpu gets a private address."""
+        key = str(sample.key_expr)
+        if sample.kind != zenoh.SampleKind.PUT:
+            with self._private_lock:
+                gid_ = self._private_tokens.pop(key, None)
+                out = self._private.pop(gid_, None) if gid_ is not None else None
+            if out is not None:
+                out.undeclare()
+            return
+        try:
+            token = parse_token(key)
+        except RosError:
+            return
+        if token.backends is None or token.backends == CPU_BACKENDS or token.zid == self.node.ros.zid:
+            return
+        gid_ = gid(key)
+        out = self._raw.declare_publisher(buffer_key(self.key, gid_), reliability=_reliability(self.qos),
+                                          congestion_control=_congestion(self.qos))
+        with self._private_lock:
+            old = self._private.get(gid_)
+            self._private_tokens[key], self._private[gid_] = gid_, out
+        if old is not None:
+            old.undeclare()
+
+    @property
+    def private(self) -> list[bytes]:
+        """The gids of the readers that get this topic on their private addresses (the class's docstring)."""
+        with self._private_lock:
+            return list(self._private)
+
+    def put_private(self, outgoing: Outgoing, gid_: bytes, payload, tail=None) -> bool:
+        """The message on one reader's private address; False when that reader is gone."""
+        with self._private_lock:
+            out = self._private.get(gid_)
+        if out is None:
+            return False
+        out.put(payload, attachment=outgoing.attachment(tail))
+        return True
+
+    def _next_seq(self) -> int:
+        with self._seq_lock:
+            return next(self._seq)
 
     @property
     def matched(self) -> bool:
-        """A ROS subscription of the topic in its type is known: a Zenoh subscriber of the key (Zenoh's matching
-        status) and a subscription token of the topic and type in ROS's graph (``Ros.readers``). A Zenoh subscriber
-        without such a token (one on ``**``: a storage, ``z_sub``, a traffic meter) is none. Always True for a
-        transient-local publisher: zenoh-ext's AdvancedPublisher has no matching status, and its samples go into its
-        cache for later subscribers anyway."""
+        """A subscriber of the bytes' address is known (Zenoh's matching status). Always True for a transient-local
+        publisher: zenoh-ext's AdvancedPublisher has no matching status, and its cache keeps the samples for later
+        readers anyway."""
+        return self.matches(self.bytes_group)
+
+    @property
+    def wanted(self) -> bool:
+        """``matched``, or a reader on a private address (``private``): the bytes have somebody to go to."""
+        return self.matched or bool(self._private)
+
+    def matches(self, group: str) -> bool:
         if self.qos.durability == TRANSIENT_LOCAL:
             return True
-        return self._declared.matching_status.matching and self.node.ros.readers.reads(self.topic, self.type_name)
+        return self._outs[group].matching_status.matching
 
-    def attachment(self) -> bytes:
-        """The attachment of the next message, its sequence number counted: for a message that goes on keys of its
-        own (ros_cuda: the buffer keys of Lyrical's readers), each with this one."""
-        with self._seq_lock:
-            seq = next(self._seq)
-        return encode_attachment(seq, time.time_ns(), self.gid)
+    def message(self) -> Outgoing:
+        return Outgoing(self)
 
-    def put(self, payload):
+    def attachment(self, tail=None) -> bytes:
+        """The attachment of a new message (its own sequence number)."""
+        return Outgoing(self).attachment(tail)
+
+    def put(self, payload, tail=None):
+        """One message on the bytes' address (``tail``: our JSON object, a dict or a callable of the source time)."""
         if self.check is not None:
             self.check(payload)
-        self._declared.put(bytes(payload), attachment=self.attachment())
+        outgoing = Outgoing(self)
+        if self.matched:
+            outgoing.put(self.bytes_group, payload, tail)
+        for gid_ in self.private:
+            self.put_private(outgoing, gid_, payload, tail)
+        if self.twin is not None:
+            self.twin.put(payload, tail)
+
+    def close(self):
+        twin, self.twin = self.twin, None
+        readers, self._readers = getattr(self, "_readers", None), None
+        if readers is not None:
+            readers.undeclare()
+        with self._private_lock:
+            private, self._private = list(self._private.values()), {}
+        outs, self._outs = list(getattr(self, "_outs", {}).values()) + private, {}
+        self.node._forget(self)
+        with self._entity_lock:
+            self._closed = True
+            live, self._live = self._live, None
+            self._declared = None
+        try:
+            if live is not None:
+                live.undeclare()
+        finally:
+            for out in outs:
+                out.undeclare()
+            if twin is not None:
+                twin.close()
+
+
+FORMS = ("bytes", "shm", "cuda")  # what a reader reads: the bytes, or our host or GPU ring notes (spec 6.2)
 
 
 class RosSubscriber(_Entity):
-    """A ROS subscription: ``callback(payload: bytes, seq, source_ns, gid)`` for each sample (in Zenoh's thread). A
-    sample without ROS's attachment is dropped with a warning, as ROS drops it. Transient local: zenoh-ext's
-    AdvancedSubscriber, which asks publishers it detects for their cache. A buffer type (``backends_of``): also the
-    key's ``_buf_cpu``, where Lyrical's publishers send it. ``daemon``: the samples in a daemon thread of its own
-    instead (a subscription the program did not ask for, such as ``Ros``'s of ``/tf_static``: zenoh-python's callback
-    thread is no daemon and would keep a program alive that ends without closing its session).
+    """A ROS reader (spec 6.2, 12): ``callback(payload: bytes, sample: Sample)`` for each sample (in Zenoh's thread).
+    It subscribes with ``*`` in place of the hash and checks each sample's hash: another hash is said once per
+    publisher and the sample decoded; a sample of another hash that does not decode, and with ``strict_hash`` the
+    first sample of another hash, stop the reader (``error``, ``check``). A command topic (``commanding``) is always
+    strict, and a sample on it without our part of the attachment is refused (``accepts_plain_command``). A sample
+    without ROS's attachment is dropped with one warning line per topic.
 
-    ``cuda_device`` (a CUDA ordinal; sensor_msgs/msg/Image, not transient local): it takes frames that ROS publishers
-    have as CUDA buffers on that GPU without a copy through the CPU (ros_cuda.GpuReceiver): its token says
-    ``backends:cuda:`` and it reads ``<key>/_buf/<its gid>``; the payload of a sample in the buffer form is a
-    ``ros_cuda.Received`` (bytes with the parsed descriptor and the receiver that reads it)."""
+    ``form``: ``bytes`` (``K*``, and ``K*/_buf_cpu`` for a buffer type), ``shm`` or ``cuda`` (``K*/_buf_xblick_shm``,
+    ``K*/_buf_xblick_cuda`` only). Transient local: zenoh-ext's AdvancedSubscriber on the exact key, which asks
+    publishers it detects for their cache. ``daemon``: the samples in a daemon thread of its own (a subscription the
+    program did not ask for: zenoh-python's callback thread is no daemon and would keep a program alive that ends
+    without closing its session). ``on_refused(reason)``: called for each command refused for its attachment.
+
+    ``cuda_device`` (a CUDA ordinal; sensor_msgs/msg/Image, volatile): it takes frames that stock publishers have as
+    CUDA buffers on that GPU (ros_cuda.GpuReceiver): its token says ``backends:cuda:`` and it reads ``K*`` and
+    ``K*/_buf/<its gid>``; the payload of a sample in the buffer form is a ``ros_cuda.Received``."""
 
     def __init__(self, node: RosNode, topic: str, type_name: str, callback: Callable, qos: Qos = STREAM_QOS,
-                 daemon: bool = False, cuda_device: int | None = None):
-        if cuda_device is not None and (daemon or qos.durability == TRANSIENT_LOCAL):
-            raise RosError(f"{topic}: CUDA buffers come to volatile subscriptions in the program's own threads only")
+                 daemon: bool = False, cuda_device: int | None = None, form: str = "bytes",
+                 strict_hash: bool | None = None, on_refused: Callable | None = None):
+        if form not in FORMS:
+            raise RosError(f"{topic}: form {form!r}, one of {', '.join(FORMS)}")
+        if cuda_device is not None and (daemon or qos.durability == TRANSIENT_LOCAL or form != "bytes"):
+            raise RosError(f"{topic}: CUDA buffers come to volatile byte readers in the program's own threads only")
         super().__init__(node, SUBSCRIPTION, topic, type_name, qos,
                          CUDA_BACKENDS if cuda_device is not None else None)
+        buffer = is_buffer(type_name, qos)
+        if form != "bytes" and not buffer:
+            raise RosError(f"{topic}: ring notes come below a volatile topic of a buffer type, not {type_name}")
+        self.form = form
+        self.command = commanding(topic)
+        self.strict = self.command or (node.ros.strict_hash if strict_hash is None else strict_hash)
         self._callback = callback
-        self._warned = False
+        self._on_refused = on_refused  # called with the reason of a refused command (spec 9.9.3)
+        self._said: set = set()  # what was said once (per topic or per publisher gid)
+        self._error: BaseException | None = None
         self._gpu = None
-        self._buffer = None  # <key>/_buf/<gid>, with cuda_device
+        self._buffer = None  # K*/_buf/<gid>, with cuda_device
+        self._pattern = data_pattern(node.ros.domain, topic, type_name)
         handler = None if daemon else self._on_sample  # None: zenoh's channel, read by _Polled
+        self._subscribers = []
         if qos.durability == TRANSIENT_LOCAL:
             import zenoh.ext as ext
             recovery = ext.RecoveryConfig(periodic_queries=None, heartbeat=True) \
                 if qos.reliability != BEST_EFFORT else None
-            self._declared = ext.declare_advanced_subscriber(
+            self._subscribers.append(ext.declare_advanced_subscriber(
                 self._raw, self.key, handler,
                 history=ext.HistoryConfig(detect_late_publishers=True, max_samples=qos.depth), recovery=recovery,
-                subscriber_detection=True)
+                subscriber_detection=True))
         else:
-            self._declared = self._raw.declare_subscriber(self.key, handler)
-        self._cpu_group = self._raw.declare_subscriber(cpu_group_key(self.key), handler) \
-            if self.token.backends == CPU_BACKENDS else None
+            groups = {"bytes": [KEY] + ([CPU_GROUP] if buffer and cuda_device is None else []),
+                      "shm": [SHM_GROUP], "cuda": [CUDA_GROUP]}[form]
+            for group in groups:
+                self._subscribers.append(self._raw.declare_subscriber(address(self._pattern, group), handler))
         if daemon:
-            self._declared = _Polled(self._declared, self._on_sample, f"ros {topic}")
-            if self._cpu_group is not None:
-                self._cpu_group = _Polled(self._cpu_group, self._on_sample, f"ros {topic} cpu")
+            self._subscribers = [_Polled(d, self._on_sample, f"ros {topic}") for d in self._subscribers]
+        self._declared = None
         if cuda_device is not None:
             from . import ros_cuda
             # entered in the backend's registry before the token (a publisher decides when it discovers it)
             self._gpu = ros_cuda.GpuReceiver(self, cuda_device)
-            self._buffer = self._raw.declare_subscriber(buffer_key(self.key, self.gid), self._on_sample)
+            self._buffer = self._raw.declare_subscriber(buffer_key(self._pattern, self.gid), self._on_sample)
         self._announce()
 
     def _rename(self):
         if self._gpu is None:
             super()._rename()
             return
-        # the gid follows the token: the registry entry (before the new token) and the buffer key too
+        # the gid follows the token: the registry entry (before the new token) and the private address too
         with self._entity_lock:  # as _Entity._rename: nothing once it is closed
             if self._closed:
                 return
@@ -1472,7 +1722,7 @@ class RosSubscriber(_Entity):
             self.gid = gid(self.token.key())
             node.ros.own(self.gid)
             self._gpu.set_gid(self.gid)
-            old, self._buffer = self._buffer, self._raw.declare_subscriber(buffer_key(self.key, self.gid),
+            old, self._buffer = self._buffer, self._raw.declare_subscriber(buffer_key(self._pattern, self.gid),
                                                                           self._on_sample)
             old.undeclare()
             if self._live is not None:
@@ -1484,38 +1734,92 @@ class RosSubscriber(_Entity):
         """The ros_cuda.GpuReceiver of a subscription with cuda_device, else None."""
         return self._gpu
 
+    @property
+    def error(self) -> BaseException | None:
+        """What stopped the reader (a ProtocolError of spec 12.5 or 12.6); None while it reads."""
+        return self._error
+
+    def check(self):
+        """Raises what stopped the reader (``error``)."""
+        if self._error is not None:
+            raise self._error
+
     def close(self):
         super().close()
-        if self._cpu_group is not None:
-            self._cpu_group.undeclare()
-            self._cpu_group = None
+        subscribers, self._subscribers = self._subscribers, []
+        for subscriber in subscribers:
+            subscriber.undeclare()
         if self._buffer is not None:
             self._buffer.undeclare()
             self._buffer = None
         if self._gpu is not None:
             self._gpu.close()
 
+    def _once(self, what, line: str, level=logging.WARNING):
+        if what not in self._said:
+            self._said.add(what)
+            log.log(level, line)
+
+    def _stop(self, error: ProtocolError):
+        if self._error is None:
+            self._error = error
+            log.error(str(error))
+
+    def _hashes(self, theirs) -> str:
+        return f"type hash {theirs} there, {self.token.type_hash} here"
+
     def _on_sample(self, sample: zenoh.Sample):
+        if self._error is not None:
+            return
         try:
-            seq, stamp, publisher = decode_attachment(sample.attachment.to_bytes() if sample.attachment else None)
+            attachment = decode_attachment(sample.attachment.to_bytes() if sample.attachment is not None else None)
         except RosError as error:
-            if not self._warned:
-                self._warned = True
-                log.warning(f"{self.topic}: a sample dropped, as ROS drops it: {error}")
+            self._once("attachment", f"{self.topic}: a sample dropped, as ROS drops it: {error}")
+            return
+        key = str(sample.key_expr)
+        theirs = hash_of_key(key)
+        foreign = theirs != self.token.type_hash
+        if foreign:
+            if self.strict:
+                why = "a command topic" if self.command else "strict_hash"
+                self._stop(ProtocolError(f"{self.topic}: a sample of another type ({self._hashes(theirs)}); this "
+                                         f"reader stops ({why}): run the same message definitions on both sides"))
+                return
+            self._once(("hash", attachment.gid), f"{self.topic}: a publisher ({attachment.gid.hex()}) sends "
+                       f"{self.type_name} of another definition ({self._hashes(theirs)}); its samples are decoded "
+                       "as this reader's type")
+        meta = frame_meta(attachment)
+        if meta is None:
+            self._once(("tail", attachment.gid), f"{self.topic}: a publisher ({attachment.gid.hex()}) sends "
+                       "attachment bytes after ROS's 33 that are no object of ours; its samples are taken without them")
+            meta = {}
+        if self.command and not meta and not accepts_plain_command():
+            # spec 9.9.3; an option to accept such commands: issue #52 (github.com/xblick/xblick/issues/52)
+            self._once(("plain", attachment.gid), f"{self.topic}: a command without xblick's part of the attachment "
+                       f"(from {attachment.gid.hex()}, a stock ROS node or ros2 topic pub?) is refused: commands come "
+                       "from xblick's API (docs/integrations/ros2.md#commands)", logging.ERROR)
+            if self._on_refused is not None:
+                self._on_refused(f"{self.topic}: a command without xblick's part of the attachment")
             return
         try:
             payload = sample.payload.to_bytes()
             if self._gpu is not None:
                 payload = self._gpu.received(payload)
-            self._callback(payload, seq, stamp, publisher)
-        except Exception:  # noqa: BLE001 - a bad sample must not end the subscription
-            log.exception(f"{self.topic}: a sample its reader could not take")
+            self._callback(payload, Sample(attachment.seq, attachment.source_ns, attachment.gid, meta, key, theirs,
+                                           foreign))
+        except Exception as error:  # noqa: BLE001 - a bad sample must not end the subscription
+            if foreign:
+                self._stop(ProtocolError(f"{self.topic}: a sample of another type ({self._hashes(theirs)}) does not "
+                                         f"decode as {self.type_name}: {error}"))
+            else:
+                log.exception(f"{self.topic}: a sample its reader could not take")
 
 
 class RosService(_Entity):
     """A ROS service: a queryable on ROS's key, declared complete (ROS clients ask with target ALL_COMPLETE), its
-    queries in a channel (``try_recv``, as Parameters reads its own). ``reply`` answers a query with ROS's attachment
-    (the request's sequence number and client gid, the reply's time)."""
+    queries in a channel (``try_recv``, as Parameters reads its own). ``request_of`` decodes a request's attachment
+    (ROS's fields and our object after them), ``reply`` answers with ROS's attachment (the request's sequence number
+    and client gid, the reply's time) and our object, when given."""
 
     def __init__(self, node: RosNode, name: str, type_name: str, qos: Qos = PARAMETERS_QOS):
         super().__init__(node, SERVICE, name, type_name, qos)
@@ -1531,20 +1835,20 @@ class RosService(_Entity):
         return self._declared.try_recv()
 
     @staticmethod
-    def request_of(query: zenoh.Query) -> tuple[int, int, bytes]:
-        """(sequence number, source ns, client gid) of a ROS request; RosError when it has no ROS attachment."""
+    def request_of(query: zenoh.Query) -> Attachment:
+        """The attachment of a ROS request; RosError when it has no ROS attachment."""
         return decode_attachment(query.attachment.to_bytes() if query.attachment is not None else None)
 
-    def reply(self, query: zenoh.Query, payload, request: tuple[int, int, bytes]):
-        seq, _, client = request
-        query.reply(self.key, bytes(payload), attachment=encode_attachment(seq, time.time_ns(), client))
+    def reply(self, query: zenoh.Query, payload, request: Attachment, tail: dict | bytes | None = None):
+        query.reply(self.key, bytes(payload), attachment=encode_attachment(request.seq, time.time_ns(), request.gid,
+                                                                             tail))
 
 
 class RosClient(_Entity):
-    """A ROS service client, as rmw_zenoh's: its token, and ``request_options(payload)``, the options of one request's
-    query (target ALL_COMPLETE, which reaches ROS's complete service queryables and no other, and ROS's attachment
-    with a sequence number of its own), for session.replies or session.command. ``matched``: a service of the key is
-    known."""
+    """A ROS service client, as rmw_zenoh's: its token, and ``request_options(payload, tail)``, the options of one
+    request's query (target ALL_COMPLETE, which reaches ROS's complete service queryables and no other, and ROS's
+    attachment with a sequence number of its own and our object ``tail``), for session.replies or session.command.
+    ``matched``: a service of the key is known."""
 
     def __init__(self, node: RosNode, name: str, type_name: str, qos: Qos = PARAMETERS_QOS):
         super().__init__(node, CLIENT, name, type_name, qos)
@@ -1557,10 +1861,10 @@ class RosClient(_Entity):
     def matched(self) -> bool:
         return self._declared.matching_status.matching
 
-    def request_options(self, payload) -> dict:
+    def request_options(self, payload, tail: dict | bytes | None = None) -> dict:
         """A new request's options: each request its own sequence number (a ROS service refuses a second pending
         request of one client with the same number)."""
         with self._seq_lock:
             seq = next(self._seq)
         return {"payload": bytes(payload), "target": zenoh.QueryTarget.ALL_COMPLETE,
-                "attachment": encode_attachment(seq, time.time_ns(), self.gid)}
+                "attachment": encode_attachment(seq, time.time_ns(), self.gid, tail)}

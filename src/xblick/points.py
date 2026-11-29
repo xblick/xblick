@@ -1,14 +1,14 @@
-"""Publishing and receiving one point cloud stream (topics.py: cloud, cloud/shm, cloud/cuda), in the manner of
+"""Publishing and receiving one point cloud stream (topics.py: cloud, cloud/compressed, cloud/rays), in the manner of
 camera.py's image streams, and as C++'s points.hpp.
 
-A cloud is written once into a ring; readers on the same host get a descriptor (msg.ShmPointCloud2: host memory,
+A cloud is written once into a ring; readers on the same PC get a ring note (msg.ShmPointCloud2: host memory,
 msg.CudaPointCloud2: device memory). ``cloud`` sends the whole sensor_msgs/PointCloud2 over the network: it works,
 but costs the full size per cloud (a 640 x 576 cloud of 16-byte points: 5.9 MB, 177 MB/s at 30 Hz).
 
 ``cloud/compressed`` is the network form of a cloud whose points lie on fixed rays (msg.CompressedPointCloud2): a
 camera's cloud, where a pixel always looks the same way, or a laser scanner's. A point is its ray's direction times
 its range, so a cloud is sent as an image of ranges (16 bit, RVL) and an image of colours (JPEG); the directions are
-sent once, on request (``cloud/rays``). The publisher gets the directions as ``rays`` and knows nothing else about
+sent once, on the transient-local topic ``cloud/rays``. The publisher gets the directions as ``rays`` and knows nothing else about
 where the cloud comes from: a camera's node passes (x/z, y/z, 1) of each pixel (the range is then z), a scanner's
 the beams' unit vectors. The ranges are rounded to ``range_step``, and JPEG changes the colours.
 
@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -28,12 +30,13 @@ import numpy as np
 import zenoh
 
 from . import _core, declaration, ros, topics
-from .camera import AUTO, INFO_VERSION, ROS, FrameAttachment, ProtocolError, Subscription, cdr_encoding, ring_gpu
+from .camera import AUTO, INFO_VERSION, FrameAttachment, ProtocolError, Subscription, ring_gpu
 from .codecs import JPEG, RVL, compress, decompress
 from .gpu import CudaArray, CudaImage, cuda_array, is_cuda_array, write_ring
 from .msg import (POINT_FIELD_DTYPES, CompressedImage, CompressedPointCloud2, CudaPointCloud2, Header, PointCloud2,
                   PointField, Rays, ShmPointCloud2, Time)
-from .session import ASK_PERIOD, ask
+
+log = logging.getLogger("xblick")
 
 XYZ = ([PointField("x", 0, PointField.FLOAT32), PointField("y", 4, PointField.FLOAT32),
         PointField("z", 8, PointField.FLOAT32)], 16)
@@ -45,6 +48,8 @@ XYZRGB = (XYZ[0] + [PointField("rgb", 12, PointField.FLOAT32)], 16)
 # a point cloud ring keeps 4 clouds (a reader has 3 cloud periods): clouds are large and nothing pairs them by stamp
 # (image rings keep camera.DEFAULT_SLOTS)
 DEFAULT_SLOTS = 4
+RAYS_QOS = ros.Qos(durability=ros.TRANSIENT_LOCAL, depth=1)  # the rays' topic, publisher and reader (spec 13.2)
+RAYS_READ_QOS = RAYS_QOS
 
 
 def points_dtype(fields: list, point_step: int) -> np.dtype:
@@ -149,21 +154,22 @@ def decompress_cloud(message: CompressedPointCloud2, rays: np.ndarray) -> np.nda
 class PointCloudPublisher:
     """One point cloud stream. ``publish()`` is not thread-safe (call it from one thread).
 
-    ``cloud/shm`` is always offered, ``cloud/cuda`` only with ``cuda_device``. The rings are created at the first cloud
+    The host ring's notes below ``/<base>/cloud`` are always offered, the GPU ring's only with ``cuda_device``. The rings are created at the first cloud
     a reader asks for, sized for it, and made anew for a larger one (readers follow the new ring by its name).
 
     ``rays``: the direction of each point's ray (height x width x 3, float32), for a cloud whose points lie on fixed
-    rays; the stream then offers ``cloud/compressed`` (the module's text), with ranges in steps of ``range_step``
+    rays; the stream then offers ``/<base>/cloud/compressed`` (the module's text) and its rays on the
+    transient-local ``/<base>/cloud/rays``, with ranges in steps of ``range_step``
     metres (65.5 m at the default) and colours as ``color_codec`` (``jpeg`` of ``jpeg_quality``, or ``png``, exact
     and slower). ``set_rays()`` changes them (a camera back with another size). Every cloud is checked against its
     rays: one that does not lie on them raises ValueError.
 
-    A session in ROS 2 also offers the clouds to ROS 2 as sensor_msgs/PointCloud2 on ``/<base>/cloud``, the
-    plain cloud whatever forms our readers take, while a ROS subscriber is there."""
+    A stock reader of ``/<base>/cloud`` gets the bytes (sensor_msgs/PointCloud2) as our byte readers do."""
 
-    def __init__(self, session: zenoh.Session, base: str, *, fields: list, point_step: int, frame_id: str,
+    def __init__(self, session, base: str, *, fields: list, point_step: int, frame_id: str,
                  source: str = "", slots: int = DEFAULT_SLOTS, cuda_device: int | None = None, rays=None,
                  range_step: float = 0.001, color_codec: str = JPEG, jpeg_quality: int = 95):
+        taking_part = ros.of(session)
         self.base = topics.check_name(base)
         declaration.add_name(session, self.base.rpartition("/")[0])  # the camera (a node's: the node) it publishes
         self.fields = list(fields)
@@ -174,7 +180,7 @@ class PointCloudPublisher:
         self.slots = slots
         self.cuda_device = cuda_device
         self.seq = 0
-        self._host = _core.host_id()
+        self._host = taking_part.pc_id
         self._gpu = ring_gpu(self.base, cuda_device)
         self._host_ring: _core.HostRingWriter | None = None
         self._cuda_ring: _core.CudaRingWriter | None = None
@@ -184,33 +190,27 @@ class PointCloudPublisher:
         self.rays: np.ndarray | None = None
         self._rays_message = b""
         self._rays_id = ""
-        self._compressed = self._rays_queryable = None
+        self._compressed = self._rays_publisher = None
         self._with_rays = rays is not None
+        node = taking_part.node
         if rays is not None:
             if not self.range_step > 0:
                 raise ValueError(f"range_step {range_step}: a positive number of metres")
             check_rays_layout(self.fields)
+            self._rays_publisher = node.publisher(topics.cloud_rays(self.base), Rays.TYPE, RAYS_QOS)
             self.set_rays(rays)
-            self._rays_queryable = session.declare_queryable(topics.cloud_rays(self.base), self._answer_rays)
-        self._info_queryable = session.declare_queryable(topics.info(self.base), self._answer_info)
+        self._info_key = topics.info(taking_part.domain, self.base)
+        self._info_queryable = session.declare_queryable(self._info_key, self._answer_info)
         self._alive = session.liveliness().declare_token(  # as CameraPublisher's
-            topics.alive(self.base, self._host, topics.new_publisher_id()))
-        drop = zenoh.CongestionControl.DROP
-        self._raw = session.declare_publisher(topics.cloud(self.base), encoding=cdr_encoding(PointCloud2),
-                                              congestion_control=drop)
-        self._shm = session.declare_publisher(topics.cloud_shm(self.base, self._host),
-                                              encoding=cdr_encoding(ShmPointCloud2), congestion_control=drop)
-        self._cuda = (session.declare_publisher(topics.cloud_cuda(self.base, self._host, self._gpu),
-                                                encoding=cdr_encoding(CudaPointCloud2), congestion_control=drop)
-                      if cuda_device is not None else None)
+            topics.alive(taking_part.domain, self.base, self._host, topics.new_publisher_id()))
+        rings = (ros.SHM_GROUP,) + ((ros.CUDA_GROUP,) if cuda_device is not None else ())
+        self._raw = node.publisher(topics.cloud(self.base), PointCloud2.TYPE, ros.STREAM_QOS, rings)
         if rays is not None:
-            self._compressed = session.declare_publisher(topics.cloud_compressed(self.base),
-                                                         encoding=cdr_encoding(CompressedPointCloud2),
-                                                         congestion_control=drop)
-        self._ros = ros.mirror(session, topics.cloud(self.base), cdr_encoding(PointCloud2))
+            self._compressed = node.publisher(topics.cloud_compressed(self.base), CompressedPointCloud2.TYPE)
 
     def set_rays(self, rays):
-        """Other rays for the clouds from now on (only for a publisher made with rays)."""
+        """Other rays for the clouds from now on (only for a publisher made with rays): sent once on the rays'
+        topic, whose cache keeps them for readers that start later."""
         rays = np.ascontiguousarray(rays, np.float32)
         if rays.ndim != 3 or rays.shape[2] != 3 or not np.isfinite(rays).all() or not (rays * rays).sum(-1).min() > 0:
             raise ValueError(f"rays of shape {rays.shape}: height x width x 3 finite directions, none of them 0")
@@ -220,13 +220,11 @@ class PointCloudPublisher:
         self._rays_message = Rays(id=self._rays_id, height=rays.shape[0], width=rays.shape[1],
                                   directions=rays.tobytes()).serialize()
         self.rays = rays
-
-    def _answer_rays(self, query: zenoh.Query):
-        query.reply(topics.cloud_rays(self.base), self._rays_message, encoding=cdr_encoding(Rays))
+        self._rays_publisher.put(self._rays_message)
 
     def info_record(self) -> dict:
-        """What ``<base>/info`` answers (protocol.hpp describes the fields)."""
-        transports = (["raw", "shm"] + (["cuda"] if self._cuda is not None else [])
+        """What ``<base>/info`` answers (spec 9.2)."""
+        transports = (["raw", "shm"] + (["cuda"] if self.cuda_device is not None else [])
                       + (["compressed"] if self._compressed is not None else []))
         return {"v": INFO_VERSION, "kind": "points", "xblick": _core.__version__, "host": self._host,
                 "transports": transports, "fields": [f.name for f in self.fields], "frame_id": self.frame_id,
@@ -234,25 +232,24 @@ class PointCloudPublisher:
                 "cuda_device_uuid": self._gpu}
 
     def _answer_info(self, query: zenoh.Query):
-        query.reply(topics.info(self.base), json.dumps(self.info_record(), separators=(",", ":")))
+        query.reply(self._info_key, json.dumps(self.info_record(), separators=(",", ":")))
 
-    def _publishers(self):
-        return [p for p in (self._raw, self._shm, self._cuda, self._compressed) if p is not None]
+    def _wants(self) -> dict:
+        return {"raw": self._raw.wanted, "shm": self._raw.matches(ros.SHM_GROUP),
+                "cuda": self.cuda_device is not None and self._raw.matches(ros.CUDA_GROUP),
+                "compressed": self._compressed is not None and self._compressed.wanted}
 
     @property
     def subscribed(self) -> bool:
-        """True if anybody takes clouds of this stream (any representation, ROS's too): compute them only then."""
-        return any(p.matching_status.matching for p in self._publishers()) or self._ros_wants()
-
-    def _ros_wants(self) -> bool:
-        return self._ros is not None and self._ros.matched
+        """True if anybody takes clouds of this stream (any form): compute them only then."""
+        return any(self._wants().values())
 
     def publish(self, points, stamp_ns: int | None = None, is_dense: bool = False, stream=None) -> list[str]:
         """Publish one cloud captured at ``stamp_ns`` (nanoseconds since the epoch; default: now). ``points``: a
         C-contiguous NumPy array of shape (height, width, ...) holding height * width points of this publisher's
         layout (e.g. a structured array of ``dtype``), or a device array (``__cuda_array_interface__``; needs
         ``cuda_device``; ``stream`` as CameraPublisher.publish's). ``is_dense``: there are no invalid (NaN) points.
-        Returns the topics it went to."""
+        Returns the addresses it went to."""
         gpu = is_cuda_array(points)
         array = cuda_array(points, stream) if gpu else np.ascontiguousarray(points)
         if gpu and self.cuda_device is None:
@@ -267,13 +264,15 @@ class PointCloudPublisher:
         header = Header(stamp=Time.from_ns(time.time_ns() if stamp_ns is None else stamp_ns), frame_id=self.frame_id)
         self.seq += 1
         attachment = FrameAttachment(self.seq, self.source)  # each put its own publish_ns
-        want = {p: p.matching_status.matching for p in self._publishers()}
+        tail = attachment.tail
+        want = self._wants()
         fields = dict(header=header, height=height, width=width, fields=self.fields, is_bigendian=False,
                       point_step=self.point_step, row_step=width * self.point_step, is_dense=is_dense,
                       host=self._host)
+        out = self._raw.message()  # the bytes, the notes and the private addresses: one message
         sent = []
         cuda_slot = None
-        if gpu or (self._cuda is not None and want[self._cuda]):
+        if gpu or want["cuda"]:
             if self._cuda_ring is None or nbytes > self._cuda_ring.slot_size:  # first, or a larger cloud
                 # an empty cloud (no points: a node with nothing to report) still gets a ring, of slots of one byte
                 self._cuda_ring = _core.CudaRingWriter(self.cuda_device, self.slots, max(nbytes, 1))
@@ -281,38 +280,31 @@ class PointCloudPublisher:
                 cuda_slot = write_ring(self._cuda_ring, array)
             else:  # as bytes: the rings take plain arrays, not structured ones
                 cuda_slot = self._cuda_ring.write_host(array.reshape(-1).view(np.uint8))
-            if self._cuda is not None and want[self._cuda]:
+            if want["cuda"]:
                 message = CudaPointCloud2(**fields, endpoint=self._cuda_ring.endpoint,
                                           device_uuid=self._cuda_ring.device_uuid, slot=cuda_slot[0],
                                           seq=cuda_slot[1])
-                self._cuda.put(message.serialize(), attachment=attachment.now())
-                sent.append(str(self._cuda.key_expr))
-        compressed = self._compressed is not None and want[self._compressed]
-        ros_raw = self._ros_wants()
-        if want[self._raw] or ros_raw or want[self._shm] or compressed:
+                out.put(ros.CUDA_GROUP, message.serialize(), tail)
+                sent.append(ros.cuda_group_key(self._raw.key))
+        if want["raw"] or want["shm"] or want["compressed"]:
             host = array
-            if gpu:  # one download for both host representations
+            if gpu:  # one download for both host forms
                 host = np.empty(nbytes, np.uint8)
                 self._cuda_ring.read_host(cuda_slot[0], host)
             host = host.reshape(-1).view(np.uint8)
-            if want[self._shm]:
+            if want["shm"]:
                 if self._host_ring is None or nbytes > self._host_ring.slot_size:  # first, or a larger cloud
                     self._host_ring = _core.HostRingWriter(self.slots, max(nbytes, 1))  # as the CUDA ring's
                 slot, seq = self._host_ring.write(host)
                 message = ShmPointCloud2(**fields, segment=self._host_ring.name, slot=slot, seq=seq)
-                self._shm.put(message.serialize(), attachment=attachment.now())
-                sent.append(str(self._shm.key_expr))
-            if want[self._raw] or ros_raw:
+                out.put(ros.SHM_GROUP, message.serialize(), tail)
+                sent.append(ros.shm_group_key(self._raw.key))
+            if want["raw"]:
                 payload = PointCloud2(header=header, height=height, width=width, fields=self.fields,
                                       point_step=self.point_step, row_step=width * self.point_step, data=host,
                                       is_dense=is_dense).serialize()
-                if want[self._raw]:
-                    self._raw.put(payload, attachment=attachment.now())
-                    sent.append(str(self._raw.key_expr))
-                if ros_raw:
-                    self._ros.put(payload)
-                    sent.append(self._ros.key)
-            if compressed:
+                sent += _put_bytes(self._raw, out, payload, tail)
+            if want["compressed"]:
                 ranges, colors = compress_cloud(host.view(self.dtype).reshape(height, width), self.rays,
                                                 self.range_step, self.color_codec, self.jpeg_quality)
                 message = CompressedPointCloud2(
@@ -320,21 +312,29 @@ class PointCloudPublisher:
                     is_dense=is_dense, rays=self._rays_id, range_step=self.range_step, range_format=ranges.format,
                     range=ranges.data, color_format=colors.format if colors else "",
                     color=colors.data if colors else b"")
-                self._compressed.put(message.serialize(), attachment=attachment.now())
-                sent.append(str(self._compressed.key_expr))
+                sent += _put_bytes(self._compressed, self._compressed.message(), message.serialize(), tail)
         return sent
 
     def close(self):
-        for publisher in self._publishers():
-            publisher.undeclare()
-        if self._ros is not None:
-            self._ros.close()
+        for publisher in (self._raw, self._compressed, self._rays_publisher):
+            if publisher is not None:
+                publisher.close()
         self._alive.undeclare()
         self._info_queryable.undeclare()
-        if self._rays_queryable is not None:
-            self._rays_queryable.undeclare()
         self._host_ring = None  # unlinks the shared memory; readers keep their mapping until they let go
         self._cuda_ring = None
+
+
+def _put_bytes(publisher: ros.RosPublisher, out: ros.Outgoing, payload, tail) -> list[str]:
+    """``payload`` on a topic's bytes address and its private ones (spec 6.1), as one message; the addresses."""
+    sent = []
+    if publisher.matched:
+        out.put(publisher.bytes_group, payload, tail)
+        sent.append(ros.address(publisher.key, publisher.bytes_group))
+    for g in publisher.private:
+        if publisher.put_private(out, g, payload, tail):
+            sent.append(ros.buffer_key(publisher.key, g))
+    return sent
 
 
 @dataclass
@@ -384,32 +384,41 @@ class PointCloudFrame:
 
 class PointCloudSubscriber(Subscription):
     """The newest cloud of one point cloud stream. ``transport``: ``"auto"`` (``local``, i.e. ``"shm"`` or ``"cuda"``,
-    on the publisher's host, else ``remote``), or ``"raw"`` (sensor_msgs/PointCloud2), ``"compressed"`` (ranges on
+    on the publisher's PC, else ``remote``), or ``"raw"`` (sensor_msgs/PointCloud2), ``"compressed"`` (ranges on
     fixed rays, the module's text), ``"shm"`` or ``"cuda"``. ``remote``: ``"auto"`` (``"compressed"`` where every
     publisher offers it, that is where it has rays, else ``"raw"``), ``"compressed"`` or ``"raw"``.
-    ``copy=False``: shm and cuda clouds are views into the ring (check ``PointCloudFrame.is_valid()``). ``"ros"``: the
-    ROS 2 topic ``/<base>/cloud`` (sensor_msgs/PointCloud2) of a ROS publisher, for a session in ROS 2. A ``base``
-    with a leading ``/`` is a ROS 2 PointCloud2 topic of any name (``/points``), read with ``auto``, ``ros`` or
-    ``raw`` (Subscription)."""
+    ``copy=False``: shm and cuda clouds are views into the ring (check ``PointCloudFrame.is_valid()``). A ``base``
+    with a leading ``/`` is a ROS 2 PointCloud2 topic of any name (``/points``), read with ``auto`` or ``raw``
+    (Subscription); a stream that only stock publishers offer is read from ``/<base>/cloud``."""
 
     KIND = "points"
-    TRANSPORTS = {"raw": topics.cloud, "shm": topics.cloud_shm, "cuda": topics.cloud_cuda,
-                  "compressed": topics.cloud_compressed, ROS: topics.cloud}
-    TYPES = {"raw": PointCloud2, "shm": ShmPointCloud2, "cuda": CudaPointCloud2, "compressed": CompressedPointCloud2,
-             ROS: PointCloud2}
+    TRANSPORTS = ("raw", "compressed", "shm", "cuda")
+    TYPES = {"raw": PointCloud2, "shm": ShmPointCloud2, "cuda": CudaPointCloud2, "compressed": CompressedPointCloud2}
     REMOTE = ("raw", "compressed")
+    STOCK_ORDER = ("raw",)
     RAYS_TIMEOUT_S = 5.0
 
-    def __init__(self, session: zenoh.Session, base: str, transport: str = AUTO, copy: bool = True,
-                 local: str = "auto", max_hz: float | None = None, device=None, remote: str = "auto"):
+    def __init__(self, session, base: str, transport: str = AUTO, copy: bool = True,
+                 local: str = "auto", max_hz: float | None = None, device=None, remote: str = "auto",
+                 strict_hash: bool | None = None):
         if remote not in ("auto",) + self.REMOTE:
             raise ValueError(f"remote {remote!r}: one of auto, {', '.join(self.REMOTE)}")
+        if ros.is_topic(base) and transport == "compressed":
+            raise ValueError(f"{base} is a ROS 2 topic: transport auto or raw, not compressed")
         self._remote_auto = remote == "auto"
         self._rays: tuple[str, np.ndarray] | None = None
-        super().__init__(session, base, transport, local, "raw" if self._remote_auto else remote, copy, max_hz, device)
+        self._rays_cond = threading.Condition()
+        self._rays_reader = None
+        super().__init__(session, base, transport, local, "raw" if self._remote_auto else remote, copy, max_hz,
+                         device, strict_hash)
 
-    def _forms(self) -> dict:
-        return {ROS: (self.base if self.ros_topic else ros.topic_of(topics.cloud(self.base)), PointCloud2)}
+    def form_of(self, transport: str) -> tuple[str, str, str]:
+        cloud = self.base if self.ros_topic else topics.cloud(self.base)
+        if transport == "compressed":
+            return topics.cloud_compressed(self.base), CompressedPointCloud2.TYPE, "bytes"
+        if transport in ("raw", "shm", "cuda"):
+            return cloud, PointCloud2.TYPE, "bytes" if transport == "raw" else transport
+        raise ValueError(f"transport {transport!r}")
 
     def _choice(self, records: list[dict]):
         if self._remote_auto:  # compressed where every source has rays; a relay's record names no network form
@@ -418,36 +427,46 @@ class PointCloudSubscriber(Subscription):
                            else "raw")
         return super()._choice(records)
 
+    def _used(self, transport: str):
+        """The compressed form taken: the rays' topic read too (its publishers' caches give the current rays)."""
+        if transport == "compressed" and self._rays_reader is None:
+            self._rays_reader = self._ros.node.subscriber(topics.cloud_rays(self.base), Rays.TYPE, self._take_rays,
+                                                          RAYS_READ_QOS, strict_hash=self.strict_hash)
+
+    def _take_rays(self, payload: bytes, sample):
+        rays = Rays.deserialize(payload)
+        directions = np.frombuffer(rays.directions, "<f4")
+        if directions.size != rays.height * rays.width * 3:  # the name is the publisher's: not checked
+            log.error(f"{self.base}: the rays {rays.id} do not have their size; left out")
+            return
+        with self._rays_cond:
+            self._rays = (rays.id, directions.reshape(rays.height, rays.width, 3))
+            self._rays_cond.notify_all()
+
     def _rays_of(self, name: str) -> np.ndarray:
-        """The rays of this name, asked from the publisher at the first cloud that names them."""
-        end = time.monotonic() + self.RAYS_TIMEOUT_S
-        # asked again until these rays come (another publisher's, or older ones, may answer first) or the deadline
-        while self._rays is None or self._rays[0] != name:
-            remaining = end - time.monotonic()
-            if remaining <= 0:
-                raise ProtocolError(f"{self.base}: no publisher answered the rays {name} of its compressed clouds "
-                                    f"within {self.RAYS_TIMEOUT_S:g} s ({topics.cloud_rays(self.base)})")
-            for reply in ask(self._session, topics.cloud_rays(self.base), remaining):
-                if reply.ok is None:
-                    continue
-                rays = Rays.deserialize(reply.ok.payload.to_bytes())
-                if rays.id != name:
-                    continue  # another publisher of the stream, or rays that changed meanwhile
-                directions = np.frombuffer(rays.directions, "<f4")
-                if directions.size != rays.height * rays.width * 3:  # the name is the publisher's: not checked
-                    raise ProtocolError(f"{self.base}: the rays {name} do not have their size")
-                self._rays = (name, directions.reshape(rays.height, rays.width, 3))
-                break
-            else:
-                time.sleep(min(ASK_PERIOD, max(0.0, end - time.monotonic())))
-        return self._rays[1]
+        """The rays of this name, as the rays' topic brought them; waited for at most RAYS_TIMEOUT_S."""
+        with self._rays_cond:
+            if not self._rays_cond.wait_for(lambda: self._rays is not None and self._rays[0] == name,
+                                            timeout=self.RAYS_TIMEOUT_S):
+                if self._rays_reader is not None:
+                    self._rays_reader.check()
+                raise ProtocolError(f"{self.base}: no publisher sent the rays {name} of its compressed clouds within "
+                                    f"{self.RAYS_TIMEOUT_S:g} s ({topics.cloud_rays(self.base)})")
+            return self._rays[1]
+
+    def close(self):
+        super().close()
+        if self._rays_reader is not None:
+            self._rays_reader.close()
+            self._rays_reader = None
 
     def latest(self, consume: bool = True, timeout: float | None = None) -> PointCloudFrame | None:
         """The newest cloud, as ImageSubscriber.latest() hands out frames."""
         taken = self._take(consume, timeout)
-        if taken is None:
-            return None
-        payload, meta, key, receive_ns, transport = taken
+        return None if taken is None else self._decode(self._cloud, taken)
+
+    def _cloud(self, payload, sample, key, receive_ns, transport) -> PointCloudFrame | None:
+        meta = sample.meta if sample is not None else {}
         message = self.TYPES[transport].deserialize(payload)
         if transport == "compressed":
             points = decompress_cloud(message, self._rays_of(message.rays))
@@ -460,7 +479,7 @@ class PointCloudSubscriber(Subscription):
         dtype = points_dtype(message.fields, message.point_step)
         row = message.width * message.point_step
         valid = None
-        if transport in ("raw", ROS):
+        if transport == "raw":
             if message.row_step < row or len(message.data) < message.row_step * message.height:
                 raise RuntimeError(f"{self.base}: the cloud's data does not fit its size and row_step")
             data = np.frombuffer(message.data, np.uint8, message.row_step * message.height)
