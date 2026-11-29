@@ -264,20 +264,33 @@ publisher token names, one past its deadline or more than `max_ahead_ns()` (1 s)
 advance from the last one of its publisher and start, or jumps more than 2^20 (`kTopicMaxCountStep`) ahead of it.
 Each case has one line per publisher, `refused()` counts them and `on_refused(callback)` gets each reason.
 
-`ros::CommandReader` is the reader a controller uses. It wraps such a `Subscriber`, keeps the commands that pass in
-a queue (`depth`, 64 by default; one that finds it full is refused `full`), and checks the deadline again when the
-application takes a command (`take()`, refused `expired` once it has passed). `execute(run)` takes the next command
-and runs it; an exception of `run` stops the reader for good: `check()` rethrows it, the waiting and every later
-command are refused `stopped`, and the status says so. `status_values()` gives what the controller's status on
-`ros::status_topic_of(topic)` must carry: the clock (`zid`, `clock_ns`), the refusals per publisher
-(`refused/<gid>` = `<count> <case>`) and `commands_stopped`. Publish them from the reader's own session: a sender
-takes a clock only from a status whose publisher ROS's graph announces with that `zid`.
+`ros::CommandReader` is the reader a controller uses. It behaves as Python's `CommandSubscriber`, which is the
+reference: one sample gets the same case in both. It wraps such a `Subscriber` and then checks the payload on
+receipt, as Python does. A payload that does not decode as `moveit_msgs/msg/RobotState` is refused `payload`, and so
+is one with two stamps, a joint without its position, a joint or frame twice, or poses without their frame; the
+reader goes on. A wall-clock stamp more than `max_age` (0.25 s, `kMaxCommandAge`) off this PC's clock is refused
+`age`. A stamp that is not newer than the last one taken from its publisher is refused `stale`; the last stamp goes
+with the publisher's token. The commands that pass wait in a queue of `depth` (64 by default). A command that finds
+the queue full drops the oldest waiting one, which is refused `overrun`, and waits itself, so the controller acts on
+the newest target. When the application takes a command (`take()`), the reader checks the deadline and the age
+again and refuses `late` or `age`. `Command::message` holds the decoded message and `Command::stamp_ns` its stamp.
+
+`execute(run)` takes the next command and runs it. One executor runs at a time: two threads in `execute()` run one
+command after the other, in arrival order, and `run` must not call `execute()` (a `RosError`). Only an exception of
+`run`, the application's own code, stops the reader for good: `check()` rethrows it, the waiting and every later
+command are refused `stopped` (counted, not given to `on_refused`, as in Python), and the status says so. An
+exception of the `on_refused` callback is caught, counted (`on_refused_errors()`) and said once. Destroying the
+reader refuses the commands still waiting as `closed`, counted and said in one line; no callback runs after the
+destructor. `status_values()` gives what the controller's status on `ros::status_topic_of(topic)` must carry: the
+clock (`zid`, `clock_ns`), the refusals per publisher (`refused/<gid>` = `<count> <case>`) and `commands_stopped`.
+Publish them from the reader's own session: a sender takes a clock only from a status whose publisher ROS's graph
+announces with that `zid`.
 
 ```cpp
 ros::CommandReader reader(session, *part, part->node(), "/robot/controller/arms/command",
                           "moveit_msgs/msg/RobotState");
-// in the control loop: each command still within its deadline, in arrival order
-while (reader.execute([&](const ros::Command& c) { act(xblick::RobotState::deserialize(c.payload)); }))
+// in the control loop: each command still within its deadline, in arrival order, decoded and checked
+while (reader.execute([&](const ros::Command& c) { act(c.message); }))
 {
 }
 // at the status rate: the status on /robot/controller/arms/status

@@ -273,12 +273,13 @@ Files that are not MCAP are played as videos or image sequences, one stream each
 | Option | Meaning |
 | --- | --- |
 | `--loop` | start again at the end. Command channels loop only with `--commands` given with it. |
-| `--rate R` | a multiple of the recorded pace |
+| `--rate R` | a multiple of the recorded pace. With command channels it holds for the whole playback, and the question names it. |
 | `--pace wall\|step\|clock` | what drives the playback. `--clock KEY` names the clock for `--pace clock`. |
 | `--prefix P` | publish below this prefix. The default is the recorded names. |
 | `--key KEY_EXPR` | only topics that match this key expression. A pattern with a part `command`, or the exact name, also plays that command channel. |
-| `--commands` | also play the command channels without asking: every channel that is not camera or sensor data. Without it, `play` lists them and asks on a terminal, and leaves them out with one line when stdin is no terminal ([commands](../guides/recording.md#playback)). |
+| `--commands` | also play the command channels without asking: every channel that is not camera or sensor data, and every channel whose topic already has a live publisher of another program. Without it, `play` lists them and asks on a terminal, and leaves them out with one line when stdin is no terminal ([commands](../guides/recording.md#playback)). The answer binds the program: without `--commands` or a yes, its control key refuses a `play` request that asks for command channels. |
 | `--command-node ZID` | the session of the controller that played commands go to, when the statuses of several controllers come. The line about commands not sent names them. |
+| `--command-wait S` | how long the playback waits for its controller before the pace starts (default 5 s). It ends with one line when none comes. |
 | `--cuda-device N` | also offer the frames in a CUDA ring on this GPU |
 | `--dir DIR`, `--name NAME` | the directory and the name of the node, for its control keys |
 | `--exit` | end when the playback has ended |

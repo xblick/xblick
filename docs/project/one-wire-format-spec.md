@@ -692,7 +692,17 @@ request does. The rules below replace rule 9.9.3's object of a command sample.
    - The "said once" sets of a reader hold at most 256 entries (`MAX_SAID`, `kMaxSaid`); later publishers and cases
      are counted without a line, which is said once.
 4. The payload's stamp checks of 0.5 stay as a second check: a stamp that does not advance per publisher, a
-   wall-clock stamp more than `max_age` off the reader's clock.
+   wall-clock stamp more than `max_age` off the reader's clock. **Decided 2026-11-29** (B7 of the third review): both
+   reader classes make the same checks on receipt and give each sample the same case. Python's `CommandSubscriber`
+   is the reference, and C++'s `ros::CommandReader` follows it. They check in this order:
+   - `payload`: the payload does not decode as `moveit_msgs/msg/RobotState`, or it holds two stamps, a joint without
+     its position, a joint or frame twice, or poses without their frame. The reader goes on;
+   - `age`: a stamp on the wall clock (after 2001) more than `max_age` (0.25 s) off the reader's wall clock;
+   - `stale`: a stamp that is not above the last one taken from the same publisher gid. That stamp goes with the
+     publisher's token.
+
+   The decode happens in the reader, before the command reaches the application, so a payload that does not decode
+   never stops the reader. Each refusal's reason names its case and publisher, `(<case>, publisher <8 hex digits>)`.
 5. The deadline is checked again right before the effect: Python's `CommandSubscriber` before each callback, C++'s
    `ros::CommandReader` when the application takes the command (`take()`, `execute()`); a C++ program on a plain
    `ros::Subscriber` calls `ros::command_late(received)` before it acts. **Decided 2026-11-29** (N4 of the second
@@ -700,8 +710,24 @@ request does. The rules below replace rule 9.9.3's object of a command sample.
    the reader for good, visibly. `check()` raises the error; the commands still waiting and every later one are
    refused `stopped` and counted; nothing is queued any more; the reader's status values say `commands_stopped` with
    the error (rule 6). The subscription stays, so the sender stays matched and reads the refusals of its gid. A new
-   reader takes commands again. `CommandReader` holds at most `depth` commands (64 by default); a command that finds
-   the queue full is refused `full`.
+   reader takes commands again.
+
+   **Decided 2026-11-29** (B7, m1, m2 of the third review), the same in both languages:
+   - Right before the effect, the deadline and the stamp's age are checked again: `late` for a deadline that has
+     passed or lies too far ahead then, `age` as on receipt.
+   - Only the application's own code stops a reader: its callback (Python) or its `run` in `execute()` (C++). The
+     commands refused `stopped` are counted and in the publisher's refusals, and `on_refused` does not get them.
+   - An exception of `on_refused` is caught, counted (`on_refused_errors`) and said in one line; the reader goes on.
+   - At most `depth` commands wait for the application (64 by default, `COMMAND_QUEUE_DEPTH`,
+     `kCommandQueueDepth`). A command that finds the queue full drops the oldest waiting command, which is refused
+     `overrun`, and waits itself. A controller then acts on the newest target, never on a stale one while newer ones
+     are refused.
+   - Closing (Python `close()`) or destroying (C++) a reader refuses the commands still waiting as `closed`: counted,
+     one line, not given to `on_refused`. No callback runs after the C++ destructor; a refusal that runs in Zenoh's
+     thread meanwhile finds the subscriber cleared under a lock, and the subscriber is freed after that.
+   - One executor at a time: C++ `execute()` from two threads runs one command after the other, in arrival order;
+     `run` must not call `execute()` (refused with `RosError`). A program that takes with `take()` runs the command
+     itself and takes from one thread.
 6. A sample of a command topic that passes reaches the callback with its command object (`Sample.command` in
    Python, `Received::command` in C++). **Decided 2026-11-29** (N3): the reader's values in its controller's status,
    besides the clock of rule 7: per publisher gid that it refused, `refused/<gid as 32 lowercase hex digits>` with
@@ -977,6 +1003,30 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
      `--key 'robot/command/*'` does.
    - A plain put of `play` on the node's control key that asks for command channels (by `commands` or by keys that
      can name one) is refused, as review finding I4 asks. Only a checked request plays them.
+   - **Decided 2026-11-29 (B5 of the third review):** the answer binds the process. `xblick play` takes a checked
+     `play` request over its control key that asks for command channels only when it was started with `--commands`
+     or its question was answered yes (`Recorder(remote_commands=...)`); otherwise the request is refused. The record
+     and play node `xblick recorder` has no terminal and takes such a checked request.
+   - **Decided 2026-11-29 (B6):** a wrench (`geometry_msgs/msg/WrenchStamped`), joint state or tf channel whose
+     recorded name or topic has a part `target`, `reference`, `desired`, `setpoint`, `goal` or `cmd` is a command
+     channel (`recording.names_a_target`), whatever the tables say. Before `xblick play` plays a channel that needs
+     no question, it looks at ROS's graph for 1 s (`recording.live_channels`): a channel whose topic already has a
+     live publisher of another session joins the channels that need confirmation, and the question names that
+     publisher's node ("/tf is already published by /robot_state_publisher"). `--commands` or the answer confirms
+     it, a `--key` alone does not. The record and play node does not look.
+   - **Decided 2026-11-29 (B3):** a playback of command channels keeps the recorded pace or ends. While command
+     channels play, a change of `rate` and a seek (`position_s`) are refused with one line, by every path (the
+     parameters, `xblick param`, the terminal interface). The rate is given at the start, and the question names a
+     rate other than 1. When a command channel's message is due more than one recorded period of its channel at the
+     rate ago, and at least 50 ms (`COMMAND_LATE_S`), the player does not send the missed messages at once: the
+     command channels end with one line that says how far the playback got, and the other channels go on. Command
+     channels play only with pace `wall`. TODO(David): commands in lockstep with a simulation's clock.
+   - **Decided 2026-11-29 (B4):** a playback with a command sender starts only when the sender is ready: a reader
+     matched, its clock fresh and its subscription in ROS's graph. It waits up to `command_wait_s`
+     (`--command-wait`, 5 s, `COMMAND_WAIT_S`); the pace then starts from the recording's first message. Without a
+     ready reader the playback ends with one line and plays nothing. The first reader's session is pinned (the
+     sender's `target`): when its subscription goes (the reader closed or restarted), its clock stops, or a command
+     is not sent, the command channels end with one line. The playback never goes on with another session by itself.
    - **Decided 2026-11-29 (review N5):** a confirmation holds for one playback. A position set after the playback
      ended starts a new playback, which leaves every command channel out. A loop repeats the commands, so a looped
      playback plays command channels only with `commands` given with the loop (`--loop --commands`): `xblick play

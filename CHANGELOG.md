@@ -119,6 +119,25 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - `xblick play` takes every channel that is not camera or sensor data (an allow-list by type, `recording.plain_data`) as a command channel, which plays only when confirmed: ros2_control's `/forward_position_controller/commands`, Isaac Sim's `/joint_command`, nav2's `/goal_pose`, a type of another program, actions' and services' topics, and a controller's status played without `zid` and `clock_ns` (they played unasked, or a replayed clock stopped every live command sender); the test also takes the topic with `--prefix`.
 - `xblick play` of a controller's command topic `/<X>/command` sends each command through a command sender with a new command object for the live controller (every command reader refused the replayed commands); `--command-node ZID` names the controller when several statuses come.
 - A confirmation of command channels holds for one playback: a position set after the end starts a playback without them, `--loop` plays them only with `--commands`, and a playback with command channels that did not start looped cannot be looped later.
+- A playback of command channels keeps the recorded pace or ends: a rate change and a seek are refused while they
+  play (the rate is given at the start, and the question names it), a player that falls behind ends its command
+  channels with one line instead of sending the missed commands at once (they went out with 0 ms gaps, and a seek
+  played them twice), and command channels play only with `--pace wall`.
+- A playback of a controller's commands waits for its controller before the pace starts (`--command-wait`, 5 s, then
+  it ends with one line) and pins that controller: when its reader goes or restarts, or its clock stops, the command
+  channels end with one line (it started mid-recording, and followed a new session by itself).
+- `xblick play` binds its answer: its control key refuses a `play` request with command channels unless it was
+  started with `--commands` or the answer was yes (`Recorder(remote_commands=...)`); `xblick recorder` takes such a
+  checked request as before.
+- `xblick play` asks before it plays into a live system: a channel that would play unasked whose topic already has a
+  live publisher of another program joins the question, which names that publisher's node; a wrench, joint state or tf
+  channel with a part `target`, `reference`, `desired`, `setpoint`, `goal` or `cmd` in its name is a command channel.
+- C++ `ros::CommandReader` behaves as Python's `CommandSubscriber`: it decodes the payload and refuses one that does
+  not decode (`payload`) without stopping, refuses `stale` and `age` stamps, and a full queue drops its oldest command
+  (`overrun`) and keeps the newest (it took stale and old stamps, stopped for good on a bad payload, and refused the
+  newest commands as `full`); Python's queue has the same bound (`depth`, 64; it had none), and an exception of
+  `on_refused` no longer stops the Python reader. Destroying a C++ reader is safe against a refusal in Zenoh's thread,
+  refuses the waiting commands as `closed`, and `execute()` runs one command at a time.
 ### Known limit
 
 - ROS 2 Jazzy is no target: a Jazzy reader gets no images, compressed images or clouds from our publishers or from Lyrical publishers. Other types work.

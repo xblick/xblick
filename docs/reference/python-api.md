@@ -268,7 +268,14 @@ What the command object adds to each class:
   publisher not in ROS's graph, past its deadline or more than `max_ahead` (1 s) ahead, or with a count that does
   not advance from the last one of its publisher and start or jumps more than 2^20 ahead of it; it checks the
   deadline again before each callback. A callback that raises stops it for good: `check()` raises the error, every
-  later command is refused (`stopped`), nothing is queued, and the status says `commands_stopped`.
+  later command is refused (`stopped`), nothing is queued, and the status says `commands_stopped`. An exception of
+  `on_refused` does not stop it: it is caught, counted (`on_refused_errors`) and said in one line.
+- `CommandSubscriber(..., depth=64)`: at most `depth` commands wait for the callback. A command that finds the queue
+  full drops the oldest waiting one, which is refused `overrun`, and waits itself, so a slow controller acts on the
+  newest target. `close()` refuses the commands still waiting as `closed`, counted and said in one line. Each
+  refusal's reason names its case and publisher, `(<case>, publisher <8 hex digits>)`; the payload's cases are
+  `payload`, `age` and `stale` on receipt, and `late` and `age` right before the callback. C++'s
+  `ros::CommandReader` gives each sample the same case.
 - `ControllerPublisher.status(values)`: puts `zid` and `clock_ns` into the status, the clock that senders follow,
   and the session's command readers' refusals per publisher (`refused/<gid>`) and `commands_stopped`.
 

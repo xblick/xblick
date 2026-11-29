@@ -136,7 +136,13 @@ These rules apply:
   `ros::CommandReader::status_values()`). Without that status, a client sends nothing: it counts the commands as
   unsent and says it in one line every 5 s.
 - `CommandPublisher.send()` returns None for a command it did not send, in place of the stamp.
-- A controller whose command callback raises takes no more commands: `check()` raises, and its status says so.
+- A controller whose command callback raises takes no more commands: `check()` raises, and its status says so. An
+  exception of `on_refused` is caught and counted; it does not stop the reader.
+- A command reader holds at most 64 commands for its callback (`depth`). When the queue is full, the oldest waiting
+  command is refused `overrun` and the newest waits, in Python and in C++. In 0.5 Python's queue had no bound.
+- C++'s `ros::CommandReader` decodes and checks the payload as Python's `CommandSubscriber` does: a payload that does
+  not decode is refused `payload` instead of stopping the reader in the application's `run`, and the stamp checks
+  `stale` and `age` apply. `Command::message` holds the decoded `RobotState`. The case `full` is gone (`overrun`).
 - `session.CommandQuery` takes `ros_head` and `command` as keywords only, and both are on by default: it refuses a
   ROS request without our command object. A server that executed such requests before, with the old defaults,
   passes `command=False`; a queryable on a key of ours passes `ros_head=False`. C++'s `xblick::CommandQuery` takes
@@ -174,7 +180,11 @@ it leaves them out with one line, and `--commands` plays them. A `--key` that na
 0.5, so a script that played commands with such a pattern needs no change, unless it loops: `--loop` plays command
 channels only with `--commands`. A script that played a type of another program without `--commands` names it with
 `--key` or gives `--commands`. A controller's commands go out with a new command object for the live controller
-([recording guide](recording.md#playback)).
+([recording guide](recording.md#playback)). A channel whose topic already has a live publisher of another program
+asks too, and `--key` alone does not play it. A playback of command channels waits for its controller before it
+starts (`--command-wait`, 5 s), keeps its rate and allows no seek, and its command channels end when it falls behind
+or its controller goes. `xblick play` without `--commands` and without a yes refuses a `play` request with commands
+over its control key; a script that sent one starts it with `--commands` or uses `xblick recorder`.
 
 ## A node author
 
