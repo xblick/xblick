@@ -1,19 +1,95 @@
 """Queries of a session just opened behind a router (the default setup of every command line tool): through the
 router the queryables become known to the new session some 0.1-0.3 s later, and a query sent before ends at once
 without a reply. Reads are asked again until a first reply (session.ask); each test counts how often the queryable
-ran."""
+ran.
+
+In 0.6 the parameters, the controller manager and the torque step are ROS services (spec 9.5, 9.7): complete
+queryables on ROS's keys, asked with ROS's attachment and target ALL_COMPLETE, our object after its 33 bytes. Their
+stand-ins below are such services (``Network.serve`` with a service name); a stand-in without our object in its
+answer is a stock ROS node's. The recorder's control and status stay on keys of ours (``xblick/<domain>/...``, spec
+11). Plain test keys (``t/...``) show the query rules themselves."""
 
 import threading
 import time
 
 import pytest
+import zenoh
 from test_camera import free_port
 from test_tui import open_router
 
-from xblick import cli, controller_manager
+from xblick import cli, controller_manager, ros, topics
 from xblick.camera import CameraPublisher, wait_for_info
-from xblick.msg import ControllerState, ListControllersResponse
-from xblick.session import NotReached, ask, ask_once, open_session, replies
+from xblick.msg import ControllerState, ListControllersRequest, ListControllersResponse, ListParametersRequest
+from xblick.parameters import ROS_SERVICES
+from xblick.session import READ_OBJECT, NotReached, ask, ask_once, make_config, open_session, replies
+
+DOMAIN = ros.domain_from(None)  # every session below: ROS_DOMAIN_ID, else 0
+SERVICE_TYPES = {**ROS_SERVICES, **controller_manager.SERVICE_TYPES}  # a service's type by its last part
+READS = {"list_parameters": ListParametersRequest([], 0), "list_controllers": ListControllersRequest()}
+
+
+def is_service(name: str) -> bool:
+    """A name of ours that is a ROS service of the parameters or the controller manager (its last part)."""
+    return name.rsplit("/", 1)[-1] in SERVICE_TYPES
+
+
+def type_of(name: str) -> str:
+    return SERVICE_TYPES[name.rsplit("/", 1)[-1]]
+
+
+def service_key(name: str) -> str:
+    """The ROS key of the service ``name`` (``t/node/set_parameters``: the service ``/t/node/set_parameters``)."""
+    return ros.data_key(DOMAIN, topics.topic(name), type_of(name), ros.hash_of(type_of(name)))
+
+
+def own(name: str) -> str:
+    """A key of ours (spec 11): ``rec/status`` -> ``xblick/<domain>/rec/status``."""
+    return topics.own(DOMAIN, name)
+
+
+def ros_reply(query, payload: bytes, tail=None):
+    """A ROS service's reply: ROS's 33 bytes (the request's sequence number and client gid), ``tail`` after them."""
+    request = ros.decode_attachment(query.attachment.to_bytes() if query.attachment is not None else None)
+    query.reply(query.key_expr, payload, attachment=ros.encode_attachment(request.seq, time.time_ns(), request.gid,
+                                                                          tail))
+
+
+def tail_of(attachment) -> dict | None:
+    """Our object after ROS's 33 bytes of an attachment (None for none)."""
+    return ros.decode_attachment(attachment.to_bytes()).tail_object() if attachment is not None else None
+
+
+def client_of(s, name: str) -> ros.RosClient:
+    return s.ros.node.client(topics.topic(name), type_of(name))
+
+
+def ros_replies(s, name: str, timeout: float, payload=None, tail=READ_OBJECT) -> list:
+    """One request to the service ``name`` as our client sends it (ROS's 33 bytes, ``tail`` after them)."""
+    client = client_of(s, name)
+    try:
+        payload = bytes(READS[name.rsplit("/", 1)[-1]].serialize()) if payload is None else payload
+        return replies(s, client.key, timeout, **client.request_options(payload, tail))
+    finally:
+        client.close()
+
+
+def ros_command(s, name: str, timeout: float, to=None, payload: bytes = b"") -> list:
+    """session.command to the service ``name`` (ROS's attachment, our object with node and deadline after it)."""
+    client = client_of(s, name)
+    try:
+        return command(s, client.key, timeout, to, client, payload=payload)
+    finally:
+        client.close()
+
+
+def ros_target(s, name: str, timeout: float):
+    """session.one_node on the read service ``name`` (its answer's object after ROS's 33 bytes)."""
+    client = client_of(s, name)
+    try:
+        return one_node(s, client.key, timeout, ros_head=True,
+                        **client.request_options(bytes(READS[name.rsplit("/", 1)[-1]].serialize()), READ_OBJECT))
+    finally:
+        client.close()
 
 
 class Network:
@@ -31,8 +107,11 @@ class Network:
 
     def serve(self, key: str, answer=lambda query: b"ok", delay: float = 0.0, server=None, name: str | None = None):
         """A queryable on ``key`` that counts its queries (in ``calls[name or key]``); ``answer(query)`` the reply's
-        payload, None: no reply; ``server``: another serving session (a second node)."""
+        payload, None: no reply; ``server``: another serving session (a second node). A ``key`` that names a service
+        of the parameters or the controller manager (``is_service``) is that ROS service, as a stock ROS node serves
+        it: complete, on its ROS key, its replies with ROS's 33 bytes and nothing after them (no object of ours)."""
         name = name or key
+        service = is_service(key)
 
         def handle(query):
             with self._lock:
@@ -41,9 +120,13 @@ class Network:
                 time.sleep(delay)
             payload = answer(query)
             if payload is not None:
-                query.reply(query.key_expr, payload)
+                if service:
+                    ros_reply(query, payload)
+                else:
+                    query.reply(query.key_expr, payload)
 
-        self._queryables.append((server or self.server).declare_queryable(key, handle))
+        self._queryables.append((server or self.server).declare_queryable(
+            service_key(key) if service else key, handle, complete=service))
         self.calls[name] = 0
 
     def second_server(self):
@@ -52,9 +135,14 @@ class Network:
         return self._sessions[-1]
 
     def new_session(self):
-        # no declaration and no part in ROS 2: the queries right after the start below are those of a bare session (a
-        # declaration's or a ROS node's own exchange with the router delays the first query a little)
-        return open_session(connect=self.endpoint, listen=["127.0.0.1:0"], declare=False, ros_options=False)
+        """A plain Zenoh session, no declaration and no ROS node: the queries right after the start below are those of
+        a bare session (a declaration's or a ROS node's own exchange with the router delays the first query a
+        little)."""
+        return zenoh.open(make_config(connect=self.endpoint, listen=["127.0.0.1:0"]))
+
+    def new_node(self):
+        """A program's session (a ROS node, no declaration): for the clients of ROS services."""
+        return open_session(connect=self.endpoint, listen=["127.0.0.1:0"], declare=False)
 
     def close(self):
         for q in self._queryables:
@@ -96,7 +184,7 @@ def test_xblick_hz_knows_a_point_cloud_stream_from_a_new_session(network):
     publisher = CameraPublisher(network.server, "t/info/color", encoding="rgb8", frame_id="cam")
     try:
         for _ in range(3):
-            with network.new_session() as s:
+            with network.new_node() as s:
                 (record,) = wait_for_info(s, "t/info/color", 2.0)
                 assert record["kind"] == "image"
                 assert not cli._is_cloud(s, "t/info/color")
@@ -109,7 +197,7 @@ def test_the_controller_managers_reads_from_a_new_session(network):
     network.serve("robot/controller_manager/list_controllers",
                   lambda q: bytes(ListControllersResponse([state]).serialize()))
     for _ in range(3):
-        with network.new_session() as s:
+        with network.new_node() as s:
             assert controller_manager.ControllerManager(s, "robot", timeout=2.0).states() == {"arms": "active"}
     assert network.calls["robot/controller_manager/list_controllers"] == 3
 
@@ -316,9 +404,9 @@ def test_a_parameter_set_runs_the_nodes_writer_once(network):
     params.declare("x", 0.0, write=write)
     try:
         for i in range(1, 4):
-            with network.new_session() as s:
+            with network.new_node() as s:
                 assert ParameterClient(s, "t/w/node", 2.0).set({"x": float(i)})[0].successful
-        with network.new_session() as s:
+        with network.new_node() as s:
             with pytest.raises(NoAnswer, match="sent once with a deadline, no answer within 0.3 s"):
                 ParameterClient(s, "t/w/node", 0.3).set({"x": 9.0})
         time.sleep(1.5)
@@ -340,31 +428,28 @@ def test_two_nodes_on_one_key_get_no_command(network):
     manager(network)
     manager(network, server=second, name_suffix=" (second)")
     for service in ("status", "control"):
-        network.serve(f"xblick/rec/{service}", lambda q: json.dumps({"state": "idle", "play": None}).encode())
-        network.serve(f"xblick/rec/{service}", lambda q: json.dumps({"state": "idle", "play": None}).encode(),
-                      server=second, name=f"xblick/rec/{service} (second)")
+        network.serve(f"xblick/{DOMAIN}/rec/{service}", lambda q: json.dumps({"state": "idle", "play": None}).encode())
+        network.serve(f"xblick/{DOMAIN}/rec/{service}", lambda q: json.dumps({"state": "idle", "play": None}).encode(),
+                      server=second, name=f"xblick/{DOMAIN}/rec/{service} (second)")
     try:
         time.sleep(0.5)
-        with network.new_session() as s:
+        with network.new_node() as s:
             # a session just opened links to the serving sessions one after the other: its read before a command
             # may see one node only (the documented limit). Wait until it sees both nodes of every key.
-            deadline = time.monotonic() + 10.0
-            for key in ("t/two/node/list_parameters", f"{M}/list_controllers", "xblick/rec/status"):
-                while len([r for r in replies(s, key, 1.0) if r.ok]) < 2:
-                    assert time.monotonic() < deadline, f"the new session sees fewer than 2 nodes at {key}"
-                    time.sleep(0.1)
-            with pytest.raises(RuntimeError, match="not sent: 2 nodes answer t/two/node/list_parameters"):
+            for key in ("t/two/node/list_parameters", f"{M}/list_controllers", f"xblick/{DOMAIN}/rec/status"):
+                knows_all(s, key, 2, timeout=10.0)
+            with pytest.raises(RuntimeError, match="not sent: 2 nodes answer /t/two/node/list_parameters"):
                 ParameterClient(s, "t/two/node", 2.0).set({"x": 1.0})
             for call in (lambda m: m.create("arms", "Impedance", {}), lambda m: m.switch(activate=["arms"]),
                          lambda m: m.unload("arms")):
-                with pytest.raises(RuntimeError, match="not sent: 2 nodes answer robot/controller_manager/list_cont"):
+                with pytest.raises(RuntimeError, match="not sent: 2 nodes answer /robot/controller_manager/list_c"):
                     call(controller_manager.ControllerManager(s, "robot", timeout=2.0))
-            with pytest.raises(RuntimeError, match="not sent: 2 nodes answer xblick/rec/status"):
+            with pytest.raises(RuntimeError, match=f"not sent: 2 nodes answer xblick/{DOMAIN}/rec/status"):
                 recording.request(s, "rec", "record", timeout=2.0)
         assert writes == {"a": [], "b": []}
         for service in ("create_controller", "switch_controller", "unload_controller"):
             assert network.calls[f"{M}/{service}"] == 0 and network.calls[f"{M}/{service} (second)"] == 0
-        assert network.calls["xblick/rec/control"] == 0 and network.calls["xblick/rec/control (second)"] == 0
+        assert network.calls[own("rec/control")] == 0 and network.calls[own("rec/control") + " (second)"] == 0
     finally:
         for params in nodes:
             params.close()
@@ -374,13 +459,13 @@ def test_the_controller_managers_commands_run_once(network):
     manager(network)
     controller(network)
     for _ in range(3):
-        with network.new_session() as s:
+        with network.new_node() as s:
             controller_manager.ControllerManager(s, "robot", timeout=2.0).create("arms", "Impedance", {"a": 1})
-        with network.new_session() as s:
+        with network.new_node() as s:
             assert controller_manager.ControllerManager(s, "robot", timeout=2.0).switch(activate=["arms"]) == "switched"
-        with network.new_session() as s:
+        with network.new_node() as s:
             controller_manager.ControllerManager(s, "robot", timeout=2.0).unload("arms")
-        with network.new_session() as s:
+        with network.new_node() as s:
             controller_manager.torque_step(s, "robot/controller/arms", "joint1", 1.0, 0.1)
     assert {k: v for k, v in network.calls.items() if "list" not in k} == {
         f"{M}/create_controller": 3, f"{M}/switch_controller": 3, f"{M}/unload_controller": 3,
@@ -397,7 +482,7 @@ def test_a_controller_command_without_an_answer_is_not_repeated(network, which):
         controller(network, answer=False)
     else:
         network.serve(key, lambda q: None)
-    with network.new_session() as s:
+    with network.new_node() as s:
         m = controller_manager.ControllerManager(s, "robot", timeout=0.5)
         call = {"create": lambda: m.create("arms", "Impedance", {}, timeout=0.5),
                 "switch": lambda: m.switch(activate=["arms"], timeout=0.0),
@@ -411,17 +496,17 @@ def test_a_controller_command_without_an_answer_is_not_repeated(network, which):
 
 
 def recorder(network, control):
-    network.serve("xblick/rec/status", lambda q: json.dumps({"state": "idle", "play": None}).encode())
-    network.serve("xblick/rec/control", control)
+    network.serve(f"xblick/{DOMAIN}/rec/status", lambda q: json.dumps({"state": "idle", "play": None}).encode())
+    network.serve(f"xblick/{DOMAIN}/rec/control", control)
 
 
 def test_a_recorder_command_runs_once(network):
     recorder(network, lambda q: json.dumps({"v": recording.REPLY_VERSION, "ok": True,
                                             "result": {"state": "recording"}}).encode())
     for _ in range(3):
-        with network.new_session() as s:
+        with network.new_node() as s:
             assert recording.request(s, "rec", "record", timeout=2.0) == {"state": "recording"}
-    assert network.calls["xblick/rec/control"] == 3
+    assert network.calls[f"xblick/{DOMAIN}/rec/control"] == 3
 
 
 @pytest.mark.parametrize("kind", ["silent", "slow"])
@@ -430,11 +515,11 @@ def test_a_recorder_command_without_an_answer(network, kind):
     recorder(network, (lambda q: None) if kind == "silent" else
              (lambda q: (time.sleep(1.0), json.dumps({"v": recording.REPLY_VERSION, "ok": True,
                                                       "result": {}}).encode())[1]))
-    with network.new_session() as s:
-        with pytest.raises(NoAnswer, match="xblick/rec/control: sent once, no answer within 0.4 s"):
+    with network.new_node() as s:
+        with pytest.raises(NoAnswer, match=f"xblick/{DOMAIN}/rec/control: sent once, no answer within 0.4 s"):
             recording.request(s, "rec", "record", timeout=0.4)
     time.sleep(1.2)
-    assert network.calls["xblick/rec/control"] == 1
+    assert network.calls[f"xblick/{DOMAIN}/rec/control"] == 1
 
 
 @pytest.mark.skipif(not __import__("os").environ.get("XBLICK_CPP_BUILD"), reason="XBLICK_CPP_BUILD is not set")
@@ -472,6 +557,11 @@ def test_a_cpp_parameter_set_runs_the_writer_once(network, slow):
         params.close()
 
 
+def its_lines(err: str) -> str:
+    """A command's stderr without the line of its ROS node (session.open_from_args)."""
+    return "".join(line for line in err.splitlines(keepends=True) if not line.startswith("xblick param: ROS 2 node "))
+
+
 def test_the_command_line_says_which_case_it_was(network, capsys):
     """xblick param --set: "not sent" (two nodes) and "sent once ... it may still be executed" each as one line."""
     from xblick.parameters import Parameters
@@ -483,16 +573,16 @@ def test_the_command_line_says_which_case_it_was(network, capsys):
     twins = [Parameters(session, "node", "t/twin") for session in (network.server, second)]
     for twin in twins:
         twin.declare("x", 0.0)
-    endpoint = ["--connect", network.endpoint[0], "--listen", "tcp/127.0.0.1:0", "--no-ros"]  # its lines alone
+    endpoint = ["--connect", network.endpoint[0], "--listen", "tcp/127.0.0.1:0"]
     try:
         time.sleep(0.5)
         assert cli.main(["param", "--node", "t/cli/node", "--set", "x:=9.0", "--timeout", "0.5", *endpoint]) == 1
-        err = capsys.readouterr().err
-        assert err == ("xblick param: t/cli/node/set_parameters: sent once with a deadline, no answer within 0.5 s: it "
-                       "may have been executed, and it may still be executed unless its receiver checks the deadline, "
-                       "which this program cannot tell; not sent again\n"), err
+        err = its_lines(capsys.readouterr().err)
+        assert err == ("xblick param: /t/cli/node/set_parameters: sent once with a deadline, no answer within 0.5 s: "
+                       "it may have been executed, and it may still be executed unless its receiver checks the "
+                       "deadline, which this program cannot tell; not sent again\n"), err
         assert cli.main(["param", "--node", "t/twin/node", "--set", "x:=1.0", *endpoint]) == 1
-        err = capsys.readouterr().err
+        err = its_lines(capsys.readouterr().err)
         assert err.startswith("xblick param: ") and "2 nodes answer" in err and err.count("\n") == 1, err
         time.sleep(1.2)
         assert writes == [9.0]
@@ -523,7 +613,11 @@ def knows_all(session, key: str, nodes: int, timeout: float = 5.0, read: float =
     learns each one's queryables over its link: until then a query reaches only some of them (seen in CI: the busy one
     alone, so that the check before a set saw only its late reply)."""
     end = time.monotonic() + timeout
-    while len(got := [r for r in replies(session, key, read) if r.ok is not None]) < nodes:
+
+    def ask_all():  # a service as our client reads it (ROS's attachment, READ_OBJECT)
+        return ros_replies(session, key, read) if is_service(key) else replies(session, key, read)
+
+    while len(got := [r for r in ask_all() if r.ok is not None]) < nodes:
         assert time.monotonic() < end, f"{key}: {len(got)} of {nodes} nodes reached within {timeout:g} s"
         time.sleep(0.05)
 
@@ -540,10 +634,10 @@ def test_a_busy_second_node_gets_no_set(network):
     b = Parameters(second, "node", "t/busy")
     b.declare("x", 0.0, write=lambda v: (writes["b"].append(v), time.sleep(3.0)))
     try:
-        with network.new_session() as s:
+        with network.new_node() as s:
             knows_all(s, "t/busy/node/list_parameters", 2)
             busy(b)
-            with pytest.raises(RuntimeError, match="not sent: 1 node\\(s\\) answered t/busy/node/list_parameters, and "
+            with pytest.raises(RuntimeError, match="not sent: 1 node\\(s\\) answered /t/busy/node/list_parameters, and "
                                                    "the query was still open at its timeout \\(a second node, or the "
                                                    "answering node"):
                 ParameterClient(s, "t/busy/node", 1.0).set({"x": 2.0})
@@ -589,7 +683,7 @@ def test_a_second_manager_that_answers_its_read_late_or_not_at_all(network, read
     # per serving session, its declarations in order); the second's list cannot tell (late, or no reply)
     for server, name in ((network.server, "known"), (second, "second known")):
         network.serve("t/known", server=server, name=name)
-    with network.new_session() as s:
+    with network.new_node() as s:
         knows_all(s, "t/known", 2)  # else the second manager "appears later" to the check (best effort)
         m = controller_manager.ControllerManager(s, "robot", timeout=1.0)
         if read == "slow":
@@ -612,7 +706,7 @@ def test_a_second_torque_step_server_without_parameters_gets_the_step(network):
     second = network.second_server()
     network.serve("robot/controller/arms/torque_step", lambda q: bytes(TorqueStepResponse(True, "").serialize()),
                   server=second, name="second step")
-    with network.new_session() as s:
+    with network.new_node() as s:
         with pytest.raises(SeveralExecuted, match="robot/controller/arms/torque_step: sent, and 2 nodes answered"):
             controller_manager.torque_step(s, "robot/controller/arms", "j", 1.0, 0.1)
     assert network.calls["robot/controller/arms/torque_step"] == 1 and network.calls["second step"] == 1
@@ -623,9 +717,9 @@ def test_a_read_slower_than_its_timeout_stops_the_command(network):
     0.5.2: fails safe); its switch ran 0 times."""
     network.serve(f"{M}/list_controllers", lambda q: bytes(ListControllersResponse([STATE]).serialize()), delay=1.5)
     network.serve(f"{M}/switch_controller", lambda q: bytes(SwitchControllerResponse(True, "").serialize()))
-    with network.new_session() as s:
+    with network.new_node() as s:
         started = time.monotonic()
-        with pytest.raises(TimeoutError, match="not sent: no node answered robot/controller_manager/"
+        with pytest.raises(TimeoutError, match="not sent: no node answered /robot/controller_manager/"
                                                "list_controllers in time"):
             controller_manager.ControllerManager(s, "robot", timeout=1.0).switch(activate=["arms"])
         took = time.monotonic() - started
@@ -637,11 +731,11 @@ def test_a_read_slower_than_its_timeout_stops_the_command(network):
 def test_send_command_goes_through_request(network):
     """recording.send_command is request (checked, sent once) and then the node's status."""
     recorder(network, lambda q: json.dumps({"v": recording.REPLY_VERSION, "ok": True, "result": {}}).encode())
-    with network.new_session() as s:
+    with network.new_node() as s:
         assert recording.send_command(s, "rec", "record") == {"state": "idle", "play": None}
-        with pytest.raises(TimeoutError, match="not sent: no node answered xblick/nobody/status"):
+        with pytest.raises(TimeoutError, match=f"not sent: no node answered xblick/{DOMAIN}/nobody/status"):
             recording.request(s, "nobody", "record", timeout=0.5)
-    assert network.calls["xblick/rec/control"] == 1
+    assert network.calls[f"xblick/{DOMAIN}/rec/control"] == 1
 
 
 @pytest.mark.skipif(not __import__("os").environ.get("XBLICK_CPP_BUILD"), reason="XBLICK_CPP_BUILD is not set")
@@ -665,7 +759,7 @@ def test_a_cpp_set_with_a_busy_second_node(network):
         busy(b)
         out = subprocess.run([probe, "--connect", network.endpoint[0], "--listen", "tcp/127.0.0.1:0", "--params",
                               "t/cbusy/node", "--set", "x:=2.0"], capture_output=True, text=True, timeout=30)
-        assert out.returncode != 0 and "not sent: 1 node(s) answered t/cbusy/node/list_parameters, and the query " \
+        assert out.returncode != 0 and "not sent: 1 node(s) answered /t/cbusy/node/list_parameters, and the query " \
                                        "was still open at its timeout" in \
             out.stderr, out.stderr
         time.sleep(5.0)
@@ -686,8 +780,8 @@ def test_one_slow_node_is_not_taken_for_a_second(network):
     try:
         time.sleep(0.5)
         busy(a)
-        with network.new_session() as s:
-            with pytest.raises(TimeoutError, match="not sent: no node answered t/slow1/node/list_parameters in time"):
+        with network.new_node() as s:
+            with pytest.raises(TimeoutError, match="not sent: no node answered /t/slow1/node/list_parameters in time"):
                 ParameterClient(s, "t/slow1/node", 1.0).set({"x": 2.0})
         time.sleep(3.0)
         assert writes == [1.0]  # its own local set only
@@ -702,15 +796,16 @@ def test_a_node_that_holds_the_query_after_its_reply(network):
     query"). Its switch ran 0 times."""
     def reply_then_hold(payload):
         def handle(query):
-            query.reply(query.key_expr, payload)
+            ros_reply(query, payload)
             time.sleep(1.5)  # still inside the callback: the query is not finalized
 
         return handle
 
-    network.server.declare_queryable(f"{M}/list_controllers",
-                                     reply_then_hold(bytes(ListControllersResponse([STATE]).serialize())))
+    network._queryables.append(network.server.declare_queryable(
+        service_key(f"{M}/list_controllers"), reply_then_hold(bytes(ListControllersResponse([STATE]).serialize())),
+        complete=True))
     network.serve(f"{M}/switch_controller", lambda q: bytes(SwitchControllerResponse(True, "").serialize()))
-    with network.new_session() as s:
+    with network.new_node() as s:
         time.sleep(0.5)
         with pytest.raises(RuntimeError, match="not sent: 1 node\\(s\\) answered .*list_controllers, and the query was "
                                                "still open at its timeout \\(a second node, or the answering node "
@@ -727,7 +822,7 @@ def test_a_command_reaches_every_queryable_of_its_key():
     queryable sets ``complete`` and no query sets a ``target``. The behaviour itself, two queryables that both get a
     command, is pinned by test_a_second_torque_step_server_without_parameters_gets_the_step.
 
-    One exception, on ROS 2's keys only (``--ros``, ros.py): a ROS service is a complete queryable and a ROS client
+    One exception, on ROS 2's keys only (ros.py): a ROS service is a complete queryable and a ROS client
     queries with target ALL_COMPLETE, as rmw_zenoh does, because ROS's clients reach no other queryable. ROS's keys
     (``<domain>/<name>/<pkg>::srv::dds_::<Name>_/RIHS01_<hash>``) never match one of our keys, so no query on our keys
     meets a complete queryable. Exactly these lines of ros.py are allowed."""
@@ -750,7 +845,11 @@ def test_a_command_reaches_every_queryable_of_its_key():
         "cpp/src/parameters.cpp": {
             "options.complete = true;  // as ros::Service: ROS clients query with target ALL_COMPLETE": 1},
         # C++ test_ros.cpp: listed() asks list_parameters as a ROS client does, on a key of ros::data_key
-        "cpp/tests/test_ros.cpp": {"options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // as ROS clients ask": 1}}
+        "cpp/tests/test_ros.cpp": {"options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // as ROS clients ask": 1},
+        # C++ replies() with ROS's attachment (camera.hpp): a ROS service's request, as ros.RosClient's
+        "cpp/src/camera.cpp": {
+            "options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // a ROS service call (rule 9.5): every complete queryable":
+            1}}
     found, allowed = [], {}
     for f in files:
         name = str(f.relative_to(root))
@@ -783,10 +882,6 @@ def set_request(name: str, value) -> bytes:
     from xblick.msg import Parameter, ParameterValue, SetParametersRequest
 
     return bytes(SetParametersRequest([Parameter(name, ParameterValue.of(value))]).serialize())
-
-
-def record_of(attachment) -> dict | None:
-    return None if attachment is None else json.loads(attachment.to_bytes())
 
 
 def test_the_command_names_are_the_protocols():
@@ -868,12 +963,14 @@ def test_a_set_names_its_node_and_deadline(network):
     seen = []
     params = Parameters(network.server, "node", "t/named")
     params.declare("x", 0.0)
-    spy = network.server.declare_queryable(f"t/named/node/{SET}", lambda q: seen.append(record_of(q.attachment)))
+    # complete, as a service: the set's query (target ALL_COMPLETE) reaches it beside the node's
+    spy = network.server.declare_queryable(service_key(f"t/named/node/{SET}"),
+                                           lambda q: seen.append(tail_of(q.attachment)), complete=True)
     try:
-        with network.new_session() as s:
+        with network.new_node() as s:
             knows_all(s, "t/named/node/list_parameters", 1)
-            (read,) = [r.ok for r in replies(s, "t/named/node/list_parameters", 1.0) if r.ok is not None]
-            answer = record_of(read.attachment)
+            (read,) = [r.ok for r in ros_replies(s, "t/named/node/list_parameters", 1.0) if r.ok is not None]
+            answer = tail_of(read.attachment)
             assert answer[zs.COMMAND_FIELD] == 1 and answer["zid"] == node_id(network.server)
             assert answer["checked"] == [] and isinstance(answer["clock_ns"], int)
             client = ParameterClient(s, "t/named/node", 2.0)
@@ -891,14 +988,14 @@ def test_a_set_names_its_node_and_deadline(network):
 
 
 def test_an_older_receiver_gets_todays_command(network):
-    """New sender, older receiver: a read answered without the attachment (a queryable that knows nothing of it) gives
-    no target, the command goes out without any attachment, exactly as before 0.5.13, and the caller does not claim
-    a check (last_checked False)."""
+    """New sender, a receiver that does not take part (a stock ROS node: its answer has ROS's 33 bytes only): no
+    target, the command goes out with ROS's 33 bytes and nothing after them, and the caller does not claim a check
+    (last_checked False)."""
     seen = []
     network.serve(f"{M}/list_controllers", lambda q: bytes(ListControllersResponse([STATE]).serialize()))
-    network.serve(f"{M}/switch_controller", lambda q: (seen.append(q.attachment),
+    network.serve(f"{M}/switch_controller", lambda q: (seen.append(tail_of(q.attachment)),
                                                         bytes(SwitchControllerResponse(True, "ok").serialize()))[1])
-    with network.new_session() as s:
+    with network.new_node() as s:
         m = controller_manager.ControllerManager(s, "robot", timeout=2.0)
         assert m.switch(activate=["arms"]) == "ok" and not m.last_checked
     assert seen == [None] and network.calls[f"{M}/switch_controller"] == 1
@@ -909,39 +1006,44 @@ def test_an_older_receiver_ignores_the_attachment(network):
     its attachment (an older torque_step server beside new parameters): executed once, success as before, and the
     caller does not claim a check. The case "an older receiver ignores the attachment"."""
     zid = node_id(network.server)
-    network._queryables.append(network.server.declare_queryable(  # the read answered as by a receiver of 0.5.13
-        "robot/controller/arms/list_parameters",
-        lambda q: q.reply(q.key_expr, bytes(ListParametersResponse(["level"], []).serialize()),
-                          attachment=zs.answer_attachment(zid))))
+    network._queryables.append(network.server.declare_queryable(  # the read answered as by a receiver that checks
+        service_key("robot/controller/arms/list_parameters"),
+        lambda q: ros_reply(q, bytes(ListParametersResponse(["level"], []).serialize()),
+                            zs.answer_attachment(zid).encode()), complete=True))
     attachments = []
     network.serve("robot/controller/arms/torque_step",
-                  lambda q: (attachments.append(record_of(q.attachment)),
+                  lambda q: (attachments.append(tail_of(q.attachment)),
                              bytes(TorqueStepResponse(True, "").serialize()))[1])
-    with network.new_session() as s:
+    with network.new_node() as s:
         controller_manager.torque_step(s, "robot/controller/arms", "j", 1.0, 0.1)
-        to = one_node(s, "robot/controller/arms/list_parameters", 2.0)
-        ok = command(s, "robot/controller/arms/torque_step", 2.0, to, payload=b"x")
-        assert not zs.checked(ok[0], to)
+        to = ros_target(s, "robot/controller/arms/list_parameters", 2.0)
+        ok = ros_command(s, "robot/controller/arms/torque_step", 2.0, to, payload=b"x")
+        assert not zs.checked(ok[0], to, ros_head=True)
     assert network.calls["robot/controller/arms/torque_step"] == 2
     assert [a["node"] for a in attachments] == [zid, zid]  # it got the attachment and executed all the same
 
 
-def test_an_older_sender_is_served_as_before(network):
-    """Older sender, new receiver: a set without the attachment (as 0.5.0 to 0.5.12 send it: no target) is applied as
-    before, and the reply's attachment (which such a sender never reads) says nothing was checked."""
-    from xblick.parameters import Parameters
+def test_a_sender_without_our_object_is_a_stock_client(network):
+    """A set without our object after ROS's 33 bytes (no target: as a stock ROS client sends it, spec 5.2.4), or with
+    another program's bytes there, is a stock client's: refused with ROS_SETS_OFF (no --ros-params-writable), and the
+    reply's object says nothing was checked. 0.5's older senders (no attachment at all) have no place in 0.6."""
+    from xblick.msg import SetParametersResponse
+    from xblick.parameters import ROS_SETS_OFF, Parameters
 
     params = Parameters(network.server, "node", "t/old")
     params.declare("x", 0.0)
     try:
-        with network.new_session() as s:
+        with network.new_node() as s:
             knows_all(s, "t/old/node/list_parameters", 1)
-            (ok,) = command(s, f"t/old/node/{SET}", 2.0, payload=set_request("x", 4.0))
-            assert record_of(ok.attachment)["checked"] == [] and not zs.checked(ok, None)
-            (raw,) = [r for r in replies(s, f"t/old/node/{SET}", 2.0, payload=set_request("x", 5.0),
-                                         attachment=b"\x01not json")]  # another program's attachment
-            assert raw.ok is not None
-        assert params["x"] == 5.0
+            (ok,) = ros_command(s, f"t/old/node/{SET}", 2.0, payload=set_request("x", 4.0))
+            assert tail_of(ok.attachment)["checked"] == [] and not zs.checked(ok, None, ros_head=True)
+            (result,) = SetParametersResponse.deserialize(ok.payload.to_bytes()).results
+            assert not result.successful and result.reason == ROS_SETS_OFF
+            (raw,) = ros_replies(s, f"t/old/node/{SET}", 2.0, payload=set_request("x", 5.0),
+                                 tail=b"\x01not json")  # another program's bytes after ROS's 33
+            (result,) = SetParametersResponse.deserialize(raw.ok.payload.to_bytes()).results
+            assert not result.successful and result.reason == ROS_SETS_OFF
+        assert params["x"] == 0.0
     finally:
         params.close()
 
@@ -959,19 +1061,21 @@ def test_an_expired_command_is_not_executed(network, server, tmp_path):
         node = Parameters(network.server, "node", "t/exp")
         node.declare("x", 0.0, write=writes.append)
         read_key, key, payload = "t/exp/node/list_parameters", f"t/exp/node/{SET}", set_request("x", 1.0)
+        target, send, name = ros_target, ros_command, f"/{key}"
     else:
         pytest.importorskip("mcap")  # the record it refuses needs it (xblick[record])
         node = recording.Recorder(network.server, tmp_path, name="exp")
-        read_key, key, payload = "xblick/exp/status", "xblick/exp/control", json.dumps({"command": "record"})
+        read_key, key, payload = own("exp/status"), own("exp/control"), json.dumps({"command": "record"})
+        target, send, name = one_node, command, key
     try:
-        with network.new_session() as s:
+        with network.new_node() as s:
             knows_all(s, read_key, 1)
-            to = one_node(s, read_key, 2.0)
+            to = target(s, read_key, 2.0)
             assert to.node == node_id(network.server)
             late = CommandTarget(to.node, to.offset_ns - 10 * 10**9)
-            with pytest.raises(Expired, match=f"{key}: refused as expired: {key}: not executed: its deadline had "
+            with pytest.raises(Expired, match=f"{name}: refused as expired: {name}: not executed: its deadline had "
                                               "passed 8\\.") as error:
-                command(s, key, 2.0, late, payload=payload)
+                send(s, key, 2.0, late, payload=payload)
             assert not isinstance(error.value, (TimeoutError, NoAnswer))
             if server == "parameters":
                 assert node["x"] == 0.0 and writes == []
@@ -1003,7 +1107,7 @@ def test_a_busy_node_does_not_execute_a_set_after_the_sender_gave_up(network, ca
     params = Parameters(network.server, "node", "t/late")
     params.declare("x", 0.0, read=read, write=writes.append)
     try:
-        with network.new_session() as s, caplog.at_level(logging.WARNING, logger="xblick"):
+        with network.new_node() as s, caplog.at_level(logging.WARNING, logger="xblick"):
             knows_all(s, "t/late/node/list_parameters", 1)
             armed.set()
             with pytest.raises(NoAnswer, match="t/late/node/set_parameters: sent once with a deadline, no answer "
@@ -1028,9 +1132,9 @@ def test_a_busy_node_does_not_execute_a_set_after_the_sender_gave_up(network, ca
 def test_a_second_node_the_read_did_not_see(network, second, caplog):
     """Two nodes on one key, the read before the set answered by one only: here the second starts after the read
     (made so, not by timing: the read and the set are sent by hand, the second node declared between them, and the
-    session waits until it reaches it). A second node of 0.5.13 refuses the set (not meant for it): only the named node
-    applies it, the caller gets its answer and a warning. A second node that does not check (older) applies it too:
-    SeveralExecuted, as before 0.5.13."""
+    session waits until it reaches it). A second node of ours refuses the set (not meant for it): only the named node
+    applies it, the caller gets its answer and a warning. A second node that does not check (a stock service)
+    applies it too: SeveralExecuted."""
     import logging
 
     from xblick.parameters import Parameters
@@ -1040,9 +1144,9 @@ def test_a_second_node_the_read_did_not_see(network, second, caplog):
     a.declare("x", 0.0, write=writes["a"].append)
     b = None
     try:
-        with network.new_session() as s, caplog.at_level(logging.WARNING, logger="xblick"):
+        with network.new_node() as s, caplog.at_level(logging.WARNING, logger="xblick"):
             knows_all(s, "t/late2/node/list_parameters", 1)
-            to = one_node(s, "t/late2/node/list_parameters", 2.0)
+            to = ros_target(s, "t/late2/node/list_parameters", 2.0)
             other = network.second_server()
             if second == "new":
                 b = Parameters(other, "node", "t/late2")
@@ -1057,13 +1161,13 @@ def test_a_second_node_the_read_did_not_see(network, second, caplog):
                     SetParametersResponse([]).serialize()))[1], server=other, name="old set")
             knows_all(s, "t/late2/node/list_parameters", 2)
             if second == "new":
-                (ok,) = command(s, f"t/late2/node/{SET}", 2.0, to, payload=set_request("x", 1.0))
-                assert zs.checked(ok, to)
+                (ok,) = ros_command(s, f"t/late2/node/{SET}", 2.0, to, payload=set_request("x", 1.0))
+                assert zs.checked(ok, to, ros_head=True)
                 assert any("t/late2/node/set_parameters: executed by its node; 1 other node(s) on the key refused it "
                            "as not meant for them" in r.getMessage() for r in caplog.records)
             else:
                 with pytest.raises(SeveralExecuted, match="sent, and 2 nodes answered: each of them executed it"):
-                    command(s, f"t/late2/node/{SET}", 2.0, to, payload=set_request("x", 1.0))
+                    ros_command(s, f"t/late2/node/{SET}", 2.0, to, payload=set_request("x", 1.0))
         assert writes == {"a": [1.0], "b": [] if second == "new" else [1.0]}
     finally:
         a.close()
@@ -1081,11 +1185,11 @@ def test_a_command_meant_for_a_node_that_is_gone(network):
     params = Parameters(network.server, "node", "t/gone")
     params.declare("x", 0.0, write=writes.append)
     try:
-        with network.new_session() as s:
+        with network.new_node() as s:
             knows_all(s, "t/gone/node/list_parameters", 1)
             with pytest.raises(NoAnswer, match="no answer within 1 s: .*; 1 other node\\(s\\) refused it as not meant "
                                                "for them"):
-                command(s, f"t/gone/node/{SET}", 1.0, CommandTarget("0" * 32, 0), payload=set_request("x", 1.0))
+                ros_command(s, f"t/gone/node/{SET}", 1.0, CommandTarget("0" * 32, 0), payload=set_request("x", 1.0))
         assert writes == [] and params["x"] == 0.0
     finally:
         params.close()
@@ -1116,13 +1220,13 @@ def test_a_cpp_set_with_node_and_deadline(network, case):
     params.declare("x", 0.0, write=writes.append, read=read if case == "late" else None)
     extra = []
     if case == "checked":  # a spy beside the node (same session, no reply): it sees the attachment
-        extra.append(network.server.declare_queryable(f"t/cpp13/node/{SET}",
-                                                      lambda q: seen.append(record_of(q.attachment))))
+        extra.append(network.server.declare_queryable(service_key(f"t/cpp13/node/{SET}"),
+                                                      lambda q: seen.append(tail_of(q.attachment)), complete=True))
     if case == "second":
         zid = node_id(network.router)
 
         def second(query):
-            received = zs.CommandQuery(query, zid, f"t/cpp13/node/{SET}")
+            received = zs.CommandQuery(query, zid, f"/t/cpp13/node/{SET}", ros_head=True)
             try:
                 received.check_deadline()
             except zs.CommandRefused as refused:
@@ -1130,9 +1234,9 @@ def test_a_cpp_set_with_node_and_deadline(network, case):
                 zs.refuse(query, refused)
                 return
             writes.append("second")
-            query.reply(query.key_expr, b"")
+            ros_reply(query, b"")
 
-        extra.append(network.router.declare_queryable(f"t/cpp13/node/{SET}", second))
+        extra.append(network.router.declare_queryable(service_key(f"t/cpp13/node/{SET}"), second, complete=True))
     probe = os.path.join(os.environ["XBLICK_CPP_BUILD"], "xblick-cpp-probe")
     try:
         if case == "late":
@@ -1144,7 +1248,7 @@ def test_a_cpp_set_with_node_and_deadline(network, case):
                                             in out.stderr), out.stderr
             held.clear()
             release.set()
-            with network.new_session() as s:  # answered after the set's handling ended (one query at a time)
+            with network.new_node() as s:  # answered after the set's handling ended (one query at a time)
                 assert ParameterClient(s, "t/cpp13/node", 5.0).get(["x"])[0].value() == 0.0
             assert writes == []
         else:
@@ -1265,7 +1369,8 @@ def test_the_sender_refuses_absurd_deadlines():
         CommandTarget("z", 0).deadline_ns(86401.0)
 
 
-MALFORMED = [b'{"xblick_command": 1, "x": ' + b"[" * 20000 + b"]" * 20000 + b"}",  # below 64 KiB: reaches the JSON parser
+# the first below 64 KiB: it reaches the JSON parser
+MALFORMED = [b'{"xblick_command": 1, "x": ' + b"[" * 20000 + b"]" * 20000 + b"}",
              b'{"xblick_command": 1, "x": ' + b"[" * 100000 + b"]" * 100000 + b"}",  # refused by its size
              b'{"xblick_command": 1, "node": "x", "deadline_ns": ' + b"9" * 30 + b"}",
              b'{"xblick_command": tru', b'"xblick_command"\xff\xfe']
@@ -1282,14 +1387,20 @@ def test_no_attachment_ends_a_server(network, server, tmp_path):
         node = Parameters(network.server, "node", "t/bad")
         node.declare("x", 0.0, write=writes.append)
         read_key, key, payload = "t/bad/node/list_parameters", f"t/bad/node/{SET}", set_request("x", 1.0)
+
+        def malformed(s, attachment):  # ROS's 33 bytes, then the malformed object
+            return ros_replies(s, key, 5.0, payload=payload, tail=attachment)
     else:
         node = recording.Recorder(network.server, tmp_path, name="bad")
-        read_key, key, payload = "xblick/bad/status", "xblick/bad/control", json.dumps({"command": "record"})
+        read_key, key, payload = own("bad/status"), own("bad/control"), json.dumps({"command": "record"})
+
+        def malformed(s, attachment):
+            return replies(s, key, 5.0, payload=payload, attachment=attachment)
     try:
-        with network.new_session() as s:
+        with network.new_node() as s:
             knows_all(s, read_key, 1)
             for attachment in MALFORMED:
-                (reply,) = replies(s, key, 5.0, payload=payload, attachment=attachment)
+                (reply,) = malformed(s, attachment)
                 assert reply.err is not None and zs._schema(reply) == zs.INVALID_COMMAND, reply
                 assert "not executed" in reply.err.payload.to_string()
             if server == "parameters":
@@ -1316,7 +1427,7 @@ def test_a_node_the_set_is_not_meant_for_refuses_before_its_own_checks(network):
     params.declare("x", 0.0, range=(0.0, 1.0))
     params.declare("y", 0.0, read=lambda: 0.0)
     try:
-        with network.new_session() as s:
+        with network.new_node() as s:
             knows_all(s, "t/s1/node/list_parameters", 1)
             params._declared["y"].read = failing  # its reader fails from now on (set_parameters reads every value)
             elsewhere = CommandTarget("0" * 32, 0)
@@ -1324,7 +1435,7 @@ def test_a_node_the_set_is_not_meant_for_refuses_before_its_own_checks(network):
             for key, payload in (("t/s1/node/set_parameters_atomically", atomic),
                                  (f"t/s1/node/{SET}", set_request("x", 0.5)), (f"t/s1/node/{SET}", b"not cdr")):
                 with pytest.raises(NoAnswer, match="1 other node\\(s\\) refused it as not meant for them"):
-                    command(s, key, 1.0, elsewhere, payload=payload)
+                    ros_command(s, key, 1.0, elsewhere, payload=payload)
         assert params._declared["x"].value.value() == 0.0
     finally:
         params.close()
@@ -1336,12 +1447,12 @@ def test_the_recorder_checks_the_deadline_inside_its_lock(network, tmp_path):
     pytest.importorskip("mcap")  # a record needs it (xblick[record]) before it takes the lock
     rec = recording.Recorder(network.server, tmp_path, name="lk")
     try:
-        with network.new_session() as s:
-            knows_all(s, "xblick/lk/status", 1)
-            to = one_node(s, "xblick/lk/status", 2.0)  # the read before (its status also takes the lock)
+        with network.new_node() as s:
+            knows_all(s, f"xblick/{DOMAIN}/lk/status", 1)
+            to = one_node(s, f"xblick/{DOMAIN}/lk/status", 2.0)  # the read before (its status also takes the lock)
             with rec._lock:  # what a record waits for
                 with pytest.raises(NoAnswer, match="sent once with a deadline"):
-                    command(s, "xblick/lk/control", 0.5, to, payload=json.dumps({"command": "record"}))
+                    command(s, f"xblick/{DOMAIN}/lk/control", 0.5, to, payload=json.dumps({"command": "record"}))
             end = time.monotonic() + 10
             while rec.refused is None:
                 assert time.monotonic() < end, "the record was never handled"
@@ -1355,10 +1466,10 @@ def test_the_recorder_checks_the_deadline_inside_its_lock(network, tmp_path):
 def test_the_recorder_refuses_a_command_meant_for_another_node(network, tmp_path):
     rec = recording.Recorder(network.server, tmp_path, name="nt")
     try:
-        with network.new_session() as s:
-            knows_all(s, "xblick/nt/status", 1)
+        with network.new_node() as s:
+            knows_all(s, f"xblick/{DOMAIN}/nt/status", 1)
             with pytest.raises(NoAnswer, match="1 other node\\(s\\) refused it as not meant for them"):
-                command(s, "xblick/nt/control", 1.0, CommandTarget("0" * 32, 0),
+                command(s, f"xblick/{DOMAIN}/nt/control", 1.0, CommandTarget("0" * 32, 0),
                         payload=json.dumps({"command": "record"}))
             assert recording.query_status(s, "nt")["state"] == "idle"
         assert list(tmp_path.iterdir()) == []
@@ -1368,9 +1479,10 @@ def test_the_recorder_refuses_a_command_meant_for_another_node(network, tmp_path
 
 class StandInRobot:
     """A robot's controller manager and one controller (``robot/controller/arms``), each service in one session, the
-    way a bridge must serve them: reads answered with answer_attachment, commands checked with CommandQuery (the node
-    on receipt, the deadline just before the effect), refusals sent with refuse, the work outside the callback. The
-    effect is counting the command in ``executed``; ``hold`` (an Event) holds a command before its effect."""
+    way a bridge must serve them: ROS services (complete, on ROS's keys, replies with ROS's 33 bytes), reads answered
+    with answer_attachment after them, commands checked with CommandQuery (the node on receipt, the deadline just
+    before the effect), refusals sent with refuse, the work outside the callback. The effect is counting the command
+    in ``executed``; ``hold`` (an Event) holds a command before its effect."""
 
     def __init__(self, session, list_reads: bool = True):
         self.session, self.zid = session, node_id(session)
@@ -1389,19 +1501,19 @@ class StandInRobot:
             self._command(key, bytes(answer.serialize()))
 
     def _read(self, key, payload):
-        self._queryables.append(self.session.declare_queryable(key, lambda q: q.reply(
-            q.key_expr, payload, attachment=zs.answer_attachment(self.zid))))
+        self._queryables.append(self.session.declare_queryable(service_key(key), lambda q: ros_reply(
+            q, payload, zs.answer_attachment(self.zid).encode()), complete=True))
 
     def _command(self, key, payload):
         def work(query):
             try:
-                received = zs.CommandQuery(query, self.zid, key)
+                received = zs.CommandQuery(query, self.zid, key, ros_head=True)
                 received.check_node()
                 if self.hold is not None:
                     self.hold.wait(10.0)
                 received.check_deadline()
                 self.executed.append(key)
-                query.reply(query.key_expr, payload, attachment=zs.answer_attachment(self.zid, received.checked))
+                ros_reply(query, payload, zs.answer_attachment(self.zid, received.checked).encode())
             except zs.CommandRefused as refused:
                 self.refused.append(refused.schema)
                 zs.refuse(query, refused)
@@ -1410,7 +1522,7 @@ class StandInRobot:
                 self.handled.set()
 
         self._queryables.append(self.session.declare_queryable(
-            key, lambda q: threading.Thread(target=work, args=(q,), daemon=True).start()))
+            service_key(key), lambda q: threading.Thread(target=work, args=(q,), daemon=True).start(), complete=True))
 
     def close(self):
         for q in self._queryables:
@@ -1429,17 +1541,17 @@ def test_a_stand_in_robot_checks_its_commands(network):
     for server, name in ((network.server, "known"), (second.session, "second known")):
         network.serve("t/known", server=server, name=name)
     try:
-        with network.new_session() as s:
+        with network.new_node() as s:
             knows_all(s, "t/known", 2)
             m = controller_manager.ControllerManager(s, "robot", timeout=2.0)
             assert m.switch(activate=["arms"]) == "switched" and m.last_checked
             controller_manager.torque_step(s, "robot/controller/arms", "j", 1.0, 0.1)
             assert robot.executed == [f"{M}/switch_controller", "robot/controller/arms/torque_step"]
             assert second.executed == [] and second.refused == [zs.NOT_TARGET, zs.NOT_TARGET]
-            to = one_node(s, "robot/controller/arms/list_parameters", 2.0)
+            to = ros_target(s, "robot/controller/arms/list_parameters", 2.0)
             with pytest.raises(Expired, match="torque_step: not executed: its deadline had passed"):
-                command(s, "robot/controller/arms/torque_step", 2.0, CommandTarget(to.node, to.offset_ns - 10**10),
-                        payload=b"x")
+                ros_command(s, "robot/controller/arms/torque_step", 2.0, CommandTarget(to.node, to.offset_ns - 10**10),
+                            payload=b"x")
             robot.hold, robot.handled = threading.Event(), threading.Event()
             with pytest.raises(NoAnswer, match="switch_controller: sent once with a deadline"):
                 controller_manager.ControllerManager(s, "robot", timeout=0.5).switch(activate=["arms"], timeout=0.0)

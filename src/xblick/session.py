@@ -790,14 +790,16 @@ def target_of(sample, answered_ns: int, ros_head: bool = False) -> CommandTarget
     return CommandTarget(fields["zid"], fields["clock_ns"] - answered_ns)
 
 
-def one_node(session: zenoh.Session, selector: str, timeout: float, **get_options) -> CommandTarget | None:
+def one_node(session: zenoh.Session, selector: str, timeout: float, ros_head: bool = False,
+             **get_options) -> CommandTarget | None:
     """The read before a command (``ask``, then ``count``: best effort, exactly one node must answer it in time) and
-    the command's target from its answer (``target_of``; None when that node does not take part). Raises as
-    ``count``."""
+    the command's target from its answer (``target_of``; None when that node does not take part). ``ros_head``: a ROS
+    service's answer, our object after ROS's 33 bytes (``get_options`` then carry the request's attachment). Raises
+    as ``count``."""
     answers = ask(session, selector, timeout, **get_options)
     answered = command_clock_ns()
     (sample,) = count(answers, selector)
-    return target_of(sample, answered)
+    return target_of(sample, answered, ros_head)
 
 
 def checked(sample, to: CommandTarget | None, ros_head: bool = False) -> bool:
@@ -820,7 +822,8 @@ def ask_once(session: zenoh.Session, selector: str, timeout: float, to: CommandT
     to each queryable of ``selector``, after the session knows one. NotReached when none became known within
     ``timeout`` (nothing sent). The replies as they came, possibly none; ``command`` interprets them.
 
-    ``ros_client`` (ros.RosClient): a ROS service's request, its attachment ROS's 33 bytes and then our object.
+    ``ros_client`` (ros.RosClient): a ROS service's request, its attachment ROS's 33 bytes and then our object; the
+    messages name its service (``/t/node/set_parameters``), not its key.
     ``to`` (``one_node``): the node it is meant for. The query's attachment then names it and the deadline, ``timeout``
     from the moment it is sent (the time Zenoh ends the query), converted into the node's clock (``CommandTarget``).
     A receiver that checks (``CommandQuery``) and is not that node does not execute it, nor does that node once the
@@ -830,8 +833,8 @@ def ask_once(session: zenoh.Session, selector: str, timeout: float, to: CommandT
 
     Once per queryable: two queryables on the key (two nodes, two bridges) both get it and both may execute it. This
     holds because Zenoh's default query target (BestMatching) reaches every matching queryable while none is declared
-    complete, and no Durchblick queryable on our keys is (tests/test_queries.py pins both). The ROS 2 services of a
-    session with ``--ros`` (ros.py) are complete, as rmw_zenoh's, and a ROS request goes with target ALL_COMPLETE; their
+    complete, and no Durchblick queryable on our keys is (tests/test_queries.py pins both). The ROS 2 services
+    (ros.py) are complete, as rmw_zenoh's, and a ROS request goes with target ALL_COMPLETE; their
     keys start with the ROS domain id and never match one of ours. The
     callers check first, as far as the protocol lets them, that one node serves the key (``count``): a best-effort
     check that catches two nodes that both answer a read, not a guarantee.
@@ -850,11 +853,12 @@ def ask_once(session: zenoh.Session, selector: str, timeout: float, to: CommandT
     if to is not None and "attachment" in get_options:
         raise ValueError("a command to a target carries its own attachment (its node and deadline)")
     end = time.monotonic() + timeout
+    name = ros_client.topic if ros_client is not None else selector
     querier = session.declare_querier(selector)
     try:
         while not querier.matching_status.matching:
             if time.monotonic() >= end:
-                raise NotReached(f"not sent: no node serves {selector} (none became known within {timeout:g} s)")
+                raise NotReached(f"not sent: no node serves {name} (none became known within {timeout:g} s)")
             time.sleep(0.01)
     finally:
         querier.undeclare()
@@ -893,8 +897,10 @@ def command(session: zenoh.Session, selector: str, timeout: float, to: CommandTa
     gave no answer). ``checked`` tells whether a successful answer's node checked node and deadline.
 
     A receiver replies and drops the query at once: one that keeps the query after its reply keeps it open until the
-    timeout, and the "Timeout" reply that the session then adds looks like a second node."""
+    timeout, and the "Timeout" reply that the session then adds looks like a second node. The messages name
+    ``ros_client``'s service in place of its key (``ask_once``)."""
     answers = ask_once(session, selector, timeout, to, ros_client, **get_options)
+    selector = ros_client.topic if ros_client is not None else selector  # what the messages name
     errors = [r for r in answers if r.err is not None and not timed_out(r)]
     plain = [r.err.payload.to_string() for r in errors if _schema(r) not in (EXPIRED, NOT_TARGET)]
     if plain:

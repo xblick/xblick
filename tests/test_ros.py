@@ -17,8 +17,9 @@ from xblick.msgdefs import CONTROLLER_MANAGER_MSGS, CONTROLLER_MANAGER_SRVS, MSG
     XBLICK_SRVS
 
 JAZZY = Path("/opt/ros/jazzy/share")
-needs_ros = pytest.mark.skipif(not JAZZY.is_dir(), reason="needs ROS 2 Jazzy in /opt/ros/jazzy (Jazzy, not a target "
-                               "of 0.6; its hashes of ROS's types are Lyrical's)")
+# against a ROS 2 Jazzy install in /opt/ros/jazzy: skipped (conftest.py, "Jazzy, not a target of 0.6"); its hashes of
+# ROS's types are Lyrical's, so the tests stay for a check against a Lyrical install
+needs_ros = pytest.mark.jazzy
 # our types and those of packages a base install lacks: hashes of our definitions (spec 8.7)
 OURS = ("xblick_msgs/", "moveit_msgs/", "controller_manager_msgs/")
 
@@ -388,6 +389,7 @@ def test_table_holds_ros_own_hashes():
         assert _ros_hash(path) == h, t
 
 
+@needs_ros
 @pytest.mark.skipif(not (JAZZY / "vision_msgs").is_dir(), reason="needs ros-jazzy-vision-msgs")
 def test_vision_msgs_definitions_are_ros_own():
     """msgdefs.py's vision_msgs definitions hash like the installed package's, nested types included."""

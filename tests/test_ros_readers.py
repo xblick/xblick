@@ -140,7 +140,7 @@ def test_an_image_topic_of_any_name_with_its_camera_info_beside_it(network):
     camera = RosCamera(endpoint, root=("/image_raw", Image.TYPE), root_info=("/camera_info", CameraInfo.TYPE),
                        resize=("/resize/image", Image.TYPE), resize_info=("/resize/camera_info", CameraInfo.TYPE))
     root = ImageSubscriber(reader, "/image_raw", transport="auto", camera_info=True)
-    resize = ImageSubscriber(reader, "/resize/image", transport="ros", camera_info=True)
+    resize = ImageSubscriber(reader, "/resize/image", transport="raw", camera_info=True)
     try:
         for subscriber, info in ((root, "root_info"), (resize, "resize_info")):
             frame = first_frame(subscriber)
@@ -167,8 +167,8 @@ def test_a_camera_info_topic_named_explicitly(network):
         while subscriber.camera_info is None and time.monotonic() < end:
             time.sleep(0.05)
         assert subscriber.camera_info.distortion_model == "info"
-        with pytest.raises(ValueError, match="a ROS topic, for a ROS form"):
-            ImageSubscriber(reader, "test/camera/color", transport="raw", camera_info="/lab/eye/calibration")
+        with pytest.raises(ValueError, match="camera_info topic"):  # 0.6: any stream may name its camera_info topic
+            ImageSubscriber(reader, "/lab/eye/image_rect", transport="raw", camera_info="/lab/eye-1/calibration")
     finally:
         subscriber.close()
         camera.close()
@@ -209,7 +209,8 @@ def test_a_point_cloud_topic_of_any_name(network):
     subscriber = PointCloudSubscriber(reader, "/velodyne_points")
     try:
         assert first_frame(subscriber) is not None and subscriber.transport == ROS
-        with pytest.raises(ValueError, match="transport auto, ros, raw, not compressed"):
+        with pytest.raises(ValueError,
+                           match="/velodyne_points is a ROS 2 topic: transport auto or raw, not compressed"):
             PointCloudSubscriber(reader, "/velodyne_points", transport="compressed")
     finally:
         subscriber.close()
@@ -237,7 +238,7 @@ def test_a_topic_of_another_type_is_an_error(network, monkeypatch):
     monkeypatch.setattr("xblick.camera.WAIT_HINT_S", 1.0)
     endpoint, reader = network
     camera = RosCamera(endpoint, compressed=("/cam/image_raw/compressed", ros.COMPRESSED_TYPE))
-    subscriber = ImageSubscriber(reader, "/cam/image_raw/compressed", transport="ros")
+    subscriber = ImageSubscriber(reader, "/cam/image_raw/compressed", transport="raw")
     try:
         time.sleep(1.2)
         with pytest.raises(RuntimeError, match="compressed topic of /cam/image_raw, which transport compressed"):
@@ -251,7 +252,7 @@ def test_frames_without_camera_info_say_which_camera_info_topics_there_are(netwo
     monkeypatch.setattr("xblick.camera.WAIT_HINT_S", 0.5)
     endpoint, reader = network
     camera = RosCamera(endpoint, image=("/cam/image_raw", Image.TYPE), info=("/cam/info_rect", CameraInfo.TYPE))
-    subscriber = ImageSubscriber(reader, "/cam/image_raw", transport="ros", camera_info=True)
+    subscriber = ImageSubscriber(reader, "/cam/image_raw", transport="raw", camera_info=True)
     try:
         assert first_frame(subscriber) is not None
         time.sleep(0.6)
@@ -264,20 +265,26 @@ def test_frames_without_camera_info_say_which_camera_info_topics_there_are(netwo
         camera.close()
 
 
-def test_a_ros_name_needs_a_session_in_ros():
-    with session.open_session(local_router=False, ros_options=False) as s, \
-            pytest.raises(ValueError, match="a ROS 2 topic"):
-        ImageSubscriber(s, "/image_raw", transport="auto")
+def test_a_ros_name_needs_a_session_of_ours():
+    import zenoh
+
+    plain = zenoh.open(session.make_config(local_router=False))
+    try:
+        with pytest.raises(ValueError, match="a plain zenoh.open has no ROS node"):
+            ImageSubscriber(plain, "/image_raw", transport="auto")
+    finally:
+        plain.close()
     with session.open_session(local_router=False, ros_options=session.RosOptions(DOMAIN, "x")) as s:
-        with pytest.raises(ValueError, match="transport auto, ros, raw or compressed, not shm"):
+        with pytest.raises(ValueError, match="/image_raw is a ROS 2 topic: transport auto or one of raw, compressed, "
+                                             "compressed_depth, not shm"):
             ImageSubscriber(s, "/image_raw", transport="shm")
         with pytest.raises(ValueError, match="no ROS name"):
             ImageSubscriber(s, "/cam-1/image_raw", transport="auto")
 
 
 def test_auto_reads_a_stream_only_a_ros_publisher_offers_and_moves_to_ours(network):
-    """auto on a stream of ours with only a ROS publisher (a ROS camera on /<base>/image_raw): its ROS form, with its
-    camera_info; a publisher of ours that starts later takes over."""
+    """auto on a stream of ours with only a stock publisher (a ROS camera on /<base>/image_raw): its bytes, with its
+    camera_info; a publisher of ours that starts later takes over (spec 7.3.5, 7.3.6)."""
     from xblick.camera import CameraPublisher
 
     endpoint, reader = network
@@ -287,12 +294,12 @@ def test_auto_reads_a_stream_only_a_ros_publisher_offers_and_moves_to_ours(netwo
     ours = None
     try:
         assert first_frame(subscriber) is not None and subscriber.transport == ROS
-        assert "only a ROS publisher" in subscriber.transport_reason
+        assert "only a stock publisher offers it" in subscriber.transport_reason
         end = time.monotonic() + 3.0
         while subscriber.camera_info is None and time.monotonic() < end:
             time.sleep(0.05)
         assert subscriber.camera_info.distortion_model == "info"
-        xblick = session.open_session(connect=[endpoint], ros_options=False)
+        xblick = session.open_session(connect=[endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_camera"))
         ours = (xblick, CameraPublisher(xblick, "roscam/color", encoding="mono8", frame_id="roscam"))
         end = time.monotonic() + 5.0
         while subscriber.transport == ROS and time.monotonic() < end:
@@ -321,7 +328,8 @@ def test_auto_never_reads_the_ros_copy_of_a_stream_of_ours(network, monkeypatch)
     try:
         end = time.monotonic() + 2.0
         while time.monotonic() < end:
-            payload = numpy_to_image(np.zeros((4, 6), np.uint8), "mono8", Header(Time.from_ns(time.time_ns()))).serialize()
+            header = Header(Time.from_ns(time.time_ns()))
+            payload = numpy_to_image(np.zeros((4, 6), np.uint8), "mono8", header).serialize()
             copy.put(bytes(payload))
             camera.publish(np.zeros((4, 6), np.uint8))
             mine.latest(timeout=0.05)
@@ -396,18 +404,19 @@ def test_rgbd_inputs_pair_a_ros_only_colour_and_depth_camera(network):
 
 def test_compressed_depth_by_image_transports_convention(network, monkeypatch):
     """auto takes <topic>/compressedDepth where a publisher offers neither the topic nor its compressed one, and
-    decodes ROS's header and PNG; transport ros on that topic names the transport that reads it."""
+    decodes ROS's header and PNG; transport raw on that topic names the transport that reads it."""
     monkeypatch.setattr("xblick.camera.WAIT_HINT_S", 1.0)
     endpoint, reader = network
     camera = RosCamera(endpoint, depth=("/cam/depth/image_rect_raw/compressedDepth", ros.COMPRESSED_TYPE))
     auto = ImageSubscriber(reader, "/cam/depth/image_rect_raw", transport="auto")
-    wrong = ImageSubscriber(reader, "/cam/depth/image_rect_raw/compressedDepth", transport="ros")
+    wrong = ImageSubscriber(reader, "/cam/depth/image_rect_raw/compressedDepth", transport="raw")
     try:
         frame = first_frame(auto)
         assert frame is not None and frame.encoding == "16UC1" and np.array_equal(frame.image, camera.depth)
         assert auto.transport == ROS_COMPRESSED_DEPTH and ros.compressed_depth_topic("/a") == "/a/compressedDepth"
         time.sleep(1.2)
-        with pytest.raises(RuntimeError, match="compressedDepth topic of /cam/depth/image_rect_raw, which auto reads"):
+        with pytest.raises(RuntimeError, match="compressedDepth topic of /cam/depth/image_rect_raw, which transport "
+                                               "compressed_depth reads"):
             wrong.latest(timeout=0.1)
     finally:
         auto.close()
@@ -452,7 +461,7 @@ def test_the_graph_holds_publishers_of_its_history_until_the_declarations_are_kn
     late = time.monotonic() + 1.0
 
     def declarations_late(subscriber):
-        if str(subscriber.key_expr) == declaration.ALL and time.monotonic() < late:
+        if str(subscriber.key_expr) == declaration.all_key(DOMAIN) and time.monotonic() < late:
             return []
         return drain(subscriber)
 
@@ -479,7 +488,7 @@ def test_max_hz_says_once_that_a_publishers_stamps_do_not_advance(network, caplo
     is the only one; one warning line says why, and every later frame is counted as skipped."""
     endpoint, reader = network
     camera = RosCamera(endpoint, stamp_ns=0, image=("/fixed/image_raw", Image.TYPE))
-    subscriber = ImageSubscriber(reader, "/fixed/image_raw", transport="ros", max_hz=5.0)
+    subscriber = ImageSubscriber(reader, "/fixed/image_raw", transport="raw", max_hz=5.0)
     try:
         with caplog.at_level(logging.WARNING, logger="xblick"):
             assert first_frame(subscriber) is not None
@@ -649,12 +658,12 @@ def test_a_ros_camera_is_recorded_under_its_topics_and_plays_as_a_stream(network
     path = result["recording"]["files"][0]
     with open(path, "rb") as stream:
         channels = {c.topic: c.metadata for c in mcap_reader.make_reader(stream).get_summary().channels.values()}
-    assert {"/roscam/color/image_raw/compressed", "/roscam/color/camera_info", "/roscam/depth/image_raw/compressedDepth",
-            "/roscam/depth/camera_info"} <= set(channels), channels
+    assert {"/roscam/color/image_raw/compressed", "/roscam/color/camera_info",
+            "/roscam/depth/image_raw/compressedDepth", "/roscam/depth/camera_info"} <= set(channels), channels
     assert not {"/roscam/color/image_raw", "/roscam/depth/image_raw", "/roscam/depth/image_raw/compressed"} & set(
         channels)  # one form each
     assert all("zenoh_key" not in channels[t] for t in channels if t.startswith("/roscam/"))
-    played = session.open_session(connect=[endpoint], ros_options=False)
+    played = session.open_session(connect=[endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_play"))
     player = recording.Player(played, [path], loop=True)
     color = ImageSubscriber(reader, "roscam/color", transport="auto", camera_info=True)
     depth = ImageSubscriber(reader, "roscam/depth", transport="auto")

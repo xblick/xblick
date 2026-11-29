@@ -67,7 +67,13 @@ if (auto frame = images.latest(true, std::chrono::milliseconds(100)))
 ```
 
 `SubscriberOptions` has the same fields as the arguments in Python: `transport`, `local`, `cuda_device`, `max_hz`,
-`keep_recent` and `strict_hash`. `transport_reason()` states which transport the subscriber chose and why.
+`keep_recent`, `strict_hash` and `queue_depth`. `transport_reason()` states which transport the subscriber chose and
+why.
+
+`queue_depth` (default 1, also in `CloudSubscriberOptions`) is the reader's queue: its token states the depth, and
+the reader keeps the newest so many frames not taken yet. Above 1, `latest(true)` hands them out oldest first, each
+once, and a frame pushed out of the queue before it was taken counts in `overwritten()`. `latest(false)` is the
+newest frame. `xblick-cpp-probe --queue-depth N` reads with it.
 `frame->age_at_send_ns()` returns the age at send.
 
 A partner stream pairs its samples with the frames of a primary stream, as Python's `PartnerHistory` does
@@ -229,6 +235,10 @@ hashes, QoS strings and the attachment of `rmw_zenoh` (`ros::encode_attachment` 
 bytes, then our JSON object), and `ros::Publisher`, `ros::Subscriber`, `ros::Service` and `ros::Client` for topics
 and services of your own. `xblick::topics::ros_topic("track", 16282, "mask")` makes the ROS name
 `/track/t_3f9a/mask` from values.
+
+The type hashes are constants (`ros::type_hashes()`, used by `ros::hash_of`): C++ has no implementation of RIHS01.
+They are Python's values of `ros.TYPE_HASHES`, ROS's types and ours (`xblick_msgs`, and our definitions of
+`moveit_msgs` and `controller_manager_msgs`), and `tests/test_cpp_hashes.py` compares both tables.
 
 ### Commands
 
