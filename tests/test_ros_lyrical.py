@@ -56,6 +56,7 @@ class Lyrical:
 
     def __init__(self, tmp, port: int):
         self.name = f"xblick-test-lyrical-{uuid.uuid4().hex[:8]}"
+        self.tmp = tmp  # the container's /cfg
         subprocess.run(["docker", "run", "-d", "--rm", "--name", self.name, "--network", "host", "-v", f"{tmp}:/cfg",
                         IMAGE, "sleep", "infinity"], check=True, capture_output=True, timeout=120)
         self.env = (f"source {LYRICAL}/setup.bash && export RMW_IMPLEMENTATION=rmw_zenoh_cpp ROS_DOMAIN_ID={DOMAIN} "
@@ -397,3 +398,79 @@ def test_type_hashes_of_our_definitions_are_lyricals(lyrical):
         assert theirs == ours_hash, type_name
         checked += 1
     assert checked >= 15
+
+
+PUBLISH_TYPES = """
+import sys, time
+import rclpy
+from geometry_msgs.msg import PoseWithCovarianceStamped
+from nav_msgs.msg import OccupancyGrid
+from rmw_dds_common.msg import NodeEntitiesInfo
+from shape_msgs.msg import SolidPrimitive
+from trajectory_msgs.msg import JointTrajectory
+from type_description_interfaces.msg import FieldType
+from visualization_msgs.msg import MarkerArray
+from example_interfaces.msg import WString
+TYPES = {"/lyrhash/pose_cov": PoseWithCovarianceStamped, "/lyrhash/grid": OccupancyGrid,
+         "/lyrhash/entities": NodeEntitiesInfo, "/lyrhash/solid": SolidPrimitive, "/lyrhash/trajectory": JointTrajectory,
+         "/lyrhash/field_type": FieldType, "/lyrhash/markers": MarkerArray, "/lyrhash/wstring": WString}
+rclpy.init()
+node = rclpy.create_node("lyrhash")
+pubs = {t: node.create_publisher(c, t, 10) for t, c in TYPES.items()}
+end = time.monotonic() + float(sys.argv[1])
+while time.monotonic() < end:
+    for t, p in pubs.items():
+        p.publish(TYPES[t]())
+    time.sleep(0.1)
+node.destroy_node()
+rclpy.shutdown()
+"""
+
+
+def test_schema_hashes_of_a_lyrical_bag_are_lyricals(lyrical, monkeypatch):
+    """Spec 15.1.2: xblick play takes a foreign type's hash from the ros2msg schema of the bag
+    (recording.schema_definitions, ros.add_message_type). A bag that Lyrical's ros2 bag record wrote of types of
+    several shapes, none in TYPE_HASHES: nested types (visualization_msgs/MarkerArray, trajectory_msgs/JointTrajectory),
+    fixed arrays (PoseWithCovarianceStamped's covariance), byte arrays (OccupancyGrid's int8[]), bounded strings
+    (rmw_dds_common/NodeEntitiesInfo, type_description_interfaces/FieldType), a bounded sequence
+    (shape_msgs/SolidPrimitive); each hash equals the install's (share/<type>.json) and the bag's own. A wstring type,
+    which rosbag2 writes as ros2idl, is refused with the reason (not played, one line), never given a wrong hash."""
+    import mcap.reader
+
+    from xblick import recording
+    monkeypatch.setattr(ros, "TYPE_HASHES", dict(ros.TYPE_HASHES))
+    monkeypatch.setattr(ros, "BUFFER_FIELDS", dict(ros.BUFFER_FIELDS))
+    box, _ = lyrical
+    (box.tmp / "lyrhash.py").write_text(PUBLISH_TYPES)
+    topics_ = ["/lyrhash/" + t for t in ("pose_cov", "grid", "entities", "solid", "trajectory", "field_type",
+                                         "markers", "wstring")]
+    box.start(f"timeout -s TERM 14 ros2 bag record -s mcap -o /cfg/lyrhash_bag --topics {' '.join(topics_)}")
+    time.sleep(4)
+    out = box.run("python3 /cfg/lyrhash.py 4", 60)
+    end = time.monotonic() + 40
+    while not (box.tmp / "lyrhash_bag" / "metadata.yaml").exists():
+        assert time.monotonic() < end, out[-2000:]
+        time.sleep(0.5)
+    box.run("chmod -R a+rwX /cfg/lyrhash_bag", 20, check=True)
+    (path,) = list((box.tmp / "lyrhash_bag").glob("*.mcap"))
+    with open(path, "rb") as stream:
+        summary = mcap.reader.make_reader(stream).get_summary()
+    checked = {}
+    for channel in summary.channels.values():
+        schema = summary.schemas[channel.schema_id]
+        assert schema.name not in ros.TYPE_HASHES, schema.name
+        if schema.name == "example_interfaces/msg/WString":
+            assert schema.encoding == "ros2idl"
+            with pytest.raises(ValueError, match="not in the encoding ros2msg"):
+                recording.schema_definitions(schema.name, schema)
+            continue
+        definitions = recording.schema_definitions(schema.name, schema)
+        ros.add_message_type(schema.name, lambda name, d=definitions: recording._definition(name, d))
+        text = box.run(f"cat {LYRICAL}/share/{schema.name}.json", 20)
+        data = json.loads(text[text.index("{"):])
+        theirs = next(h["hash_string"] for h in data["type_hashes"] if h["type_name"] == schema.name)
+        assert ros.hash_of(schema.name) == theirs == channel.metadata["topic_type_hash"], schema.name
+        checked[schema.name] = ros.BUFFER_FIELDS[schema.name]
+    assert len(checked) == 7, checked
+    # a buffer type by a uint8[] of a type it uses (a Marker's texture, sensor_msgs/CompressedImage); int8[] is none
+    assert {n for n, buffer in checked.items() if buffer} == {"visualization_msgs/msg/MarkerArray"}, checked
