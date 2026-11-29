@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -984,9 +985,10 @@ def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
 
 def test_a_stopped_reader_is_seen_by_the_sender_across_languages():
     """N3/N4 across the languages: the C++ command reader's application fails at its first command (CommandReader::
-    execute): the reader stops, refuses the later commands (stopped) and says so in its status, which Python's
-    CommandPublisher reads (refused_by_reader). And the other way: Python's CommandSubscriber whose callback raises,
-    read by ros::CommandSender (refused_by_reader)."""
+    execute): the reader stops and says so in its status (commands_stopped), and Python's CommandPublisher then sends
+    nothing, send() returns None with the reader's reason (review 3, B2). And the other way: Python's
+    CommandSubscriber whose callback raises; ros::CommandSender's commands that went out after the stop are refused
+    (stopped, refused_by_reader), and a sender started after the stop sends nothing."""
     from xblick.controller import CommandPublisher, CommandSubscriber
     port = free_port()
     proc, cpp_zid = command_reader(port, extra=("--fail-at", "1"))
@@ -996,15 +998,11 @@ def test_a_stopped_reader_is_seen_by_the_sender_across_languages():
         assert commands.ready(10.0), commands.status()
         assert commands.send(joints={"j": 0.0}) is not None
         assert "stopped" in lines_until(proc, lambda got: len(got) == 1)[0], "the C++ application failed"
-        for k in range(3):
-            commands.send(joints={"j": 0.1 * (k + 1)})
-            time.sleep(0.02)
-        refused = lines_until(proc, lambda got: len(got) == 3)
-        assert all("(stopped," in line.get("refused", "") for line in refused), refused
         end = time.monotonic() + 5
-        while "stopped" not in commands.status()["refused_by_reader"] and time.monotonic() < end:
+        while commands.send(joints={"j": 0.1}) is not None and time.monotonic() < end:
             time.sleep(0.02)
-        assert commands.status()["refused_by_reader"].startswith("3 stopped (reader session " + cpp_zid), \
+        assert commands.send(joints={"j": 0.2}) is None
+        assert f"the reader of session {cpp_zid} stopped taking commands" in commands.status()["last_unsent"], \
             commands.status()
         commands.close()
     finally:
@@ -1026,10 +1024,18 @@ def test_a_stopped_reader_is_seen_by_the_sender_across_languages():
                              capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stderr
         result = json.loads(out.stdout.strip().splitlines()[-1])
-        assert result["sent"] == 3 and result["refused_by_reader"].startswith("2 stopped (reader session "), result
+        sent = result["sent"]  # 10 ms apart, the status every 20 ms: the stop may come after more than one
+        assert 1 <= sent and sent + result["unsent"] == 3, result
+        if sent > 1:
+            assert result["refused_by_reader"].startswith(f"{sent - 1} stopped (reader session "), result
         assert len(result["start"]) == 16 and result["ignored_statuses"] == 0, result
         with pytest.raises(RuntimeError, match="the controller failed"):
             reader.check()
+        out = subprocess.run([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--command-send",
+                              COMMAND_TOPIC, "--count", "3", "--timeout", "3"],
+                             capture_output=True, text=True, timeout=60)
+        result = json.loads(out.stdout.strip().splitlines()[-1])
+        assert result["sent"] == 0 and "stopped taking commands" in result["last_unsent"], result
     finally:
         reader.close()
         status.close()
@@ -1059,6 +1065,45 @@ def test_cpp_commands_reach_a_python_reader():
     finally:
         reader.close()
         status.close()
+        session.close()
+
+
+def test_a_cpp_sender_sends_nothing_to_a_status_without_a_reader_beside_a_tap():
+    """Review 3, B1 across the languages: a Python controller status without a command reader gives no clock, and a
+    status with a clock whose session announces no subscription to the command topic (a forged or left-over
+    status) is no reader either; a tap of the command topic (a recorder) is matched all the same. ros::CommandSender
+    sends nothing in both cases (it sent 3 of 3 before)."""
+    from xblick.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+    port = free_port()
+    session = open_session(listen=[f"127.0.0.1:{port}"])
+    status = StatusBeat(session)  # no CommandSubscriber in this session
+    tap = ros._raw(session).declare_subscriber(
+        ros.data_pattern(session.ros.domain, COMMAND_TOPIC, "moveit_msgs/msg/RobotState"), lambda sample: None)
+    probe = [tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--command-send", COMMAND_TOPIC, "--count",
+             "3", "--timeout", "3"]
+    try:
+        result = json.loads(subprocess.run(probe, capture_output=True, text=True, timeout=60).stdout.splitlines()[-1])
+        assert result["sent"] == 0 and "no clock" in result["last_unsent"], result
+        status.close()
+        status = None
+        forged = session.ros.node.publisher(topics.controller("robot", "arms", topics.STATUS), DiagnosticArray.TYPE)
+        stop = threading.Event()
+
+        def beat():
+            while not stop.wait(0.02):
+                values = [KeyValue(key=k, value=v) for k, v in ros.clock_values(session.ros.zid).items()]
+                forged.put(bytes(DiagnosticArray(status=[DiagnosticStatus(name="arms", values=values)]).serialize()))
+        thread = threading.Thread(target=beat, daemon=True)
+        thread.start()
+        result = json.loads(subprocess.run(probe, capture_output=True, text=True, timeout=60).stdout.splitlines()[-1])
+        stop.set()
+        thread.join()
+        forged.close()
+        assert result["sent"] == 0 and "no subscription token of session" in result["last_unsent"], result
+    finally:
+        tap.undeclare()
+        if status is not None:
+            status.close()
         session.close()
 
 

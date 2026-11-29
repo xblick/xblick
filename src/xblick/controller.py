@@ -117,12 +117,13 @@ class CommandPublisher:
     its status (``<controller>/status``, ``ControllerPublisher.status``) gives, with a deadline ``lead`` s ahead on
     that clock and a count. ``node``: the controller's session when several controllers' statuses come on the topic
     (else such a command is not sent). The newest command goes out, one the network cannot take is dropped, as in 0.5.
-    A command is not sent while no reader is matched or no controller's clock is known, or while two controllers'
-    clocks are and ``node`` names neither (the safer rule); :meth:`send` then returns None, ``unsent`` counts them,
-    ``status()["last_unsent"]`` says why, and a warning line says it at most every ros.UNSENT_LINE_S s; :meth:`ready`
-    waits until commands can go out. A clock counts only from a status whose publisher ROS's graph announces with the
-    status's session (spec 9.10.7). The controller's refusals of this client's commands, which its status carries,
-    show in ``status()["refused_by_reader"]`` and in one warning line per case."""
+    A command is not sent while no reader is matched, no controller's clock is known, the controller's session announces
+    no subscription to the command topic (another subscriber, a recorder or a tap, does not count), its reader stopped
+    taking commands, or while two controllers' clocks are and ``node`` names neither (the safer rule); :meth:`send` then
+    returns None, ``unsent`` counts them, ``status()["last_unsent"]`` says why, and a warning line says it at most every
+    ros.UNSENT_LINE_S s; :meth:`ready` waits until commands can go out. A clock counts only from a status whose
+    publisher ROS's graph announces with the status's session (spec 9.10.7). The controller's refusals of this client's
+    commands, which its status carries, show in ``status()["refused_by_reader"]`` and in one warning line per case."""
 
     def __init__(self, session: zenoh.Session, robot: str, controller: str, root_frame: str,
                  lead: float = MAX_COMMAND_AGE, node: str | None = None):
@@ -146,9 +147,9 @@ class CommandPublisher:
         return self._sender.status()
 
     def ready(self, timeout: float) -> bool:
-        """Waits up to ``timeout`` s until a reader is matched and its controller's clock known; True then."""
+        """Waits up to ``timeout`` s until a command can go out (ros.CommandSender.reader): True then."""
         end = time.monotonic() + timeout
-        while not (self._sender.matched and isinstance(self._sender.clock.target(self._sender.target), tuple)):
+        while not isinstance(self._sender.reader(), tuple):
             if time.monotonic() >= end:
                 return False
             time.sleep(0.01)
@@ -429,17 +430,19 @@ class ControllerPublisher:
 
     def status(self, values: dict):
         """The status at the controller's status rate (module docstring): e.g. active, level, commands_accepted,
-        commands_rejected, last_reject_reason. It also carries ``zid`` and ``clock_ns`` (ros.clock_values): the clock
-        of this session's command reader, which senders follow for the deadline (spec 9.10.7), and that reader's
-        values (``refused/<gid hex>`` per publisher, ``commands_stopped``; Ros.command_status, spec 9.10.6). The
-        status must come from the reader's own session: a status of another session makes every command
+        commands_rejected, last_reject_reason. While a command reader of its command topic in this session takes
+        commands (Ros.takes_commands), it also carries ``zid`` and ``clock_ns`` (ros.clock_values): the clock of that
+        reader, which senders follow for the deadline (spec 9.10.7); without one no sender sends. It carries the
+        reader's values (``refused/<gid hex>`` per publisher, ``commands_stopped``; Ros.command_status, spec 9.10.6).
+        The status must come from the reader's own session: a status of another session makes every command
         ``not_target``."""
         taken = [k for k in values if ros.is_reader_value(k)]
         if taken:
             raise ValueError(f"status: {', '.join(taken)} are the command clock's and command reader's values (spec "
                              "9.10.6, 9.10.7), set by status()")
+        clock = ros.clock_values(self._zid) if self._ros.takes_commands(self._command_topic) else {}
         self._status.put(bytes(_status_array("status", self._instance,
-                                             {**values, **ros.clock_values(self._zid),
+                                             {**values, **clock,
                                               **self._ros.command_status(self._command_topic)}).serialize()))
 
     def close(self):

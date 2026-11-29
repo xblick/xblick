@@ -485,9 +485,15 @@ def test_records_typed_state_hands_and_diagnostics(sessions):
     wait_until(lambda: batches and len(joints) == 3 and len(tf) == 3 and len(wrench) == 3 and hands and statuses
                and fast)
     values = {v.key: v.value for v in fast[0].values}
+    assert values == {"active": "true", "commands_rejected": "2"}  # no command reader in a's session: no clock
+    reader = CommandSubscriber(a, "robot", "arms", lambda command: None)
+    state.status({"active": "true"})
+    wait_until(lambda: len(fast) >= 2)
+    values = {v.key: v.value for v in fast[1].values}
     # the command reader's clock rides along (spec 9.10.7): this session's zid, its command clock when it was sent
     assert values.pop("zid") == ros.of(a).zid and 0 < int(values.pop("clock_ns")) <= command_clock_ns()
-    assert values == {"active": "true", "commands_rejected": "2"}
+    assert values == {"active": "true"}
+    reader.close()
     with pytest.raises(ValueError, match="command clock"):
         state.status({"clock_ns": "1"})
     assert fast[0].hardware_id == "arms"
@@ -550,6 +556,7 @@ def test_a_status_from_a_publisher_not_announced_with_its_session_gives_no_clock
     commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
     status_topic = topics.controller("robot", "arms", topics.STATUS)
     announced = ros.of(a).node.publisher(status_topic, DiagnosticArray.TYPE)
+    wait_until(lambda: announced.gid in commands._sender.clock._announced)  # its token known before it puts
     key = ros.data_key(ros.of(a).domain, status_topic, DiagnosticArray.TYPE, ros.hash_of(DiagnosticArray.TYPE))
     with caplog.at_level(logging.WARNING, logger="xblick"):
         for _ in range(10):  # for 0.2 s, two other "readers' clocks" every 20 ms
@@ -567,11 +574,12 @@ def test_a_status_from_a_publisher_not_announced_with_its_session_gives_no_clock
     assert any("no publisher token" in line for line in lines) and any(f"token session {ros.of(a).zid}" in line
                                                                        for line in lines)
     announced.close()
-    second = Clock(a)  # a second controller program on the domain: its status is real
+    second_reader = CommandSubscriber(a, "robot", "arms", got.append)  # a second controller program on the domain
+    second = Clock(a)  # its status is real: its session has a command reader
     time.sleep(0.3)
     assert commands.send(joints={"j": 0.5}) is None
     assert "2 readers' clocks" in commands.status()["last_unsent"] and len(got) == 3
-    for p in (second, commands, clock, reader):
+    for p in (second, second_reader, commands, clock, reader):
         p.close()
 
 
@@ -639,8 +647,9 @@ def test_a_new_start_of_one_gid_starts_a_new_count(sessions):
 
 def test_a_callback_that_raises_stops_the_reader_visibly(sessions):
     """N4: the callback raises once: check() raises it, the reader takes no more commands, the later ones are refused
-    (stopped) and counted without growing the queue, the controller's status says commands_stopped with the error,
-    and the sender sees its commands refused as stopped (refused_by_reader)."""
+    (stopped) and counted without growing the queue, the controller's status says commands_stopped with the error
+    and carries no clock, and the sender sees its commands refused as stopped (refused_by_reader). Review 3, B2: the
+    sender then sends nothing, send() returns None with the reader's reason (it said sent before)."""
     a, b = sessions
     got = []
 
@@ -656,16 +665,164 @@ def test_a_callback_that_raises_stops_the_reader_visibly(sessions):
     wait_until(lambda: reader._error is not None)
     with pytest.raises(RuntimeError, match="boom"):
         reader.check()
-    for k in range(5):
-        commands.send(joints={"j": 0.1 * (k + 1)})
+    gid, start, node = commands._publisher.gid, commands._sender.start, ros.of(b).zid
+    for k in range(5):  # commands that still reach the stopped reader: a sender that has not seen its status yet
+        put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=gid,
+                    tail=command_tail(node, ros.of(a).zid, 10 + k, start=start))
         time.sleep(0.02)
     wait_until(lambda: reader.refused == 5)
     assert len(got) == 1 and reader._queue == []
     values = reader._subscriber.status_values()
     assert "boom" in values[ros.STOPPED_KEY], values
     wait_until(lambda: "stopped" in commands.status()["refused_by_reader"])
+    assert commands.send(joints={"j": 0.9}) is None
+    assert "stopped taking commands" in commands.status()["last_unsent"] and "boom" in commands.status()["last_unsent"]
+    assert reader.refused == 5
     for p in (commands, clock, reader):
         p.close()
+
+
+def a_tap(session, robot="robot", controller="arms"):
+    """A plain Zenoh subscriber of a command topic without a token: a recorder's or a bridge's tap."""
+    return ros._raw(session).declare_subscriber(
+        ros.data_pattern(session.ros.domain, topics.controller_command(robot, controller), RobotState.TYPE),
+        lambda sample: None)
+
+
+def test_a_status_without_a_command_reader_gives_no_clock_and_a_tap_gets_no_command(sessions):
+    """Review 3, B1 (its probe q3): a controller program that publishes its status without a command reader (closed
+    or never made) gives no clock, and a tap of the command topic is no reader: ready() is False and send() returns
+    None (5 of 5 said sent before)."""
+    a, b = sessions
+    clock = Clock(b)
+    tap = a_tap(b)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    try:
+        assert not commands.ready(1.0)
+        assert [commands.send(joints={"j": 0.1 * k}) for k in range(5)] == [None] * 5
+        assert commands.status()["sent"] == 0 and "no clock" in commands.status()["last_unsent"], commands.status()
+    finally:
+        tap.undeclare()
+        for p in (commands, clock):
+            p.close()
+
+
+def test_a_reader_that_closes_stops_the_sender_at_once_beside_a_tap(sessions):
+    """Review 3, B1: the sender sends only to a reader that ROS's graph shows, a subscription token of the clock's
+    session on the command topic. When the reader closes while a recorder's tap stays subscribed, the next send()
+    returns None at once, not after the clock's 2 s (it said sent for up to 2 s before)."""
+    a, b = sessions
+    got = []
+    reader = CommandSubscriber(b, "robot", "arms", got.append)
+    clock = Clock(b)
+    tap = a_tap(b)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    closed = None
+    try:
+        ready(commands)
+        assert commands.send(joints={"j": 0.1}) is not None
+        wait_until(lambda: len(got) == 1)
+        reader.close()
+        closed = time.monotonic()
+        wait_until(lambda: "no subscription token" in str(commands._sender.reader()), timeout=1.0)
+        assert time.monotonic() - closed < ros.CLOCK_FRESH_S / 2
+        assert commands.send(joints={"j": 0.2}) is None
+        assert "no subscription token of session" in commands.status()["last_unsent"]
+    finally:
+        tap.undeclare()
+        for p in (commands, clock) if closed is not None else (commands, clock, reader):
+            p.close()
+
+
+def test_a_second_controllers_not_target_does_not_hide_the_targets_stop():
+    """Review 3, B2 (its probe q2): two controllers, the sender names b, and b's callback fails. The sender's
+    refused_by_reader is b's (stopped), never c's not_target, and send() returns None with b's reason (40 of 40 said
+    sent before, and the last value was c's not_target)."""
+    a, b, c = three = three_sessions()
+    got_b, got_c = [], []
+
+    def take_b(command):
+        got_b.append(command)
+        if len(got_b) == 2:
+            raise RuntimeError("controller b failed")
+    rb, kb = CommandSubscriber(b, "robot", "arms", take_b), Clock(b)
+    rc, kc = CommandSubscriber(c, "robot", "arms", got_c.append), Clock(c)
+    commands = CommandPublisher(a, "robot", "arms", ROOT, node=ros.of(b).zid)
+    try:
+        assert commands.ready(5.0)
+        results = []
+        for _ in range(40):
+            results.append(commands.send(joints={"j": 0.1}))
+            time.sleep(0.025)
+        assert len(got_b) == 2 and got_c == []
+        assert results[-1] is None and "stopped taking commands" in commands.status()["last_unsent"]
+        assert "controller b failed" in commands.status()["last_unsent"]
+        assert ros.of(c).zid not in commands.status()["refused_by_reader"], commands.status()
+    finally:
+        for p in (commands, rb, kb, rc, kc, *three):
+            p.close()
+
+
+def three_sessions():
+    port = free_port()
+    first = open_session(listen=[f"127.0.0.1:{port}"])
+    return [first] + [open_session(connect=[f"127.0.0.1:{port}"]) for _ in range(2)]
+
+
+def test_a_stopped_reader_left_open_does_not_mark_a_working_one(sessions):
+    """Review 3, m4: Ros.command_status merges the readers of a topic in one session. While one reader takes
+    commands, only the readers that take them give values: a reader that stopped and was not closed adds neither
+    commands_stopped nor its refusals, and the clock stays. Only when every reader stopped does the status say so."""
+    a, b = sessions
+    topic = topics.controller_command("robot", "arms")
+    old = CommandSubscriber(b, "robot", "arms", lambda command: None)
+    old._subscriber.stop_commands("its callback raised RuntimeError: old")
+    assert ros.STOPPED_KEY in ros.of(b).command_status(topic) and not ros.of(b).takes_commands(topic)
+    new = CommandSubscriber(b, "robot", "arms", lambda command: None)
+    assert ros.STOPPED_KEY not in ros.of(b).command_status(topic) and ros.of(b).takes_commands(topic)
+    new.close()
+    assert ros.STOPPED_KEY in ros.of(b).command_status(topic)
+    old.close()
+    assert ros.of(b).command_status(topic) == {} and not ros.of(b).takes_commands(topic)
+
+
+def test_made_up_gids_do_not_push_a_working_senders_refusals_out_and_unannounced_ones_are_counted(sessions):
+    """Review 3, m3 and m5: the status keeps the refused/<gid> entry of a publisher with a command taken within
+    ros.RECENT_TAKEN_S before those of other announced publishers, so a flood of 20 announced gids does not push it
+    out (it was in 0 of 20 snapshots); the refusals of gids that no token names are one total, refused/unannounced
+    (they never reached a sender)."""
+    a, b = sessions
+    reader = CommandSubscriber(b, "robot", "arms", lambda command: None)
+    clock = Clock(b)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    try:
+        refusals_with_a_flood(a, b, reader, commands)
+    finally:
+        for p in (commands, clock, reader):
+            p.close()
+
+
+def refusals_with_a_flood(a, b, reader, commands):
+    ready(commands)
+    assert commands.send(joints={"j": 0.1}) is not None
+    gid, node, sender = commands._publisher.gid, ros.of(b).zid, ros.of(a).zid
+    subscriber = reader._subscriber
+    wait_until(lambda: subscriber._taken_at.get(gid) is not None)
+    subscriber.note_refused(gid, "payload")  # one refusal of the working sender
+    flood = [bytes([k]) * 16 for k in range(1, 21)]
+    with subscriber._command_lock:
+        for g in flood:  # announced publishers that are refused later (their tokens, as a forger declares them)
+            subscriber._announced[g] = subscriber._announced[gid]
+    for g in flood:
+        subscriber.note_refused(g, "count")
+    values = subscriber.status_values()
+    assert f"{ros.REFUSED_PREFIX}{gid.hex()}" in values, sorted(values)
+    assert len([k for k in values if k.startswith(ros.REFUSED_PREFIX)]) == ros.MAX_STATUS_PUBLISHERS
+    for k in range(3):  # raw puts of a gid that no token names
+        put_command(a, "robot", "arms", a_payload(), robot_state_hash(), gid=bytes([0xee]) * 16,
+                    tail=command_tail(node, sender, 100 + k))
+    wait_until(lambda: subscriber.status_values().get(ros.REFUSED_UNANNOUNCED_KEY) == "3 unknown_publisher")
+    wait_until(lambda: commands.status()["refused_unannounced"] == "3 unknown_publisher")
 
 
 def test_state_of_made_up_and_gone_publishers_is_bounded(sessions):
