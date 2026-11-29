@@ -179,9 +179,9 @@ Each item names the approved text, what the specification states now, and why.
    from the controller's status. The checks of 0.5 on a command need these fields, and ROS's attachment lacks them.
 5. **Playback asks before it plays a command channel.** Section 10 maps recordings of 0.5 to the new keys. Now
    `xblick play` plays every channel of a recording or a rosbag2, and a channel that is not camera or sensor data
-   only when the user confirms it (spec 15.1.2). A controller's command goes out through a command sender with a new
-   command object, and a controller's status plays without the recorded reader's values. A bag can hold any type of
-   any program, and a replayed command or clock could move a robot or stop a live sender.
+   only when the user confirms it (spec 15.1.2). A bag can hold any type of any program, and a replayed command
+   could move a robot. A confirmed channel plays as `ros2 bag play` plays it, the recorded sample without a command
+   object: stock ROS readers take it, and the command readers of 0.6 refuse it.
 6. **Counts per publisher.** Section 7 names a setting "reliable". It keeps its name of 0.5, `blocking`, and a
    blocking publisher answers its count per publisher entity on `xblick/<domain>/<topic>/sent/<gid>` (spec 11,
    13.3). Several publishers share one topic, such as `/tf`, and a recorder checks each of them.

@@ -180,14 +180,12 @@ typed channel by its topic, as `ros2 bag record` does.
 channels: every channel that is not camera or sensor data, such as a type of another program, ros2_control's
 commands or a controller's status. On a terminal it lists them and asks whether to play them too. Without a terminal
 it leaves them out with one line, and `--commands` plays them. A `--key` that names a command channel plays it, as in
-0.5, so a script that played commands with such a pattern needs no change, unless it loops: `--loop` plays command
-channels only with `--commands`. A script that played a type of another program without `--commands` names it with
-`--key` or gives `--commands`. A controller's commands go out with a new command object for the live controller
-([recording guide](recording.md#playback)). A channel whose topic already has a live publisher of another program
-asks too, and `--key` alone does not play it. A playback of command channels waits for its controller before it
-starts (`--command-wait`, 5 s), keeps its rate and allows no seek, and its command channels end when it falls behind
-or its controller goes. `xblick play` without `--commands` and without a yes refuses a `play` request with commands
-over its control key; a script that sent one starts it with `--commands` or uses `xblick recorder`.
+0.5, so a script that played commands with such a pattern needs no change. A script that played a type of another
+program without `--commands` names it with `--key` or gives `--commands`. A played command channel is the recorded
+sample without a command object: stock ROS readers take it, and the command readers of 0.6 refuse it
+([recording guide](recording.md#playback)). `xblick play` without `--commands` and without a yes refuses a `play`
+request with commands over its control key. A script that sent one starts it with `--commands` or uses
+`xblick recorder`.
 
 ## A node author
 

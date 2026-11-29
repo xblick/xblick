@@ -199,20 +199,11 @@ A channel whose recorded name or whose topic has a part `command` is a command c
 type of commands, such as `geometry_msgs/msg/Twist`. The topic counts with its `--prefix`. A wrench, joint state or
 tf channel with a part `target`, `reference`, `desired`, `setpoint`, `goal` or `cmd` in its name is a target that a
 controller follows, so it is a command channel too: `<ctl>/target/joint_states`, `robot/wrench/left/target`, a 0.5
-`<robot>/target/tf` that plays on `/tf`. A controller's status `/<X>/status` is a command channel too. When it
-plays, it plays without the recorded command reader's values `zid`, `clock_ns`, `refused/<gid>` and
-`commands_stopped`. They are the clock and the state of the recorded controller, and a live sender that followed them
-would stop sending.
+`<robot>/target/tf` that plays on `/tf`. A controller's status `/<X>/status` is a command channel too.
 
-- Before it plays a channel that needs no question, `xblick play` looks for one second at ROS's graph. When the
-  channel's topic already has a live publisher of another program, the playback would play into a running system,
-  so the channel needs the confirmation too. The question names the publisher's node, for example "tf: /tf is
-  already published by /robot_state_publisher (session ...)". A `--key` that names such a channel does not confirm
-  it; `--commands` or the answer does.
-- On a terminal, `xblick play` lists the command channels: "these channels are not camera or sensor data and can move
-  a robot", and asks `play them too? [y/N]`. With `y` it plays everything. Otherwise it plays everything else. With
-  a `--rate` other than 1 the question names it, `play them too at rate 2 (...)? [y/N]`: the rate holds for the
-  whole playback.
+- On a terminal, `xblick play` lists the command channels once: "these channels are not camera or sensor data and
+  can move a robot". Then it asks `play them too? [y/N]`. With `y` it plays everything. Otherwise it plays
+  everything else.
 - Without a terminal on stdin, such as in a script, nothing can be asked. `play` leaves the command channels out and
   names them in one line. `--commands` plays them without asking.
 - A `--key` pattern that names a command channel plays it without asking: the pattern must match the channel and
@@ -222,33 +213,17 @@ would stop sending.
   with `--commands` or with a `--key` that names them. A plain put of `play` on the node's control key that asks for
   command channels is refused.
 - `xblick play` binds its answer. Its control key takes a checked `play` request that asks for command channels only
-  when the program was started with `--commands` or its question was answered yes; otherwise the request is refused.
-  The record and play node `xblick recorder` has no terminal and takes such a checked request.
-- A confirmation holds for one playback. Setting the position after a playback has ended starts a new one without the
-  command channels.
-- A playback of command channels keeps the recorded pace, or its command channels end. While they play, a change of
-  `rate` and a seek (`position_s`) are refused with one line, through the parameters and the terminal interface.
-  Give the rate at the start. When the player falls behind, by more than one recorded period of a command channel at
-  the rate and at least 50 ms (`COMMAND_LATE_S`), it does not send the missed commands at once: the command channels
-  end with one line that says how far the playback got, and the other channels go on. Command channels play only at
-  the recorded pace (`--pace wall`). TODO(David): commands in lockstep with a simulation's clock.
-- A loop repeats the commands on each pass, so `--loop` plays command channels only with `--commands` given with it.
-  `xblick play --loop` asks no question, and a `--key` alone is refused with `--loop`. A playback with command
-  channels that did not start with `--loop` cannot be looped later.
+  when the program was started with `--commands` or its question was answered yes. Otherwise the request is refused.
+- The confirmation holds for the whole playback, as with `ros2 bag play`: for the `xblick play` process, or for the
+  `play` request, also across a seek, a loop and a new start after the end.
 
-A controller's command topic `/<X>/command` (`moveit_msgs/msg/RobotState`) goes out through a command sender, as
-`CommandPublisher` sends: each command carries a new command object for the live controller, with a deadline on its
-clock from its status, and the player's own count. The recorded payload and pace stay. The playback starts only when
-the sender is ready: a controller matched and its clock fresh. It waits up to `--command-wait` seconds (5 by
-default), and the pace then starts from the recording's first message, so no command of the recording is skipped.
-When no controller comes in time, the playback ends with one line and plays nothing. When two controllers' clocks
-come, it waits for `--command-node ZID` to name the session of one; the line names both. The playback pins the
-controller it started with: when that controller's command reader goes or restarts, when its clock stops, or when a
-command cannot be sent, the command channels end with one line. The playback never goes on with another session by
-itself. A payload stamp on the wall clock stays as recorded: a controller refuses a command stamped more than its
-`max_age` ago. TODO(David): should playback move such stamps to the time it sends? Other command channels, such as
-`/cmd_vel`, `/<robot>/command/joints` and `/<robot>/command/tf`, play as plain ROS samples: a stock robot's
-readers take them, and Durchblick's command readers refuse them.
+Every channel plays as it was recorded, command channels included: the recorded payload at the recorded pace.
+`--rate`, `--loop`, `--key`, the pace and seeks apply to all channels alike. A command channel goes out as a plain
+recorded sample, without a command object. A stock ROS reader, such as a stock robot's `/cmd_vel` reader, takes it.
+Durchblick's command readers (`CommandSubscriber`, `ros::CommandReader`) refuse it as `no_command`. A replay of
+commands to a Durchblick controller on purpose is not part of 0.6
+([issue #55](https://github.com/xblick/xblick/issues/55)). A replayed controller status names the recorded
+controller's session. A live command sender ignores it, because the player publishes it from another session.
 
 **Loops.** With `--loop`, each pass moves every stamp forward by the length of the recording plus one period of
 its slowest channel. This covers headers, transforms and `stamp_ns` of JSON samples, and it leaves `tf_static`

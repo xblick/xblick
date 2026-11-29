@@ -255,6 +255,9 @@ records the PointCloud2 topics too. `xblick play` plays these
 channels as it plays a rosbag2: a camera on image_transport's names, `/<base>/image_raw`, its compressed or its
 compressedDepth form with `/<base>/camera_info`, becomes the stream `<base>` of ours. A compressedDepth form is
 decoded and compressed again as a live camera's frames are. Other topics play on their keys and their ROS topics.
+A topic that is not camera or sensor data plays only when it is confirmed. It then plays as `ros2 bag play` plays
+it, as a plain recorded sample. Stock ROS readers take such a replayed command, and Durchblick's command readers
+refuse it ([recording guide](../guides/recording.md#playback)).
 
 The terminal interface lists such cameras in its Rerun tab below their topics' namespace, marked `(ROS)`, without
 transforms. Its Graph titles the session of a ROS node that publishes them by the node's name, marked `(ROS)`, and

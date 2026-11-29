@@ -265,21 +265,21 @@ Sends commands to a running recorder. `xblick recorder --help` lists them.
 ### `xblick play <files ...>`
 
 Plays MCAP files of `xblick record` one after another, also files of Durchblick 0.5, whose keys it maps to the
-topics of 0.6 ([upgrade to 0.6](../guides/upgrade-to-0.6.md#recordings)). It also plays rosbag2 bags in the MCAP storage: a bag's
-directory or its `.mcap` files ([recording guide](../guides/recording.md#files-of-ros2-bag-record)). It plays every
-channel, as `ros2 bag play` does, but a channel that is not camera or sensor data only when asked (`--commands`).
-Files that are not MCAP are played as videos or image sequences, one stream each, on one clock.
+topics of 0.6 ([upgrade to 0.6](../guides/upgrade-to-0.6.md#recordings)). It also plays rosbag2 bags in the MCAP
+storage: a bag's directory or its `.mcap` files ([recording guide](../guides/recording.md#files-of-ros2-bag-record)).
+It plays every channel as it was recorded, as `ros2 bag play` does. A channel that is not camera or sensor data is a
+command channel, and `play` plays it only when it is confirmed ([commands](../guides/recording.md#playback)). A
+played command channel has no command object: stock ROS readers take it, and Durchblick's command readers refuse
+it. Files that are not MCAP are played as videos or image sequences, one stream each, on one clock.
 
 | Option | Meaning |
 | --- | --- |
-| `--loop` | start again at the end. Command channels loop only with `--commands` given with it. |
-| `--rate R` | a multiple of the recorded pace. With command channels it holds for the whole playback, and the question names it. |
+| `--loop` | start again at the end |
+| `--rate R` | a multiple of the recorded pace |
 | `--pace wall\|step\|clock` | what drives the playback. `--clock KEY` names the clock for `--pace clock`. |
 | `--prefix P` | publish below this prefix. The default is the recorded names. |
 | `--key KEY_EXPR` | only topics that match this key expression. A pattern with a part `command`, or the exact name, also plays that command channel. |
-| `--commands` | also play the command channels without asking: every channel that is not camera or sensor data, and every channel whose topic already has a live publisher of another program. Without it, `play` lists them and asks on a terminal, and leaves them out with one line when stdin is no terminal ([commands](../guides/recording.md#playback)). The answer binds the program: without `--commands` or a yes, its control key refuses a `play` request that asks for command channels. |
-| `--command-node ZID` | the session of the controller that played commands go to, when the statuses of several controllers come. The line about commands not sent names them. |
-| `--command-wait S` | how long the playback waits for its controller before the pace starts (default 5 s). It ends with one line when none comes. |
+| `--commands` | also play the command channels without asking. Without it, `play` lists them once and asks on a terminal, and leaves them out with one line when stdin is no terminal. The answer binds the program: without `--commands` or a yes, its control key refuses a `play` request that asks for command channels. |
 | `--cuda-device N` | also offer the frames in a CUDA ring on this GPU |
 | `--dir DIR`, `--name NAME` | the directory and the name of the node, for its control keys |
 | `--exit` | end when the playback has ended |

@@ -798,10 +798,12 @@ request does.
     publishes on them what it told its own controller, without a command object. A reader of ours refuses those
     samples (`no_command`); a recorder reads them with plain Zenoh subscribers and records them. TODO(David): do
     these topics need a sender with a command object, or another name than a command topic's?
-12. A recording holds the payloads of a command topic, not their objects. `xblick play` sends a confirmed recorded
-    `/<X>/command` through a sender of rule 8 with a new object. It plays a recorded `/<X>/status` without the
-    reader's values of rules 6 and 7: `zid`, `clock_ns`, `refused/<gid>` and `commands_stopped`
-    (`ros.is_reader_value`, section 15.1 rule 2).
+12. A recording holds the payloads of a command topic, not their objects. **Decided 2026-11-30:** `xblick play`
+    plays a confirmed command channel as every other channel, the recorded payload as a plain sample without a
+    command object (section 15.1 rule 2). A stock ROS reader takes it, and a command reader of ours refuses it
+    (`no_command`). A recorded `/<X>/status` plays as it was recorded, with `zid` and `clock_ns`. A sender ignores it
+    by rule 7, because the player's session publishes it and the status names another session. An intended replay to
+    a controller of ours is not part of 0.6 (GitHub issue #55).
 
 ## 10. RVL depth
 
@@ -1019,7 +1021,7 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
    `command` (`ros.commanding`), or whose type is one of commands (`recording.command_type`), whatever the list says.
    Services' and actions' topics of a bag are command channels. One rule holds for recordings of ours and for foreign
    bags:
-   - `xblick play` with a terminal on stdin lists the command channels ("these channels are not camera or sensor data
+   - On a terminal, `xblick play` lists the command channels once ("these channels are not camera or sensor data
      and can move a robot") and asks `play them too? [y/N]`. Yes plays everything, no everything except those
      channels.
    - Without a terminal (a script, the record and play node) nothing is asked. The command channels are left out
@@ -1035,43 +1037,16 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
      and play node `xblick recorder` has no terminal and takes such a checked request.
    - **Decided 2026-11-29 (B6):** a wrench (`geometry_msgs/msg/WrenchStamped`), joint state or tf channel whose
      recorded name or topic has a part `target`, `reference`, `desired`, `setpoint`, `goal` or `cmd` is a command
-     channel (`recording.names_a_target`), whatever the tables say. Before `xblick play` plays a channel that needs
-     no question, it looks at ROS's graph for 1 s (`recording.live_channels`): a channel whose topic already has a
-     live publisher of another session joins the channels that need confirmation, and the question names that
-     publisher's node ("/tf is already published by /robot_state_publisher"). `--commands` or the answer confirms
-     it, a `--key` alone does not. The record and play node does not look.
-   - **Decided 2026-11-29 (B3):** a playback of command channels keeps the recorded pace or ends. While command
-     channels play, a change of `rate` and a seek (`position_s`) are refused with one line, by every path (the
-     parameters, `xblick param`, the terminal interface). The rate is given at the start, and the question names a
-     rate other than 1. When a command channel's message is due more than one recorded period of its channel at the
-     rate ago, and at least 50 ms (`COMMAND_LATE_S`), the player does not send the missed messages at once: the
-     command channels end with one line that says how far the playback got, and the other channels go on. Command
-     channels play only with pace `wall`. TODO(David): commands in lockstep with a simulation's clock.
-   - **Decided 2026-11-29 (B4):** a playback with a command sender starts only when the sender is ready, by the
-     sender's own rule (`CommandSender.reader()`, rule 9.10.8). It waits up to `command_wait_s`
-     (`--command-wait`, 5 s, `COMMAND_WAIT_S`); the pace then starts from the recording's first message. Without a
-     ready reader the playback ends with one line and plays nothing. The first reader's session is pinned
-     (`CommandSender.pin`): when its subscription goes (the reader closed or restarted), its clock stops, or a command
-     is not sent, the command channels end with one line. The playback never goes on with another session by itself.
-   - **Decided 2026-11-29 (review N5):** a confirmation holds for one playback. A position set after the playback
-     ended starts a new playback, which leaves every command channel out. A loop repeats the commands, so a looped
-     playback plays command channels only with `commands` given with the loop (`--loop --commands`): `xblick play
-     --loop` asks nothing, and keys alone are refused with a loop. A playback with command channels that did not
-     start looped is not looped later (`Player.set_loop` refuses).
-   - **Decided 2026-11-29 (review N2):** a controller's status `/<X>/status` plays only as a command channel, and
-     without the recorded reader's values `zid`, `clock_ns`, `refused/<gid>` and `commands_stopped` (rules 9.10.6
-     and 9.10.7). A replayed clock would make a live sender send to the recorded reader, or see two readers and stop.
-     The refusals and the stop are the recorded reader's state, not a live reader's.
-   - **Decided 2026-11-29:** replaying commands on purpose works. A command channel `/<X>/command` of
-     `moveit_msgs/msg/RobotState` (`recording.sent_as_command`) goes out through a `ros.CommandSender`, as a
-     `CommandPublisher` sends: it follows the live reader's clock from `/<X>/status`, writes a new command object (the
-     player's zid, the reader's session as `node`, a new deadline, its own count) and keeps the recorded payload and
-     pace. It sends nothing while no reader is matched or no clock came, and with the clocks of two readers unless
-     `--command-node ZID` (`command_node`) names one, as rule 9.10.8 says. The recording holds no command object, so
-     its old deadlines play no role. TODO(David): a payload stamp on the wall clock stays as recorded, so a reader
-     refuses a command recorded more than `max_age` ago (rule 9.10.4); should playback move such stamps to the time it
-     sends? Every other command channel plays as plain ROS samples: a stock robot's `/cmd_vel`, whose stock readers
-     ignore our part, and `/<robot>/command/joints` and `command/tf`, which have no sender of ours (rule 9.10.11).
+     channel (`recording.names_a_target`), whatever the tables say. A controller's status `/<X>/status` is a command
+     channel too.
+   - **Decided 2026-11-30:** `xblick play` behaves as `ros2 bag play`, plus the question above. Every channel that
+     plays, command channels included, plays as it was recorded: the recorded payload, at the recorded pace, with
+     `--loop`, `--rate`, `--prefix`, `--key`, the pace modes and seeks applying to all channels alike. A command
+     channel goes out as a plain recorded sample without a command object. A stock ROS reader takes it, and a command
+     reader of ours refuses it (`no_command`, rule 9.10.11). A recorded controller status plays with its `zid` and
+     `clock_ns`; a live sender ignores it (rule 9.10.7). The confirmation holds for the `xblick play` process or the
+     `play` request, also across a seek, a loop and a new start after the end (`position_s` set after the end). An
+     intended replay of commands to a controller of ours is not part of 0.6 (GitHub issue #55).
 3. The player answers `<base>/info` from the channel's info record and sets `v` to 5.
 4. **Choice of the spec:** a recording of 0.6 names each typed channel by its topic, with its schema and no Zenoh
    key in the metadata. A JSON channel keeps its Zenoh key. `xblick play` tells the two versions apart by the
