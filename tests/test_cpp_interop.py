@@ -14,9 +14,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from xblick import _core, diagnostics, stamps, topics
+from xblick import _core, diagnostics, ros, stamps, topics
 from xblick.camera import CameraPublisher, ImageSubscriber, query_info
-from xblick.msg import CameraInfo, CompressedImage, DiagnosticArray
+from xblick.msg import CameraInfo, CompressedImage, DiagnosticArray, Image
 from xblick.points import XYZRGB, PointCloudPublisher, PointCloudSubscriber, points_dtype
 from xblick.session import open_session, replies
 
@@ -90,6 +90,18 @@ def cpp_camera():
         proc.wait(10)
 
 
+def bytes_address(session, topic: str, type_name: str) -> str:
+    """The address on which our publishers put a topic's bytes (spec 6: ``K/_buf_cpu`` for a buffer type, else ``K``),
+    with ``*`` for the hash, for a plain Zenoh subscriber."""
+    pattern = ros.data_pattern(topics.domain_of(session), topic, type_name)
+    return ros.cpu_group_key(pattern) if ros.is_buffer(type_name, ros.STREAM_QOS) else pattern
+
+
+def meta_of(sample) -> dict:
+    """Our JSON object after ROS's 33 bytes of a sample's attachment (spec 5.2)."""
+    return ros.frame_meta(ros.decode_attachment(sample.attachment.to_bytes()))
+
+
 def first_frame(sub, timeout=15.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -129,8 +141,11 @@ def test_cpp_relay_publisher(cpp_camera, cuda):
     assert len(records) == 1
     assert records[0]["transports"] == transports and records[0]["relayed_from"] == "the-source-host"
     leaked = []
-    subs = [session.declare_subscriber(f"t/cpp/color/{suffix}", lambda s: leaked.append(str(s.key_expr)))
-            for suffix in (topics.IMAGE_RAW, topics.COMPRESSED, topics.CAMERA_INFO)]
+    subs = [session.declare_subscriber(bytes_address(session, topic, type_name),
+                                       lambda s: leaked.append(str(s.key_expr)))
+            for topic, type_name in ((topics.image_raw("t/cpp/color"), Image.TYPE),
+                                     (topics.compressed("t/cpp/color"), CompressedImage.TYPE),
+                                     (topics.camera_info("t/cpp/color"), CameraInfo.TYPE))]
     for transport in transports:
         frame = first_frame(ImageSubscriber(session, "t/cpp/color", transport))
         assert frame.seq >= 1000 and frame.source == "origin" and frame.header.frame_id == "OriginCamera"
@@ -148,17 +163,18 @@ def test_cpp_publish_ns_per_transport(cpp_camera):
     the raw one) is older at send than the raw one; publish_called_ns is the same for both."""
     session = cpp_camera()
     got = {}
-    subs = [session.declare_subscriber(f"t/cpp/color/{suffix}", lambda s, t=t: got.setdefault(t, {}).__setitem__(
-        json.loads(s.attachment.to_bytes())["seq"], s)) for t, suffix in (("raw", topics.IMAGE_RAW),
-                                                                           ("compressed", topics.COMPRESSED))]
+    subs = [session.declare_subscriber(bytes_address(session, topic, type_name), lambda s, t=t: got.setdefault(
+        t, {}).__setitem__(meta_of(s)["seq"], s))
+        for t, topic, type_name in (("raw", topics.image_raw("t/cpp/color"), Image.TYPE),
+                                    ("compressed", topics.compressed("t/cpp/color"), CompressedImage.TYPE))]
     end = time.monotonic() + 15
     while not (set(got.get("raw", {})) & set(got.get("compressed", {}))) and time.monotonic() < end:
         time.sleep(0.05)
-    both = sorted(set(got["raw"]) & set(got["compressed"]))
-    assert both
+    both = sorted(set(got.get("raw", {})) & set(got.get("compressed", {})))
+    assert both, {t: len(v) for t, v in got.items()}
     for seq in both:
         raw, compressed = got["raw"][seq], got["compressed"][seq]
-        meta = [json.loads(s.attachment.to_bytes()) for s in (raw, compressed)]
+        meta = [meta_of(s) for s in (raw, compressed)]
         assert meta[0]["publish_called_ns"] == meta[1]["publish_called_ns"] <= meta[0]["publish_ns"]
         assert stamps.age_at_send_ns(compressed) >= stamps.age_at_send_ns(raw) >= 0
     for s in subs:
@@ -178,7 +194,7 @@ def test_cpp_to_python_jpeg(cpp_camera):
 @pytest.mark.parametrize("codec", ["png", "rvl"])
 def test_cpp_to_python_depth(cpp_camera, codec):
     session = cpp_camera(encoding="16UC1", codec=codec)
-    for transport in ("compressed", "raw", "shm"):
+    for transport in ("compressed_depth" if codec == "rvl" else "compressed", "raw", "shm"):
         frame = first_frame(ImageSubscriber(session, "t/cpp/color", transport))
         assert frame.encoding == "16UC1"
         np.testing.assert_array_equal(frame.image, pattern("16UC1", frame.seq))
@@ -200,7 +216,7 @@ def test_cpp_to_python_cuda(cpp_camera, device_frames):
 def compressed_messages(session, base: str) -> list:
     """The compressed messages as they arrive (not decoded): to see which JPEG bytes were sent."""
     received = []
-    session.declare_subscriber(topics.compressed(base),
+    session.declare_subscriber(bytes_address(session, topics.compressed(base), CompressedImage.TYPE),
                                lambda sample: received.append(CompressedImage.deserialize(sample.payload.to_bytes())))
     return received
 
@@ -246,7 +262,7 @@ def test_cpp_diagnostics_name_their_session(cpp_camera):
     str of a ZenohId); the message is the same for a reader that ignores the attachment (before 0.3.29)."""
     session = cpp_camera(diagnostics=True)
     samples = []
-    subscriber = session.declare_subscriber("t/cpp/diagnostics", samples.append)
+    subscriber = session.declare_subscriber(diagnostics.pattern(session), samples.append)
     end = time.monotonic() + 10
     while not samples and time.monotonic() < end:
         time.sleep(0.05)
@@ -256,7 +272,7 @@ def test_cpp_diagnostics_name_their_session(cpp_camera):
     assert DiagnosticArray.deserialize(samples[0].payload.to_bytes()) == array
     peers = [str(z) for z in session.info.peers_zid()]  # the C++ camera's session alone
     assert len(peers) == 1 and diagnostics.sender(samples[0]) == peers[0]
-    meta = json.loads(samples[0].attachment.to_bytes())
+    meta = meta_of(samples[0])
     assert meta["v"] == 1 and meta["source"] == "" and meta["seq"] >= 1
     subscriber.undeclare()
     session.close()
@@ -356,7 +372,8 @@ def test_cpp_max_hz_says_once_that_a_publishers_stamps_do_not_advance():
 @pytest.mark.parametrize("codec", ["png", "rvl"])
 def test_python_to_cpp_depth(codec):
     port = free_port()
-    for r in run_python_camera(port, probe(port, "compressed"), encoding="16UC1", codec=codec):
+    transport = "compressed_depth" if codec == "rvl" else "compressed"  # RVL: image_transport's compressedDepth
+    for r in run_python_camera(port, probe(port, transport), encoding="16UC1", codec=codec):
         assert r["encoding"] == "16UC1" and r["checksum"] == checksum(pattern("16UC1", r["seq"]))
 
 
@@ -443,7 +460,9 @@ def test_cpp_to_python_points_compressed(cpp_camera):
     for _ in range(3):
         got = first_frame(sub)
         same_cloud(got.points, ray_cloud_pattern(got.seq))
-    assert sub.transport == "compressed" and got.key == "t/cpp/color/cloud/compressed"
+    parts = ros.parse_key(got.key)  # the sample's key: the topic's bytes address (spec 9.2)
+    assert sub.transport == "compressed" and (parts.topic, parts.group) == ("/t/cpp/color/cloud/compressed",
+                                                                            ros.CPU_GROUP)
     assert got.header.frame_id == "TestCamera" and not got.is_dense
     other = PointCloudSubscriber(session, "t/cpp/color", "shm")  # the same cloud whole
     whole = first_frame(other)
@@ -537,15 +556,57 @@ def test_cpp_parameters_from_python(cpp_camera):
     session.close()
 
 
-def test_cpp_parameters_check_node_and_deadline(cpp_camera):
-    """The C++ Parameters (the C++ camera's) as a receiver of 0.5.13 (session.ask_once): its read names its session
-    and clock; a set to it is checked (last_checked); one past its deadline is refused (Expired) and its writer never
-    runs; one meant for another node is refused; one without a target (as older senders send it) is applied as
-    before. Then the two-node case without timing: a Python node of the same name, the only one when the read before
-    the set ran; the C++ node, which the session reaches afterwards, refuses the set meant for the Python node."""
+def service_client(session, node: str, service: str):
+    """Our ROS client of one parameter service of the node ``/<node>`` (spec 9.5)."""
+    from xblick.parameters import ROS_SERVICES
+
+    return ros.of(session).node.client(f"/{node}/{service}", ROS_SERVICES[service])
+
+
+def service_replies(session, client, payload: bytes, tail, timeout: float = 5.0) -> list:
+    """The replies to one request with ROS's 33 bytes and ``tail`` after them (spec 5.2.4)."""
+    end = time.monotonic() + timeout
+    while not client.matched:
+        assert time.monotonic() < end, f"no service {client.topic}"
+        time.sleep(0.02)
+    return replies(session, client.key, timeout, **client.request_options(payload, tail))
+
+
+def read_target(session, node: str, ok_count: int = 1):
+    """The read before a command (session.one_node on the ROS service): our read object to list_parameters, asked
+    until ``ok_count`` nodes answered; the target of the one answer (None with several)."""
     from xblick import session as zs
-    from xblick.msg import GetParametersRequest, Parameter, ParameterValue, SetParametersRequest
-    from xblick.parameters import ParameterClient, Parameters, find_nodes
+    from xblick.msg import ListParametersRequest
+
+    lister = service_client(session, node, "list_parameters")
+    try:
+        end = time.monotonic() + 10
+        while True:
+            answers = service_replies(session, lister, bytes(ListParametersRequest([], 0).serialize()),
+                                      zs.READ_OBJECT, 2.0)
+            answered = zs.command_clock_ns()
+            ok = [r.ok for r in answers if r.ok is not None]
+            if len(ok) == ok_count:
+                break
+            assert time.monotonic() < end, f"{len(ok)} nodes answer /{node}/list_parameters, not {ok_count}"
+            time.sleep(0.05)
+        return zs.target_of(ok[0], answered, ros_head=True) if ok_count == 1 else None
+    finally:
+        lister.close()
+
+
+def test_cpp_parameters_check_node_and_deadline(cpp_camera):
+    """The C++ Parameters (the C++ camera's) as a receiver of commands on ROS's services (spec 9.5, 5.2.4): its read
+    names its session and clock; a set to it is checked (last_checked); one past its deadline is refused (Expired) and
+    its writer never runs; one meant for another node is refused; one with our object but no target is applied
+    unchecked (as 0.5 without a target). Then the two-node case without timing: a Python node of the same name, the
+    only one when the read before the set ran; the C++ node, which the session reaches afterwards, refuses the set
+    meant for the Python node."""
+    from xblick import session as zs
+    from xblick.msg import (GetParametersRequest, GetParametersResponse, Parameter, ParameterValue,
+                            SetParametersAtomicallyRequest, SetParametersRequest)
+    from xblick.msg import SetParametersResponse
+    from xblick.parameters import ROS_SETS_OFF, ParameterClient, Parameters, find_nodes
 
     def request(value):
         return bytes(SetParametersRequest([Parameter("pattern.shift", ParameterValue.of(value))]).serialize())
@@ -557,20 +618,25 @@ def test_cpp_parameters_check_node_and_deadline(cpp_camera):
     key = "t/cpp/cpp_camera"
     client = ParameterClient(session, key)
     assert client.set({"pattern.shift": 7})[0].successful and client.last_checked
-    to = zs.one_node(session, f"{key}/list_parameters", 2.0)
+    setter = service_client(session, key, "set_parameters")
+    to = read_target(session, key)
     assert to.node != zs.node_id(session)  # the C++ program's session
     with pytest.raises(zs.Expired, match="not executed: its deadline had passed 8\\."):
-        zs.command(session, f"{key}/set_parameters", 2.0, zs.CommandTarget(to.node, to.offset_ns - 10**10),
+        zs.command(session, setter.key, 2.0, zs.CommandTarget(to.node, to.offset_ns - 10**10), setter,
                    payload=request(9))
     with pytest.raises(zs.NoAnswer, match="1 other node\\(s\\) refused it as not meant for them"):
-        zs.command(session, f"{key}/set_parameters", 1.0, zs.CommandTarget("0" * 32, 0), payload=request(10))
+        zs.command(session, setter.key, 1.0, zs.CommandTarget("0" * 32, 0), setter, payload=request(10))
     assert client.get(["pattern.shift"])[0].value() == 7  # neither applied
-    (ok,) = zs.command(session, f"{key}/set_parameters", 2.0, payload=request(11))  # no target: as before 0.5.13
-    assert json.loads(ok.attachment.to_bytes())["checked"] == [] and client.get(["pattern.shift"])[0].value() == 11
-    # malformed and extreme attachments (the review's): each an error reply of its case, nothing applied, the node
-    # answers afterwards; an atomic set with a refused value meant for another node: refused as such, on receipt
-    from xblick.msg import SetParametersAtomicallyRequest
-
+    # our object without node and deadline: refused (both languages, session.refuse_on_receipt); ROS's 33 bytes
+    # alone: a stock client's set, refused while ROS sets are off (spec 9.9.3, 5.3.6)
+    (reply,) = service_replies(session, setter, request(10), zs.READ_OBJECT)
+    assert reply.err is not None and zs._schema(reply) == zs.INVALID_COMMAND, reply
+    (reply,) = service_replies(session, setter, request(10), None)
+    assert [r.reason for r in SetParametersResponse.deserialize(reply.ok.payload.to_bytes()).results] == [ROS_SETS_OFF]
+    assert client.get(["pattern.shift"])[0].value() == 7
+    assert client.set({"pattern.shift": 11})[0].successful
+    # malformed and extreme objects (the review's): each an error reply of its case, nothing applied, the node answers
+    # afterwards; an atomic set with a refused value meant for another node: refused as such, on receipt
     now = zs.command_clock_ns() + to.offset_ns
     atomic = bytes(SetParametersAtomicallyRequest([Parameter("pattern.shift", ParameterValue.of(300))]).serialize())
     cases = [(b'{"xblick_command": 1, "x": ' + b"[" * 100000 + b"]" * 100000 + b"}", request(12), zs.INVALID_COMMAND),
@@ -582,13 +648,17 @@ def test_cpp_parameters_check_node_and_deadline(cpp_camera):
               request(12), zs.INVALID_COMMAND),
              (json.dumps({"xblick_command": 1, "node": "0" * 32, "deadline_ns": now + 10**10}).encode(), b"not cdr",
               zs.NOT_TARGET)]
-    for attachment, payload, schema in cases:
-        (reply,) = replies(session, f"{key}/set_parameters", 5.0, payload=payload, attachment=attachment)
-        assert reply.err is not None and zs._schema(reply) == schema, (attachment[:80], reply)
-    (reply,) = replies(session, f"{key}/set_parameters_atomically", 5.0, payload=atomic,
-                       attachment=json.dumps({"xblick_command": 1, "node": "0" * 32, "deadline_ns": now + 10**10}))
+    for tail, payload, schema in cases:
+        (reply,) = service_replies(session, setter, payload, tail)
+        assert reply.err is not None and zs._schema(reply) == schema, (tail[:80], reply)
+    atomic_setter = service_client(session, key, "set_parameters_atomically")
+    (reply,) = service_replies(session, atomic_setter, atomic,
+                               json.dumps({"xblick_command": 1, "node": "0" * 32, "deadline_ns": now + 10**10}))
     assert reply.err is not None and zs._schema(reply) == zs.NOT_TARGET
     assert client.get(["pattern.shift"])[0].value() == 11
+    for c in (setter, atomic_setter):
+        c.close()
+    client.close()
     session.close()
 
     # the second node: a Python node "cpp_camera" in t/cpp2 alone first, then a C++ one of that name
@@ -598,29 +668,27 @@ def test_cpp_parameters_check_node_and_deadline(cpp_camera):
     twin.declare("pattern.shift", 0)
     try:
         with open_session(connect=[f"127.0.0.1:{port}"]) as s:
-            while not replies(s, "t/cpp2/cpp_camera/list_parameters", 1.0):
-                time.sleep(0.05)
-            to = zs.one_node(s, "t/cpp2/cpp_camera/list_parameters", 2.0)
+            to = read_target(s, "t/cpp2/cpp_camera")
             cpp = subprocess.Popen([tool("xblick-cpp-camera"), "--connect", f"127.0.0.1:{port}", "--base",
                                     "t/cpp2/color", "--size", str(W), str(H), "--fps", "30", "--seconds", "60",
                                     "--params"], stdout=subprocess.PIPE, text=True)
+            setter = service_client(s, "t/cpp2/cpp_camera", "set_parameters")
+            getter = service_client(s, "t/cpp2/cpp_camera", "get_parameters")
             try:
                 assert cpp.stdout.readline().strip() == "ready"
-                end = time.monotonic() + 10
-                while len([r for r in replies(s, "t/cpp2/cpp_camera/list_parameters", 1.0) if r.ok]) < 2:
-                    assert time.monotonic() < end, "the C++ node is not reached"
-                    time.sleep(0.05)
-                (ok,) = zs.command(s, "t/cpp2/cpp_camera/set_parameters", 2.0, to, payload=request(5))
-                assert zs.checked(ok, to)
-                values = {json.loads(r.ok.attachment.to_bytes())["zid"]: r.ok.payload.to_bytes()
-                          for r in replies(s, "t/cpp2/cpp_camera/get_parameters", 2.0,
-                                           payload=bytes(GetParametersRequest(["pattern.shift"]).serialize())) if r.ok}
+                read_target(s, "t/cpp2/cpp_camera", ok_count=2)  # the C++ node is reached
+                (ok,) = zs.command(s, setter.key, 2.0, to, setter, payload=request(5))
+                assert zs.checked(ok, to, ros_head=True)
+                values = {json.loads(ros.decode_attachment(r.ok.attachment.to_bytes()).tail)["zid"]:
+                          r.ok.payload.to_bytes()
+                          for r in service_replies(s, getter, bytes(GetParametersRequest(["pattern.shift"]).serialize()),
+                                                   zs.READ_OBJECT, 2.0) if r.ok}
                 assert twin["pattern.shift"] == 5 and len(values) == 2
-                from xblick.msg import GetParametersResponse
-
                 cpp_zid = next(z for z in values if z != to.node)
                 assert GetParametersResponse.deserialize(values[cpp_zid]).values[0].value() == 0  # refused there
             finally:
+                setter.close()
+                getter.close()
                 cpp.terminate()
                 cpp.wait(10)
     finally:
@@ -678,9 +746,10 @@ def test_cpp_auto_moves_to_a_ring_that_appears_and_back(monkeypatch, lag):
     port = free_port()
     proc = probe(port, "auto", 150, timeout=40)
     session = open_session(listen=[f"127.0.0.1:{port}"])
-    with monkeypatch.context() as patched:  # as a publisher on another PC is seen from here
-        patched.setattr(_core, "host_id", lambda: "0c9a1f6e-5b0d-4a52-9d3e-7f1b2c3d4e5f")
-        source = CameraPublisher(session, "t/py/color", encoding="rgb8", frame_id="PyCamera", source="py", codec="png")
+    with monkeypatch.context() as patched:  # as a publisher on another PC is seen from here: the PC id of a
+        patched.setattr(_core, "host_id", lambda: "0c9a1f6e-5b0d-4a52-9d3e-7f1b2c3d4e5f")  # session (ros.Ros.pc_id)
+        remote = open_session(connect=[f"127.0.0.1:{port}"])
+        source = CameraPublisher(remote, "t/py/color", encoding="rgb8", frame_id="PyCamera", source="py", codec="png")
     relay, stamp, wanted = None, 0, {}
     end = time.monotonic() + 45
     try:
@@ -691,7 +760,8 @@ def test_cpp_auto_moves_to_a_ring_that_appears_and_back(monkeypatch, lag):
                 if relay is not None and stamp - lag > 45:  # created at 45
                     relay.publish(pattern("rgb8", stamp - lag), stamp_ns=(stamp - lag) * 1_000_000)
                 if stamp in (40, 100):  # the probe's want token: while no source has a ring on this host
-                    wanted[stamp] = [r for r in replies(session, topics.wanted_on(_core.host_id()), 1.0,
+                    wanted[stamp] = [r for r in replies(session, topics.wanted_on(topics.domain_of(session),
+                                                                                   _core.host_id()), 1.0,
                                                         liveliness=True) if r.ok is not None]
                 if stamp == 45:  # only rings and raw, as a relay: nothing of it on the compressed key
                     relay = CameraPublisher(session, "t/py/color", encoding="rgb8", frame_id="PyCamera", source="relay",
@@ -705,11 +775,13 @@ def test_cpp_auto_moves_to_a_ring_that_appears_and_back(monkeypatch, lag):
         if relay is not None:
             relay.close()
         source.close()
+        remote.close()
         session.close()
     assert proc.returncode == 0, f"C++ probe failed ({proc.returncode}): {err}"
     records = [json.loads(line) for line in out.splitlines()]
     stamps = [r["stamp_ns"] for r in records]
-    assert stamps == sorted(set(stamps)), "a frame twice, or out of order"
+    assert stamps == sorted(set(stamps)), "a frame twice, or out of order: " + " ".join(
+        f"{r['stamp_ns'] // 1_000_000}{r['transport'][0]}" for r in records) + "\n" + err
     routes = [r["transport"] for i, r in enumerate(records) if i == 0 or records[i - 1]["transport"] != r["transport"]]
     assert routes == ["compressed", "shm", "compressed"], (routes, err)
     # asked this host's relay for the stream; not while a source (the stand-in here is one) had a ring on this host
@@ -729,9 +801,10 @@ def test_cpp_auto_closes_during_a_move(monkeypatch):
     port = free_port()
     proc = probe(port, "auto", frames, timeout=30)
     session = open_session(listen=[f"127.0.0.1:{port}"])
-    with monkeypatch.context() as patched:  # as a publisher on another PC is seen from here
-        patched.setattr(_core, "host_id", lambda: "0c9a1f6e-5b0d-4a52-9d3e-7f1b2c3d4e5f")
-        source = CameraPublisher(session, "t/py/color", encoding="rgb8", frame_id="PyCamera", source="py", codec="png")
+    with monkeypatch.context() as patched:  # as a publisher on another PC is seen from here: the PC id of a
+        patched.setattr(_core, "host_id", lambda: "0c9a1f6e-5b0d-4a52-9d3e-7f1b2c3d4e5f")  # session (ros.Ros.pc_id)
+        remote = open_session(connect=[f"127.0.0.1:{port}"])
+        source = CameraPublisher(remote, "t/py/color", encoding="rgb8", frame_id="PyCamera", source="py", codec="png")
     relay, stamp, moving_since, last = None, 0, None, None
     moving_deadline = time.monotonic() + 40  # set when the relay starts
     end = time.monotonic() + 30
@@ -757,6 +830,7 @@ def test_cpp_auto_closes_during_a_move(monkeypatch):
         if relay is not None:
             relay.close()
         source.close()
+        remote.close()
         session.close()
     assert proc.returncode == 0, f"C++ probe failed ({proc.returncode}): {err}"
     assert last - moving_since < 1.0, f"the probe's last frame came {last - moving_since:.2f} s into the handover"

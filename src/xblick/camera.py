@@ -326,8 +326,8 @@ class CameraPublisher:
         self.camera_info = camera_info
         self.slots = slots
         self.cuda_device = cuda_device
-        # TODO(David): spec 13.3.4 says a camera refuses the setting; 0.5's blocking camera (xblick play at a pace
-        # other than wall) stays until he decides
+        # blocking stays as in 0.5, for xblick play (a pace other than wall, a recorder that must get every frame):
+        # the one exception to spec rule 13.3.4; a camera never sets it
         self.blocking = blocking
         self.seq = 0
         self._host = taking_part.pc_id

@@ -694,6 +694,9 @@ These are `STREAM_QOS`, `TF_QOS`, `TF_STATIC_QOS`, `TF_STATIC_READ_QOS` and `PAR
 3. **Decided 2026-11-29:** the setting keeps its name of 0.5, `blocking`. The design note's "reliable" is this
    setting.
 4. A camera's image and cloud publishers refuse the setting. A camera never waits for a slow reader.
+   **Decided 2026-11-29:** the one exception is playback. `xblick play` publishes a recording's images with
+   `CameraPublisher(blocking=True)` as in 0.5, so that a reader at another pace than the wall clock, such as a
+   recorder, gets every frame. Its ring addresses still drop.
 
 ### 13.4 Zenoh options from the QoS
 

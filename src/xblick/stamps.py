@@ -19,6 +19,7 @@ import struct
 
 import zenoh
 
+from . import ros
 from .camera import parse_attachment
 from .msg import Header, Message, TFMessage, Time
 from .msgdefs import MSGDEFS
@@ -88,8 +89,11 @@ def age_at_send_ns(sample: zenoh.Sample) -> int | None:
     publish_ns = parse_attachment(attachment.to_bytes() if attachment is not None else None).get("publish_ns")
     if publish_ns is None:
         return None
+    key = str(sample.key_expr)
+    parts = ros.parse_key(key)  # a ROS key names its type (spec 3.7: no encoding on the wire); our own keys: JSON
+    encoding = CDR + parts.type_name if parts is not None else str(sample.encoding)
     try:
-        stamp = header_stamp(str(sample.key_expr), str(sample.encoding), sample.payload.to_bytes())
+        stamp = header_stamp(key, encoding, sample.payload.to_bytes())
     except ValueError:  # a message without a stamp
         return None
     return age_at_send(stamp, publish_ns)
