@@ -36,25 +36,25 @@ result (`no stream answered`, `nothing received`, `no publisher answers`) then n
 
 ## ROS 2 options
 
-Every command and every node that opens its session with `session.open_from_args` takes part in ROS 2 by default and
-accepts these options. [Durchblick and ROS 2](../integrations/ros2.md) explains what takes part.
+Every command and every node that opens its session with `session.open_from_args` is a ROS 2 node and accepts these
+options. [Durchblick and ROS 2](../integrations/ros2.md) explains what a ROS node of ours offers.
 
 | Option | Meaning |
 | --- | --- |
 | `--ros-domain ID` | The ROS domain id. The default is `ROS_DOMAIN_ID`, else 0. |
 | `--ros-node NAME` | The program's ROS node, as `NAME` or `/namespace/NAME`. The default is the name of the program's parameters, such as `/test/camera/yolox`. A program without parameters takes its own name in the namespace of its `--camera`, such as `/test/camera/xblick_test_camera`. Every character other than a letter, digit or `_` is written as `_`. |
 | `--ros-params-writable` | ROS clients may set the program's parameters. Without it the ROS parameter services answer reads only and refuse sets. A ROS set is unchecked and uncounted: two nodes of one name both execute it, and the ROS client shows one success. |
-| `--ros-clock KEY` | The program's clock topic `/KEY` (`rosgraph_msgs/Clock`, such as `sim/clock`) also goes to ROS's global `/clock`, for ROS nodes with `use_sim_time`. |
+| `--ros-clock TOPIC` | The program's clock topic (`rosgraph_msgs/Clock`, such as `sim/clock` for `/sim/clock`) also goes to ROS's global `/clock`, for ROS nodes with `use_sim_time`. |
 | `--strict-hash` | Every reader of the program stops at a sample of another type hash. Without it a reader says it in one line and decodes the samples. |
 
 | Variable | Meaning |
 | --- | --- |
-| `XBLICK_ROS` | removed. A program that finds it set ends with one line. |
 | `XBLICK_ROS_CUDA` | `0`: ROS readers that accept CUDA buffers get the bytes of GPU frames, and our subscribers with a device take the bytes of ROS publishers. `1` or unset: CUDA buffers both ways ([GPU frames for ROS readers](../integrations/ros2.md#gpu-frames-for-ros-readers), [GPU frames from ROS publishers](../integrations/ros2.md#gpu-frames-from-ros-publishers)). A publisher with `cuda_device` and a subscriber with a device refuse any other value with an error. |
 | `XBLICK_ROS_CUDA_SOCKETS` | The directory of the sockets that hand GPU blocks to ROS readers. The default is `/tmp`. |
 | `XBLICK_ROS_CUDA_SHM` | The ROS nodes' `/dev/shm` as our program sees it: the backend's registry and the blocks' records. The default is `/dev/shm`. |
 
-`--no-ros` and `--ros` are removed and end the program with one line. A node also declares these options as
+The options `--no-ros` and `--ros` and the variable `XBLICK_ROS` are removed. A program that gets one of them ends
+with one line ([upgrade to 0.6](../guides/upgrade-to-0.6.md#removed-options)). A node also declares the options above as
 read-only parameters. A program prints one line at the start with its ROS
 node and domain. It prints a second line when it takes the name of its parameters.
 
@@ -91,12 +91,12 @@ address (`--listen tcp/127.0.0.1:PORT`) the start line says that other PCs canno
 
 Lists every stream with its encoding or fields, its transports, its host and its Durchblick version. The command
 queries the info records and subscribes to nothing. In ROS 2 it then lists the ROS topics of the types Image,
-CompressedImage, PointCloud2 and CameraInfo, with `ros` in the transports column and the publishing nodes. It leaves
-out the ROS copies of our own streams, which are listed already.
+CompressedImage, PointCloud2 and CameraInfo that stock ROS nodes publish, with `ros` in the transports column and
+the publishing nodes. It leaves out the publishers of our programs, which it lists as streams.
 
 | Option | Meaning |
 | --- | --- |
-| `prefix` | only keys below this prefix, for example `test` |
+| `prefix` | only streams below this prefix, for example `test` |
 | `--seconds S` | how long to look for streams |
 | `--traffic` | subscribe to every topic and show rates and sizes |
 
@@ -109,7 +109,7 @@ from ROS with `auto`, as the subscribers do.
 
 | Option | Meaning |
 | --- | --- |
-| `--transport auto\|compressed\|raw\|shm\|ros` | the transport to measure. `ros` reads the ROS 2 topic `/<stream>/image_raw` of a ROS camera, and `/<stream>/cloud` of a point cloud stream. For a ROS topic `/T`: `auto` reads `/T`, or `/T/compressed` when only that is published. `ros` and `raw` read `/T`, `compressed` reads `/T/compressed`. |
+| `--transport auto\|compressed\|compressed_depth\|raw\|shm` | the transport to measure. `raw` reads `/<stream>/image_raw`, and `/<stream>/cloud` of a point cloud stream. `compressed_depth` reads `/<stream>/image_raw/compressedDepth`. For a ROS topic `/T`: `auto` reads `/T`, else `/T/compressed`, else `/T/compressedDepth`, the first that is published. `raw` reads `/T`, `compressed` reads `/T/compressed`. |
 | `--seconds S` | stop after this time |
 
 ### `xblick snapshot <stream> <file>`
@@ -141,8 +141,8 @@ topic named in the selection with such an encoding ends `xblick rerun` with that
 | `--points BASE` | a point cloud stream to show. `--cloud-rate` limits its rate. |
 | `--detections KEY`, `--segmentation KEY`, `--trajectory KEY` | a node's detections, label image or poses to draw |
 | `--bodies KEY` | body tracking results, `<camera>/bodies` or `<camera>/<node>/bodies` |
-| `--imu KEY`, `--diagnostics KEY` | a camera's `<camera>/imu` or `<camera>/diagnostics` |
-| `--no-transforms CAMERA` | leave out the camera's `tf_static` and `tf`. Otherwise they come with its streams and results. |
+| `--imu KEY`, `--diagnostics KEY` | a camera's `/<camera>/imu`, or its statuses on `/diagnostics`, by the camera's name `<camera>` |
+| `--no-transforms CAMERA` | leave out the camera's transforms of `/tf_static` and `/tf`. Otherwise they come with its streams and results. |
 | `--prefix P`, `--seconds S` | without a selection: where and how long to look for streams |
 | `--layout-after S` | send the viewer its layout once, S seconds after the start (default 2) |
 | `--name NAME` | the node name of its parameters, `xblick/<name>` (default `rerun`). The selection is live there. |
@@ -188,7 +188,7 @@ extra `xblick[cam]`. See the [guide](../guides/cam.md).
 | `--camera-info FILE` | a ROS calibration file of the delivered size |
 | `--hfov DEG`, `--vfov DEG` | without `--camera-info`: the field of view of the pinhole camera. With none of the three: an assumed horizontal field of view of 60 degrees, said in the start line. |
 | `--frame-id ID` | the frame id. The default is the stream with `_` in place of `/`. With `--pose` it names the body frame, and the images are in `<ID>_optical`. |
-| `--pose X Y Z YAW PITCH ROLL` | the camera's fixed pose in the room: its body frame (x forward, y left, z up) in `world`, in metres and degrees. A positive pitch looks down. It is published once on `<camera>/tf_static` with the step to the optical frame, and answered to later subscribers. Example, a webcam on a monitor 1.5 m high: `--pose 0 0 1.5 0 10 0`. |
+| `--pose X Y Z YAW PITCH ROLL` | the camera's fixed pose in the room: its body frame (x forward, y left, z up) in `world`, in metres and degrees. A positive pitch looks down. It is published once on `/tf_static` with the step to the optical frame, and answered to later subscribers. Example, a webcam on a monitor 1.5 m high: `--pose 0 0 1.5 0 10 0`. |
 | `--timeout S` | end with an error when no frame comes for this long (default 5). With `--reconnect`: open the camera again. |
 | `--reconnect [SECONDS]` | open a camera that stops or cannot be opened again every SECONDS (default 2), also at the start. It must come back with its first mode. |
 | `--mjpeg reencode\|passthrough` | an MJPEG camera's frames on the transport `compressed`: the decoded frame encoded again (default), or the camera's own JPEG with the standard Huffman tables inserted where a frame has none |
@@ -226,8 +226,8 @@ Reads and changes the parameters of a node. See [parameters](parameters.md).
 
 | Option | Meaning |
 | --- | --- |
-| `--nodes` | list the nodes that offer parameters |
-| `--node NAMESPACE/NAME` | the node to talk to |
+| `--nodes` | list the nodes of our programs that offer parameters |
+| `--node NAMESPACE/NAME` | the node to talk to: its ROS name, with or without the leading `/`. Any ROS node works, such as `parameter_blackboard`. |
 | `names` | only these parameters. The default is all. |
 | `--list`, `--get` | print names and values (the default) |
 | `--describe` | also print type, range, constraints and read-only |
@@ -246,15 +246,15 @@ extra `xblick[record]`. Videos need `xblick[video]`.
 | Option | Meaning |
 | --- | --- |
 | `--dir DIR` | where the files go. `${VAR}` and `~` are expanded. |
-| `--name NAME` | the name of the recorder, used for its files and its control topics |
+| `--name NAME` | the name of the recorder, used for its files and its control keys |
 | `--file FILE` | one file, relative to `--dir`, without splitting |
 | `--paused` | start idle and wait for a command |
 | `--namespace NS`, `--prefix P` | record only streams and detections below this prefix |
-| `--key KEY_EXPR` | record exactly these key expressions. Repeat the option for several. |
+| `--key KEY_EXPR` | record exactly these topics, as key expressions of their names without the leading `/`, such as `sim/robot/joint_states`. Repeat the option for several. |
 | `--points` | record point clouds too. They are large and can be computed again from depth. |
 | `--split-minutes M` | start a new file after this time |
 | `--compression none\|lz4\|zstd` | the MCAP compression |
-| `--blocking` | for the keys of blocking publishers: block, and check that no sample is lost |
+| `--blocking` | for the topics of blocking publishers: block, and check that no sample is lost |
 | `--log-time receive\|header` | the log time of a message: its arrival, or its own stamp |
 | `--report S` | seconds between the status lines |
 
@@ -264,7 +264,8 @@ Sends commands to a running recorder. `xblick recorder --help` lists them.
 
 ### `xblick play <files ...>`
 
-Plays MCAP files of `xblick record` one after another. It also plays rosbag2 bags in the MCAP storage: a bag's
+Plays MCAP files of `xblick record` one after another, also files of Durchblick 0.5, whose keys it maps to the
+topics of 0.6 ([upgrade to 0.6](../guides/upgrade-to-0.6.md#recordings)). It also plays rosbag2 bags in the MCAP storage: a bag's
 directory or its `.mcap` files ([recording guide](../guides/recording.md#files-of-ros2-bag-record)). Files that are
 not MCAP are played as videos or image sequences, one stream each, on one clock.
 
@@ -276,7 +277,7 @@ not MCAP are played as videos or image sequences, one stream each, on one clock.
 | `--prefix P` | publish below this prefix. The default is the recorded names. |
 | `--key KEY_EXPR` | only topics that match this key expression |
 | `--cuda-device N` | also offer the frames in a CUDA ring on this GPU |
-| `--dir DIR`, `--name NAME` | the directory and the name of the node, for its control topics |
+| `--dir DIR`, `--name NAME` | the directory and the name of the node, for its control keys |
 | `--exit` | end when the playback has ended |
 | `--report S` | seconds between the status lines |
 
@@ -291,7 +292,7 @@ line. See [videos](../guides/video.md#options).
 | `--camera-info FILE` | the ROS calibration file of a video, of the size it plays at, published as the file has it |
 | `--hfov DEG`, `--vfov DEG` | without `--camera-info`: a pinhole camera with this field of view. With none of the three: an assumed horizontal field of view of 60 degrees, said in the start line. |
 | `--frame-id ID` | the frame id of a video. With `--pose` the body frame's, and the images are in `<ID>_optical`. |
-| `--pose X Y Z YAW PITCH ROLL` | the fixed pose of a video's camera, as `xblick cam --pose`, on `<camera>/tf_static` |
+| `--pose X Y Z YAW PITCH ROLL` | the fixed pose of a video's camera, as `xblick cam --pose`, on `/tf_static` |
 | `--offset-ms MS` | move the stamps and send times of a video by this time |
 | `--size WxH`, `--scale S` | scale the frames |
 | `--fps FPS` | take the frame times from this rate. The default is the times in the file. |
