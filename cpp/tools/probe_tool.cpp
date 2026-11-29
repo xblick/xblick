@@ -764,6 +764,7 @@ namespace
     // taken ({"taken":<count>,"stamp_ns":...,"late":<case or null right before the effect>}) or refused
     // ({"refused":<reason>}), for S s (interop: Python sends, C++ reads). --fail-at N: the application fails at the
     // N-th command taken (an exception in CommandReader::execute), which stops the reader ({"stopped":<error>}).
+    // --take-every-ms MS: takes its commands every MS ms instead (a slow controller; the status stays at 20 ms).
     int command_read(zenoh::Session& session, const xblick::tools::Args& args)
     {
         namespace ros = xblick::ros;
@@ -771,6 +772,8 @@ namespace
         const std::string topic = args.get("command-read", "");
         const auto seconds = std::chrono::duration<double>(std::stod(args.get("seconds", "10")));
         const int fail_at = std::stoi(args.get("fail-at", "0"));
+        const auto take_every = std::chrono::milliseconds(std::stoll(args.get("take-every-ms", "20")));
+        auto next_take = std::chrono::steady_clock::now();
         const std::shared_ptr<ros::Ros> part = ros::of(session);
         std::mutex out;
         ros::CommandReader reader(session, *part, part->node(), topic, "moveit_msgs/msg/RobotState");
@@ -791,7 +794,7 @@ namespace
         }
         int taken = 0;
         const auto run = [&](const ros::Command& c) {
-            const RobotState m = RobotState::deserialize(c.payload);
+            const RobotState& m = c.message;  // decoded and checked by the reader
             const auto late = ros::command_late(c.received);
             if (++taken == fail_at)
             {
@@ -807,8 +810,12 @@ namespace
         {
             try
             {
-                while (reader.execute(run))
+                while (std::chrono::steady_clock::now() >= next_take and reader.execute(run))
                 {
+                }
+                if (std::chrono::steady_clock::now() >= next_take)
+                {
+                    next_take = std::chrono::steady_clock::now() + take_every;
                 }
             }
             catch (const std::exception& e)

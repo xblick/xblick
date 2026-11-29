@@ -616,8 +616,16 @@ namespace
               }),
               "N2: the one real clock decides; the forged and the foreign status are ignored");
         check(sender.start().size() == xblick::kTopicStartDigits, "the sender's start: 16 hex digits");
-        const xblick::RobotState m;
-        check(sender.put(m.serialize()) and sender.put(m.serialize()), "N2: put() says the commands went out");
+        // each command a newer stamp (not a wall-clock time): the reader refuses a stamp that does not advance
+        std::int64_t stamp = 1000;
+        const auto next = [&stamp] {
+            xblick::RobotState m;
+            m.joint_state.header.stamp = xblick::Time::from_ns(++stamp);
+            m.multi_dof_joint_state.header.stamp = m.joint_state.header.stamp;
+            return m;
+        };
+        const xblick::RobotState m = next();
+        check(sender.put(m.serialize()) and sender.put(next().serialize()), "N2: put() says the commands went out");
         check(soon([&] { return reader.waiting() == 2; }), "two commands wait");
         std::vector<std::int64_t> counts;
         while (const auto c = reader.take())
@@ -636,14 +644,14 @@ namespace
                 std::to_string(count) + ",\"start\":\"" + start + "\",\"zid\":\"" + me + "\"}";
             zenoh::Session::PutOptions options;
             options.attachment = zenoh::Bytes(ros::encode_attachment(1, 0, gid, tail));
-            sender_session.put(zenoh::KeyExpr(key), zenoh::Bytes(m.serialize()), std::move(options));
+            sender_session.put(zenoh::KeyExpr(key), zenoh::Bytes(next().serialize()), std::move(options));
         };
         const ros::Gid gid = sender.publisher().current_gid();
         // N3: the review's probe (2^63-1) and one step more than the bound, copying gid, session and start
         put_object(gid, INT64_MAX, sender.start());
         put_object(gid, 2 + xblick::kTopicMaxCountStep + 1, sender.start());
         check(soon([&] { return refused_with("jumps more than") == 2; }), "N3: counts far ahead refused (count)");
-        check(sender.put(m.serialize()) and soon([&] { return reader.take().has_value(); }),
+        check(sender.put(next().serialize()) and soon([&] { return reader.take().has_value(); }),
               "N3: the real sender's next command is taken");
         check(soon([&] { return sender.refused_by_reader().rfind("2 count (reader session " + them, 0) == 0; }),
               "N3: the sender reads its refusals in the reader's status: " + sender.refused_by_reader());
@@ -659,27 +667,38 @@ namespace
                              std::holds_alternative<std::pair<std::string, std::int64_t>>(quick.target());
                   }),
                   "a second sender knows the clock");
-            check(quick.put(m.serialize()) and soon([&] { return reader.waiting() == 1; }), "its command waits");
+            check(quick.put(next().serialize()) and soon([&] { return reader.waiting() == 1; }), "its command waits");
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
-            check(not reader.take() and refused_with("(expired") == 1, "refused as expired when taken");
+            check(not reader.take() and refused_with("(late") == 1 and refused_with("(expired) right before") == 1,
+                  "refused as late (its deadline expired) when taken, the case Python's reader gives");
         }
-        // a full queue (depth 3)
+        // a full queue (depth 3): the two oldest dropped (overrun), the three newest wait (B7 of the third review)
         for (int i = 0; i < 5; ++i)
         {
-            sender.put(m.serialize());
+            sender.put(next().serialize());
         }
-        check(soon([&] { return refused_with("(full") == 2; }) and reader.waiting() == 3, "two refused as full");
+        check(soon([&] { return refused_with("(overrun") == 2; }) and reader.waiting() == 3,
+              "the two oldest refused as overrun, three wait");
         // N4: the application throws: the reader stops, visibly
         bool thrown = false;
+        std::int64_t first_waiting = 0;
+        const std::uint64_t before_stop = reader.refused();
         try
         {
-            reader.execute([](const ros::Command&) { throw std::runtime_error("boom"); });
+            reader.execute([&](const ros::Command& c) {
+                first_waiting = c.stamp_ns;
+                throw std::runtime_error("boom");
+            });
         }
         catch (const std::runtime_error&)
         {
             thrown = true;
         }
-        check(thrown and reader.waiting() == 0 and refused_with("(stopped") == 2, "N4: the waiting ones refused");
+        check(first_waiting == stamp - 2, "the newest three waited: the first taken is the third newest");
+        // the two left: counted and in the publisher's refusals, not told to on_refused (as Python's reader)
+        check(thrown and reader.waiting() == 0 and reader.refused() == before_stop + 2 and
+                  refused_with("(stopped") == 0,
+              "N4: the waiting ones refused (stopped), counted, not told");
         bool rethrown = false;
         try
         {
@@ -693,7 +712,7 @@ namespace
         const std::uint64_t before = reader.refused();
         for (int i = 0; i < 3; ++i)
         {
-            sender.put(m.serialize());
+            sender.put(next().serialize());
         }
         check(soon([&] { return reader.refused() == before + 3; }) and reader.waiting() == 0 and not reader.take(),
               "N4: later commands refused (stopped), nothing queued");
@@ -717,6 +736,189 @@ namespace
         check(soon([&] { return reader.refused() >= before + 3 + ros::kMaxSaid + 40; }, 20) and
                   reader.subscriber().said() <= ros::kMaxSaid,
               "the said entries stay bounded: " + std::to_string(reader.subscriber().said()));
+        stop.store(true);
+        beat.join();
+    }
+
+    // B7, m1 and m2 of the third review: ros::CommandReader as Python's CommandSubscriber. A payload that does not
+    // decode, poses without a frame and a joint twice are refused (payload) and the reader goes on; stamps 5000, 5000
+    // and 4000: the last two stale; a wall-clock stamp 5 s old: age; an exception of on_refused is caught and counted;
+    // two threads in execute() run one command after the other, in order; execute() inside its run is refused; a
+    // reader destroyed while commands arrive at a high rate (m1: under AddressSanitizer in a sanitizer build).
+    void command_reader_payload_and_lifetime()
+    {
+        const std::string endpoint = "tcp/127.0.0.1:" + std::to_string(free_port());
+        zenoh::Session reader_session = xblick::open_session(
+            {.listen = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "pl_reader"}});
+        zenoh::Session sender_session = xblick::open_session(
+            {.connect = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "pl_sender"}});
+        const std::string topic = "/pl_robot/controller/arms/command", type = "moveit_msgs/msg/RobotState";
+        const std::shared_ptr<ros::Ros> rpart = ros::of(reader_session), spart = ros::of(sender_session);
+        auto reader = std::make_unique<ros::CommandReader>(reader_session, *rpart, rpart->node(), topic, type, 8);
+        std::mutex mutex;
+        std::vector<std::string> refusals;
+        reader->on_refused([&](const std::string& reason) {
+            std::lock_guard lock(mutex);
+            refusals.push_back(reason);
+        });
+        const auto refused_with = [&](const std::string& part) {
+            std::lock_guard lock(mutex);
+            return std::count_if(refusals.begin(), refusals.end(),
+                                 [&](const std::string& r) { return r.find(part) != std::string::npos; });
+        };
+        ros::Publisher status(reader_session, *rpart, rpart->node(), ros::status_topic_of(topic),
+                              "diagnostic_msgs/msg/DiagnosticArray");
+        std::mutex reader_mutex;  // the beat reads the reader's values; the lifetime part replaces the reader
+        std::atomic<bool> stop{false};
+        std::thread beat([&] {
+            while (not stop.load())
+            {
+                xblick::DiagnosticArray a;
+                xblick::DiagnosticStatus st;
+                {
+                    std::lock_guard lock(reader_mutex);
+                    for (const auto& [k, v] : reader ? reader->status_values()
+                                                     : ros::clock_values(reader_session.get_zid().to_string()))
+                    {
+                        st.values.push_back(xblick::KeyValue{k, v});
+                    }
+                }
+                a.status.push_back(st);
+                status.put(a.serialize());
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        ros::CommandSender sender(sender_session, *spart, spart->node(), topic, type, std::chrono::milliseconds(500));
+        check(soon([&] {
+                  return sender.matched() and
+                         std::holds_alternative<std::pair<std::string, std::int64_t>>(sender.target());
+              }),
+              "payload checks: the sender knows the clock");
+        const auto command = [](std::int64_t stamp_ns) {
+            xblick::RobotState m;
+            m.joint_state.header.stamp = xblick::Time::from_ns(stamp_ns);
+            m.multi_dof_joint_state.header.stamp = m.joint_state.header.stamp;
+            m.joint_state.name = {"j"};
+            m.joint_state.position = {0.1};
+            return m;
+        };
+        const auto taken_stamps = [&] {
+            std::vector<std::int64_t> stamps;
+            while (const auto c = reader->take())
+            {
+                stamps.push_back(c->stamp_ns);
+            }
+            return stamps;
+        };
+        // a payload that does not decode (a buggy sender, a damaged recording): payload, and the reader goes on
+        const std::vector<std::uint8_t> garbage{0, 1, 0, 0, 'g', 'a', 'r', 'b', 'a', 'g', 'e'};
+        check(sender.put(garbage), "the garbage went out");
+        xblick::RobotState no_frame = command(2000);
+        no_frame.multi_dof_joint_state.joint_names = {"tcp"};
+        no_frame.multi_dof_joint_state.transforms.resize(1);
+        sender.put(no_frame.serialize());
+        xblick::RobotState twice = command(2001);
+        twice.joint_state.name = {"j", "j"};
+        twice.joint_state.position = {0.1, 0.2};
+        sender.put(twice.serialize());
+        check(soon([&] { return refused_with("(payload") == 3; }), "payload: three refused, the reader goes on");
+        // stamps 5000, 5000 again and 4000 (probe_cpp (ii)): the last two stale
+        for (const std::int64_t s : {5000, 5000, 4000})
+        {
+            sender.put(command(s).serialize());
+        }
+        check(soon([&] { return refused_with("(stale") == 2; }), "stale: the same and an older stamp refused");
+        // a wall-clock stamp 5 s old (probe_cpp (iii-a)): age
+        const std::int64_t wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+        sender.put(command(wall - 5000000000LL).serialize());
+        check(soon([&] { return refused_with("(age") == 1; }), "age: a wall-clock stamp 5 s old refused");
+        check(taken_stamps() == std::vector<std::int64_t>{5000}, "only stamp 5000 was taken");
+        check(not reader->subscriber().stopped().has_value(), "payload refusals do not stop the reader");
+        // an exception of on_refused: caught and counted, the reader goes on
+        reader->on_refused([](const std::string&) { throw std::runtime_error("the handler failed"); });
+        sender.put(command(4500).serialize());  // stale
+        sender.put(command(6000).serialize());
+        check(soon([&] { return reader->on_refused_errors() == 1 and reader->waiting() == 1; }),
+              "on_refused threw: counted, the next command waits");
+        check(taken_stamps() == std::vector<std::int64_t>{6000}, "after on_refused threw, stamp 6000 taken");
+        // m2: two threads in execute() at once run one command after the other, in arrival order
+        for (std::int64_t s = 7000; s < 7006; ++s)
+        {
+            sender.put(command(s).serialize());
+        }
+        check(soon([&] { return reader->waiting() == 6; }), "six commands wait");
+        std::atomic<int> running{0};
+        std::atomic<bool> overlap{false};
+        std::vector<std::int64_t> order;
+        const auto run = [&](const ros::Command& c) {
+            if (running.fetch_add(1) != 0)
+            {
+                overlap.store(true);
+            }
+            {
+                std::lock_guard lock(mutex);
+                order.push_back(c.stamp_ns);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            running.fetch_sub(1);
+        };
+        std::thread one([&] {
+            while (reader->execute(run))
+            {
+            }
+        });
+        std::thread two([&] {
+            while (reader->execute(run))
+            {
+            }
+        });
+        one.join();
+        two.join();
+        check(not overlap.load() and order == std::vector<std::int64_t>{7000, 7001, 7002, 7003, 7004, 7005},
+              "m2: two executors ran one command at a time, in arrival order");
+        // execute() inside its own run: refused (RosError), which stops the reader as any failure of run
+        sender.put(command(8000).serialize());
+        check(soon([&] { return reader->waiting() == 1; }), "one command waits");
+        bool inner = false;
+        try
+        {
+            reader->execute([&](const ros::Command&) { reader->execute([](const ros::Command&) {}); });
+        }
+        catch (const ros::RosError& e)
+        {
+            inner = std::string(e.what()).find("inside its own run") != std::string::npos;
+        }
+        check(inner and reader->subscriber().stopped().has_value(), "m2: execute() inside its run refused");
+        // m1: readers made and destroyed while commands arrive at a high rate (each refusal runs in Zenoh's thread)
+        std::atomic<bool> flood{true};
+        std::thread sending([&] {
+            std::int64_t s = 100000;
+            while (flood.load())
+            {
+                sender.put(command(++s).serialize());
+                sender.put(garbage);  // a payload refusal in Zenoh's thread
+            }
+        });
+        for (int round = 0; round < 20; ++round)
+        {
+            auto fresh = std::make_unique<ros::CommandReader>(reader_session, *rpart, rpart->node(), topic, type, 2);
+            fresh->on_refused([&](const std::string&) { std::this_thread::sleep_for(std::chrono::microseconds(50)); });
+            {
+                std::lock_guard lock(reader_mutex);
+                reader.swap(fresh);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            fresh.reset();  // the reader before: destroyed under traffic
+        }
+        {
+            std::lock_guard lock(reader_mutex);
+            reader.reset();  // destroyed with commands waiting (closed, one line)
+        }
+        flood.store(false);
+        sending.join();
+        check(true, "m1: twenty readers destroyed under traffic");
         stop.store(true);
         beat.join();
     }
@@ -1360,6 +1562,7 @@ int main()
     an_error_beside_a_success();
     topic_commands();
     command_reader();
+    command_reader_payload_and_lifetime();
     an_error_beside_an_open_query();
     commands_of_two_threads();
 

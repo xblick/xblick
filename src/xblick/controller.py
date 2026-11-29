@@ -41,6 +41,8 @@ period, not a diagnostics period (``diagnostics``: about once a second).
 
 from __future__ import annotations
 
+import collections
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -57,10 +59,12 @@ from .msg import (DiagnosticArray, DiagnosticStatus, Float64MultiArray, Header, 
                   Transform, TransformStamped, Vector3, Wrench, WrenchStamped)
 from .parameters import ParameterClient
 from .robot import RobotStatePublisher, RobotStateSubscriber
-from .session import STOPPED, close_at_exit, forget_at_exit
+from .session import AGE, CLOSED, LATE, OVERRUN, PAYLOAD, STALE, STOPPED, close_at_exit, forget_at_exit
 
+log = logging.getLogger("xblick")
 
 MAX_COMMAND_AGE = 0.25  # s: a command stamped further off the controller's clock is refused
+COMMAND_QUEUE_DEPTH = 64  # a command reader's commands waiting for its callback, at most (C++ kCommandQueueDepth)
 WALL_CLOCK_NS = 1_000_000_000 * 10**9  # a stamp after this (2001) is a wall-clock time, checked against the clock
 
 
@@ -192,20 +196,35 @@ class CommandSubscriber:
     A callback that raises stops the reader for good, visibly (spec 9.10.5): :meth:`check` raises the error, the
     commands still queued and every later one are refused (``stopped``, counted in :attr:`refused`, not given to
     ``on_refused``), nothing is queued any more, and the controller's status says ``commands_stopped`` with the
-    error. A new CommandSubscriber takes commands again."""
+    error. A new CommandSubscriber takes commands again. An exception of ``on_refused`` does not stop it: it is
+    caught, counted (:attr:`on_refused_errors`) and said in one line.
+
+    At most ``depth`` commands wait for the callback (spec 9.10.5, as C++ ``ros::CommandReader``): a command that
+    finds ``depth`` waiting drops the oldest one, which is refused ``overrun``, and waits itself, so that a slow
+    controller acts on the newest target, never on a stale one while newer ones are refused. Each refusal's reason
+    names its case and publisher, ``(<case>, publisher <8 hex digits>)``; the payload's cases are ``payload``,
+    ``age``, ``stale`` on receipt and ``late`` and ``age`` right before the callback. :meth:`close` refuses the
+    commands still waiting as ``closed`` (counted, one line, not given to ``on_refused``)."""
 
     def __init__(self, session: zenoh.Session, robot: str, controller: str, callback: Callable[[Command], None],
                  on_refused: Callable[[str], None] | None = None, max_age: float = MAX_COMMAND_AGE,
-                 max_ahead: float | None = None):
+                 max_ahead: float | None = None, depth: int = COMMAND_QUEUE_DEPTH):
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
+            raise ValueError(f"depth {depth!r}: the commands that may wait, 1 or more")
         self._callback = callback
         self.max_age = max_age
+        self.depth = depth
         self._on_refused = on_refused
         self.refused = 0
+        self.on_refused_errors = 0  # exceptions of on_refused, caught (the first one said in a line)
         self._lock = threading.Condition()
-        self._queue: list = []  # (command, its deadline), or refusal reasons (str), in arrival order
+        # (command, its deadline, gid), or refusal reasons (str), in arrival order; _waiting counts the commands
+        self._queue: collections.deque = collections.deque()
+        self._waiting = 0
         self._last_ns: dict[bytes, int] = {}  # publisher gid -> the stamp of its last command taken
         self._closed = False
         self._error: BaseException | None = None
+        self._topic = topics.controller_command(robot, controller)
         # a command topic: strict on the type hash, and a command without our part of the attachment is refused
         # (ros.RosSubscriber, spec 9.9, 9.10)
         self._subscriber = ros.of(session).node.subscriber(topics.controller_command(robot, controller),
@@ -231,7 +250,7 @@ class CommandSubscriber:
         off = (time.time_ns() - command.stamp_ns) * 1e-9
         if abs(off) <= self.max_age:
             return None
-        return (f"command: stamped {off:+.3f} s from now (more than {self.max_age} s: too old, or the clocks of "
+        return (f"stamped {off:+.3f} s from now (more than {self.max_age} s: too old, or the clocks of "
                 "client and controller disagree)")
 
     def _forget(self, gid: bytes):
@@ -241,51 +260,85 @@ class CommandSubscriber:
 
     def _refuse(self, reason: str):
         with self._lock:
-            if self._error is not None:  # stopped: counted, nothing queued
+            if self._error is not None or self._closed:  # stopped or closed: counted, nothing queued
                 self.refused += 1
                 return
             self._queue.append(f"command: {reason}")
             self._lock.notify_all()
 
+    @staticmethod
+    def _reason(case: str, gid: bytes, text: str) -> str:
+        return f"command: refused ({case}, publisher {gid.hex()[:8]}): {text}"
+
     def _on_sample(self, payload: bytes, sample):
-        case = "payload"  # the case of a refusal here, in the publisher's refusals (RosSubscriber.note_refused)
+        case = PAYLOAD  # the case of a refusal here, in the publisher's refusals (RosSubscriber.note_refused)
         try:
             command = command_of(RobotState.deserialize(payload))
             item = command
             if command.poses and not command.frame:
-                item = "command: poses without their frame (multi_dof_joint_state.header.frame_id)"
-        except ValueError as error:
-            item = f"command: {error}"
+                item = "poses without their frame (multi_dof_joint_state.header.frame_id)"
+        except Exception as error:  # noqa: BLE001 - any payload that does not decode is refused, the reader goes on
+            item = (str(error).removeprefix("command: ") if isinstance(error, ValueError)
+                    else f"{type(error).__name__}: {error}")
         with self._lock:
-            if self._error is not None:  # stopped (the class's docstring): refused, nothing queued
+            if self._error is not None or self._closed:  # stopped (the class's docstring): refused, nothing queued
                 self.refused += 1
-                self._subscriber.note_refused(sample.gid, STOPPED)
+                if self._error is not None:
+                    self._subscriber.note_refused(sample.gid, STOPPED)
                 return
             if isinstance(item, Command):
                 item = self._age(item) or item
-                case = "age"
+                case = AGE
             if isinstance(item, Command):
                 last = self._last_ns.get(sample.gid, -1)
                 if item.stamp_ns <= last:
-                    item = (f"command: stamp {item.stamp_ns} is not newer than the last one taken from its publisher "
-                            f"({sample.gid.hex()[:8]}), {last}")
-                    case = "stale"
+                    item = f"stamp {item.stamp_ns} is not newer than the last one taken from its publisher, {last}"
+                    case = STALE
                 else:
                     self._last_ns[sample.gid] = item.stamp_ns
             if isinstance(item, Command):
                 if sample.command is None:  # the reader takes no command without its object (ros.RosSubscriber)
                     raise ros.RosError(f"{self._subscriber.topic}: a command without its object reached the reader")
+                if self._waiting >= self.depth:  # the oldest waiting command goes, the newest stays
+                    self._drop_oldest()
                 item = (item, sample.command["deadline_ns"], sample.gid)
+                self._waiting += 1
             else:
                 self._subscriber.note_refused(sample.gid, case)
+                item = self._reason(case, sample.gid, item)
             self._queue.append(item)
             self._lock.notify_all()
 
-    def _late(self, deadline_ns: int) -> str | None:
+    def _drop_oldest(self):
+        """A full queue (the class's docstring): its oldest command refused ``overrun``. Under the lock."""
+        for k, item in enumerate(self._queue):
+            if isinstance(item, tuple):
+                self._queue[k] = self._reason(OVERRUN, item[2], f"{self.depth} commands waited for the callback (it "
+                                              "takes them too slowly): the oldest is dropped, the newest kept")
+                self._subscriber.note_refused(item[2], OVERRUN)
+                self._waiting -= 1
+                return
+
+    def _late(self, deadline_ns: int, gid: bytes) -> str | None:
         """Why a command's deadline forbids its effect now (spec 9.10.5), None when it does not."""
         from .session import command_clock_ns, topic_command_late
         late = topic_command_late(deadline_ns, command_clock_ns(), self._subscriber.max_ahead_ns)
-        return f"command: refused ({late[0]}) right before its effect: {late[1]}" if late is not None else None
+        return (self._reason(LATE, gid, f"({late[0]}) right before its effect: {late[1]}") if late is not None
+                else None)
+
+    def _tell(self, reason: str):
+        """``on_refused(reason)``; its exception is caught, counted and said once (the class's docstring)."""
+        if self._on_refused is None:
+            return
+        try:
+            self._on_refused(reason)
+        except BaseException as error:  # noqa: BLE001 - a refusal's handler never stops the reader
+            with self._lock:
+                self.on_refused_errors += 1
+                first = self.on_refused_errors == 1
+            if first:
+                log.warning(f"{self._topic}: on_refused raised {type(error).__name__}: {error}; the reader goes on, "
+                            "later exceptions of on_refused are counted without a line (on_refused_errors)")
 
     def _run(self):
         while True:
@@ -294,31 +347,35 @@ class CommandSubscriber:
                     self._lock.wait(timeout=0.1)
                 if self._closed:
                     return
-                ready, self._queue = self._queue, []
-            for k, item in enumerate(ready):
-                try:
-                    if isinstance(item, tuple):  # it may have waited behind a slow callback
-                        command, deadline_ns, gid = item
-                        late = self._late(deadline_ns)
-                        item = late or self._age(command) or command
-                        if isinstance(item, str):
-                            self._subscriber.note_refused(gid, "late" if late else "age")
-                    if isinstance(item, str):
-                        self.refused += 1
-                        if self._on_refused is not None:
-                            self._on_refused(item)
-                    else:
-                        self._callback(item)
-                except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
-                    self._stop(error, ready[k + 1:])
-                    return
+                item = self._queue.popleft()
+                if isinstance(item, tuple):
+                    self._waiting -= 1
+            if isinstance(item, tuple):  # it may have waited behind a slow callback
+                command, deadline_ns, gid = item
+                late = self._late(deadline_ns, gid)
+                age = None if late else self._age(command)
+                if late or age:
+                    self._subscriber.note_refused(gid, LATE if late else AGE)
+                    item = late or self._reason(AGE, gid, age)
+                else:
+                    item = command
+            if isinstance(item, str):
+                with self._lock:
+                    self.refused += 1
+                self._tell(item)
+                continue
+            try:
+                self._callback(item)
+            except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
+                self._stop(error)
+                return
 
-    def _stop(self, error: BaseException, unrun: list):
+    def _stop(self, error: BaseException):
         """A callback raised (the class's docstring): no more commands, the queued ones refused as stopped."""
         why = f"its callback raised {type(error).__name__}: {error}"
         with self._lock:
             self._error = error
-            left, self._queue = unrun + self._queue, []
+            left, self._queue, self._waiting = list(self._queue), collections.deque(), 0
             self.refused += len(left)
             for item in left:
                 if isinstance(item, tuple):
@@ -332,6 +389,12 @@ class CommandSubscriber:
             self._lock.notify_all()
         self._thread.join(timeout=2.0)
         self._subscriber.close()
+        with self._lock:  # the commands still waiting: refused as closed (the class's docstring)
+            left, self._queue, self._waiting = list(self._queue), collections.deque(), 0
+            self.refused += len(left)
+            commands = sum(isinstance(item, tuple) for item in left)
+        if commands:
+            log.warning(f"{self._topic}: closed with {commands} command(s) waiting: refused ({CLOSED}), not called")
 
 
 def _typed_reader(session, topic: str, message_type: type, callback: Callable, failed: Callable):

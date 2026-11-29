@@ -809,9 +809,10 @@ def test_a_rosbag2_plays_every_channel_but_its_commands_unless_asked(sessions, t
         player.close()
 
 
-def _play_cli(path, port, *options, answer=None):
+def _play_cli(path, port, *options, answer=None, live_tf=False):
     """``xblick play --exit`` of ``path`` as a program, connected to ``port``: with ``answer`` its stdin a terminal
-    that answers the question (b"y\\n"), else no terminal. (output, the samples of r/command/joints a reader got)."""
+    that answers the question (b"y\\n"), else no terminal; ``live_tf``: a live publisher of /tf in the session it
+    connects to (a running robot). (output, the samples of r/command/joints a reader got)."""
     import os
     import pty
     import select
@@ -819,6 +820,7 @@ def _play_cli(path, port, *options, answer=None):
     import sys
 
     with open_session(listen=[f"tcp/127.0.0.1:{port}"]) as s:
+        live = s.ros.node.publisher("/tf", TFMessage.TYPE) if live_tf else None
         got = []
         tap = s.declare_subscriber(ros.address_pattern(s, "/r/command/joints", "sensor_msgs/msg/JointState"),
                                    lambda sample: got.append(sample))
@@ -835,7 +837,7 @@ def _play_cli(path, port, *options, answer=None):
                 ready, _, _ = select.select([process.stdout], [], [], 0.1)
                 if ready:
                     out += os.read(process.stdout.fileno(), 4096)
-                if answer is not None and b"play them too? [y/N]" in out:
+                if answer is not None and b"? [y/N]" in out:
                     os.write(master, answer)
                     answer = None
             out += process.stdout.read()
@@ -847,6 +849,8 @@ def _play_cli(path, port, *options, answer=None):
                 if fd is not None:
                     os.close(fd)
         tap.undeclare()
+        if live is not None:
+            live.close()
         return out.decode(), len(got)
 
 
@@ -1099,8 +1103,9 @@ def test_a_command_channel_is_not_sent_without_confirmation(tmp_path):
 
 
 def test_a_command_channel_with_two_readers_is_sent_only_to_the_named_one(tmp_path, caplog):
-    """Two command readers' clocks on the topic (a simulation and a robot): nothing is sent, and one line says why
-    and names both sessions; with ``command_node`` every command goes to that reader, and the other refuses them
+    """Two command readers' clocks on the topic (a simulation and a robot): the playback waits for one reader to
+    pin (B4 of the third review) and, as none is named, ends after its wait with one line that says why and names
+    both sessions, nothing sent; with ``command_node`` every command goes to that reader, and the other refuses them
     (not_target)."""
     from test_controller import Clock
     from xblick.controller import CommandSubscriber
@@ -1112,7 +1117,7 @@ def test_a_command_channel_with_two_readers_is_sent_only_to_the_named_one(tmp_pa
     reader_c = CommandSubscriber(c, "robot", "arms", lambda cmd: got_c.append(cmd.stamp_ns),
                                  on_refused=refused_c.append)
     clocks = [Clock(b), Clock(c)]
-    player = recording.Player(a, [path], commands=True)
+    player = recording.Player(a, [path], commands=True, command_wait_s=1.5)
     try:
         sender = player._senders[COMMANDED]
         wait_until(lambda: sender.matched and len(sender.status()["readers"]) == 2)
@@ -1122,9 +1127,9 @@ def test_a_command_channel_with_two_readers_is_sent_only_to_the_named_one(tmp_pa
         time.sleep(0.3)
         assert got_b == [] and got_c == [] and refused_c == []
         status = player.status()["commands"]["/" + COMMANDED]
-        assert status["sent"] == 0 and status["unsent"] == len(stamps), status
-        lines = [r.getMessage() for r in caplog.records if "not sent" in r.getMessage()]
-        assert len(lines) == 1 and "2 readers' clocks" in lines[0], lines
+        assert status["sent"] == 0 and status["unsent"] == 0 and player.sent == 0, status
+        lines = [r.getMessage() for r in caplog.records if "no command reader ready" in r.getMessage()]
+        assert len(lines) == 1 and "2 readers' clocks" in lines[0] and "the playback ends" in lines[0], lines
         assert ros.of(b).zid in lines[0] and ros.of(c).zid in lines[0], lines
     finally:
         player.close()
@@ -1178,6 +1183,233 @@ def test_a_confirmation_of_command_channels_holds_for_one_playback(sessions, tmp
             player.set_loop(True)
     finally:
         player.close()
+
+
+class _CommandRig:
+    """A recorded command stream of 50 commands at 50 Hz and, on three sessions, the player's (a) and a live
+    controller's (b: its CommandSubscriber and status clock); ``up()`` brings the controller up (the review's
+    probe_play.py)."""
+
+    def __init__(self, tmp_path, count=50, reader=True):
+        self.path = tmp_path / "commands.mcap"
+        self.stamps = record_commands(self.path, count=count, period=0.02)
+        time.sleep(1.2)  # every recorded deadline has passed
+        self.a, self.b, self.c = three_sessions()
+        self.got, self.at, self.parts = [], [], []
+        if reader:
+            self.up()
+
+    def up(self, session=None):
+        from test_controller import Clock
+        from xblick.controller import CommandSubscriber
+        session = session or self.b
+        self.reader = CommandSubscriber(session, "robot", "arms", lambda cmd: (self.got.append(cmd.stamp_ns),
+                                                                               self.at.append(time.monotonic())))
+        self.clock = Clock(session)
+        self.parts += [self.clock, self.reader]
+
+    def run(self, player):
+        import threading
+        thread = threading.Thread(target=player.run, daemon=True)
+        thread.start()
+        return thread
+
+    def close(self, *players):
+        for player in players:
+            player.close()
+        for part in self.parts:
+            part.close()
+        for s in (self.c, self.b, self.a):
+            s.close()
+
+
+def test_a_command_playback_refuses_a_rate_change_and_a_seek(tmp_path):
+    """B3 of the third review (probe_play (b), (d)): while command channels play, a rate change and a seek are
+    refused, through the player and through the node's parameters, with one line each; the commands keep the
+    recorded pace and each plays once. Before the fix the gaps fell from 20 ms to 1 ms, and a seek to 0 after 30
+    commands made 80 of a 50-command recording."""
+    rig = _CommandRig(tmp_path)
+    recorder = recording.Recorder(rig.a, tmp_path, name="paced", split=0)
+    try:
+        player = recorder.play([rig.path.name], commands=True)
+        wait_until(lambda: len(rig.got) >= 10)
+        with pytest.raises(ValueError, match="keeps the rate it started with"):
+            player.set_rate(20.0)
+        with pytest.raises(ValueError, match="no seek"):
+            player.seek(0.0)
+        assert "keeps the rate it started with" in recorder._set_rate(20.0)  # the parameter rate: refused
+        assert "no seek" in recorder._set_position(0.0)  # the parameter position_s: refused
+        assert recorder.wait_played(30)
+        wait_until(lambda: len(rig.got) == len(rig.stamps))
+        time.sleep(0.3)
+        assert rig.got == rig.stamps and player.rate == 1.0  # each once, in order
+        gaps = [b - a for a, b in zip(rig.at, rig.at[1:])]
+        assert rig.at[-1] - rig.at[0] >= 0.8 * 0.02 * (len(rig.stamps) - 1), gaps  # the recorded pace
+    finally:
+        recorder.close()
+        rig.close()
+
+
+def test_a_stalled_command_playback_ends_instead_of_catching_up(tmp_path, caplog):
+    """B3 (probe_play (c)): the player stalls for 0.4 s before the 10th command (load, a slow disk); it does not send
+    the commands behind at once: the command channels end with one line that says how far it got, and nothing goes
+    out after the stall. Before the fix the 20 commands behind went out with 0 ms gaps."""
+    rig = _CommandRig(tmp_path)
+    player = recording.Player(rig.a, [rig.path], commands=True)
+    put, calls = player._put, [0]
+
+    def slow_put(key, payload, shift=0):
+        if key == COMMANDED:
+            calls[0] += 1
+            if calls[0] == 10:
+                time.sleep(0.4)
+        return put(key, payload, shift)
+
+    player._put = slow_put
+    try:
+        with caplog.at_level("WARNING", logger="xblick"):
+            player.run()
+        time.sleep(0.3)
+        assert rig.got == rig.stamps[:9], rig.got  # the nine before the stall, none after
+        lines = [r.getMessage() for r in caplog.records if "the command channels end" in r.getMessage()]
+        assert len(lines) == 1 and "behind its recorded time" in lines[0] and "9 command(s) sent" in lines[0], lines
+        assert player.status()["commands_ended"] and player.status()["commands"]["/" + COMMANDED]["sent"] == 9
+    finally:
+        rig.close(player)
+
+
+def test_a_command_playback_waits_for_its_reader_and_starts_at_the_first_command(tmp_path, caplog):
+    """B4 (probe_play (a), (e)): ``run`` waits for the command reader (no ``ready()`` by the caller, as xblick play
+    and the node run it): a controller that comes up 0.5 s after the start gets every command from the first one.
+    Before the fix 12 were unsent and the first taken was index 12. Without a reader within ``command_wait_s`` the
+    playback ends with one line and plays nothing."""
+    rig = _CommandRig(tmp_path, reader=False)
+    player = recording.Player(rig.a, [rig.path], commands=True)
+    try:
+        thread = rig.run(player)
+        time.sleep(0.5)
+        rig.up()
+        thread.join(30)
+        wait_until(lambda: len(rig.got) == len(rig.stamps))
+        assert rig.got == rig.stamps and player.status()["commands"]["/" + COMMANDED]["unsent"] == 0
+        assert player.status()["commands"]["/" + COMMANDED]["pinned"] == ros.of(rig.b).zid
+    finally:
+        player.close()
+    for part in rig.parts:
+        part.close()
+    rig.parts = []
+    lonely = recording.Player(rig.a, [rig.path], commands=True, command_wait_s=0.5)
+    try:
+        start = time.monotonic()
+        with caplog.at_level("WARNING", logger="xblick"):
+            lonely.run()
+        assert time.monotonic() - start < 5 and lonely.sent == 0
+        lines = [r.getMessage() for r in caplog.records if "no command reader ready within 0.5 s" in r.getMessage()]
+        assert len(lines) == 1 and "the playback ends, nothing was played" in lines[0], lines
+    finally:
+        rig.close(lonely)
+
+
+@pytest.mark.parametrize("how", ["new session", "the reader alone"])
+def test_a_command_playback_ends_when_its_reader_goes(tmp_path, caplog, how):
+    """B4 (probe_play (f), probe_play_restart): the reader is pinned at the start. When the controller restarts in a
+    new session after 10 commands, or its command reader alone closes while its clock goes on, the command channels
+    end with one line; the new reader gets nothing. Before the fix the sender followed the new session by itself,
+    1.99 s after the restart, from index 107 of 200."""
+    from test_controller import Clock
+    from xblick.controller import CommandSubscriber
+    rig = _CommandRig(tmp_path, count=100)
+    player = recording.Player(rig.a, [rig.path], commands=True)
+    got2 = []
+    try:
+        with caplog.at_level("WARNING", logger="xblick"):
+            thread = rig.run(player)
+            wait_until(lambda: len(rig.got) >= 10)
+            rig.reader.close()
+            if how == "new session":
+                rig.clock.close()
+                rig.parts += [CommandSubscriber(rig.c, "robot", "arms", lambda cmd: got2.append(cmd.stamp_ns)),
+                              Clock(rig.c)]
+            thread.join(30)
+        assert got2 == [] and len(rig.got) < 20, (len(rig.got), got2)
+        lines = [r.getMessage() for r in caplog.records if "the command channels end" in r.getMessage()]
+        assert len(lines) == 1 and "it does not go on with another reader" in lines[0], lines
+    finally:
+        rig.close(player)
+
+
+def test_xblick_play_takes_commands_over_its_control_key_only_when_confirmed(sessions, tmp_path):  # noqa: F811
+    """B5 of the third review: a checked ``play`` request with ``commands`` over the control key of an ``xblick
+    play`` that was started without ``--commands`` and whose question was not answered yes is refused (the answer
+    binds the process); the record and play node (``xblick recorder``, no terminal) takes it as before."""
+    a, b = sessions
+    request = json.dumps({"command": "play", "files": ["nothing.mcap"], "commands": True}).encode()
+    keys = json.dumps({"command": "play", "files": ["nothing.mcap"], "keys": ["robot/command/*"]}).encode()
+    bound = recording.Recorder(b, tmp_path, name="bound", split=0, prog="xblick play", remote_commands=False)
+    node = recording.Recorder(b, tmp_path, name="node", split=0)
+    try:
+        for payload in (request, keys):
+            reply = bound._execute(payload, checked=True)
+            assert not reply["ok"] and "started without --commands" in reply["refused"], reply
+            reply = node._execute(payload, checked=True)  # refused only for the missing file
+            assert not reply["ok"] and "nothing.mcap" in reply["refused"], reply
+    finally:
+        bound.close()
+        node.close()
+
+
+def test_a_target_name_is_no_plain_data():
+    """B6: a wrench, joint state or tf channel with a part target, reference, desired, setpoint, goal or cmd in its
+    recorded name or its topic is a command channel (before the fix these played unasked)."""
+    js, w, tf = "sensor_msgs/msg/JointState", "geometry_msgs/msg/WrenchStamped", "tf2_msgs/msg/TFMessage"
+    for key, type_name, topic in [("robot/controller/arms/target/joint_states", js, None),
+                                  ("robot/wrench/left/target", w, None), ("robot/target/tf", tf, "/tf"),
+                                  ("arm/reference/joint_states", js, None), ("arm/desired/joint_states", js, None),
+                                  ("arm/setpoint/joint_states", js, None), ("arm/wrench/goal", w, None),
+                                  ("arm/cmd/joint_states", js, None)]:
+        assert recording.is_command_channel(key, type_name, topic), key
+    for key, type_name in [("robot/joint_states", js), ("robot/wrench/left", w), ("tf", tf)]:
+        assert not recording.is_command_channel(key, type_name), key
+
+
+def test_a_topic_with_a_live_publisher_asks_before_it_plays(sessions, tmp_path):  # noqa: F811
+    """B6: a channel that would play unasked whose topic already has a live publisher of another session (playing
+    into a running robot): ``live_channels`` names it and the publisher's node; the player leaves it out without
+    ``commands`` (a key alone does not confirm it) and plays it with ``commands``."""
+    a, b = sessions
+    path = tmp_path / "camera.mcap"
+    camera_only_bag(path)
+    assert recording.live_channels(a, [path]) == {}
+    live = b.ros.node.publisher("/tf", TFMessage.TYPE)
+    try:
+        found = recording.live_channels(a, [path])
+        assert list(found) == ["tf"] and found["tf"].startswith("/tf is already published by ") and \
+            ros.of(b).zid in found["tf"], found
+        player = recording.Player(a, [path], keys=["tf", "clock"], live_channels=found)
+        try:
+            assert not player._wanted("tf") and player._wanted("clock") and "tf" in player._commands_left_out
+        finally:
+            player.close()
+        player = recording.Player(a, [path], commands=True, live_channels=found)
+        try:
+            assert player._wanted("tf")
+        finally:
+            player.close()
+    finally:
+        live.close()
+
+
+@pytest.mark.parametrize("answer", [b"y\n", b"\n"])
+def test_xblick_play_names_the_live_publisher_and_the_rate_in_its_question(tmp_path, answer):
+    """B6 and B3 on the command line: a camera-only bag played into a session where /tf is live: the question names
+    the live publisher and the rate (2 here); no leaves /tf out, yes plays it."""
+    path = tmp_path / "camera.mcap"
+    camera_only_bag(path)
+    out, _ = _play_cli(path, free_port(), "--rate", "2", answer=answer, live_tf=True)
+    out = out.replace("\r", "")
+    assert "these topics are live already" in out and "  tf: /tf is already published by " in out, out
+    assert "play them too at rate 2 (2 times the recorded pace, for the whole playback)? [y/N]" in out, out
+    assert ("command channels not played: tf" in out) == (answer == b"\n"), out
 
 
 def test_a_controller_status_plays_only_when_asked_and_without_its_clock(sessions, tmp_path):  # noqa: F811

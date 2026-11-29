@@ -76,7 +76,13 @@ namespace xblick
     inline constexpr std::string_view kTopicCount = "count";                // the count does not advance
     inline constexpr std::string_view kTopicOtherHash = "hash";             // a publisher of another type hash
     inline constexpr std::string_view kTopicStopped = "stopped";            // the reader takes no more commands
-    inline constexpr std::string_view kTopicFull = "full";                  // ros::CommandReader's queue was full
+    // ros::CommandReader's own cases (Python's controller.CommandSubscriber has the same, spec 9.10.4 and 9.10.5)
+    inline constexpr std::string_view kTopicPayload = "payload";  // the payload does not decode as a command
+    inline constexpr std::string_view kTopicAge = "age";          // a wall-clock stamp more than max_age off
+    inline constexpr std::string_view kTopicStale = "stale";      // a stamp not newer than its publisher's last taken
+    inline constexpr std::string_view kTopicLate = "late";        // the deadline, right before the effect
+    inline constexpr std::string_view kTopicOverrun = "overrun";  // the oldest waiting command, dropped: queue full
+    inline constexpr std::string_view kTopicClosed = "closed";    // still waiting when the reader was destroyed
     // A count at most this much above the last one taken of its chain (publisher gid, start): no sender drops that many
     // within a deadline's window, so one forged count cannot block a sender for good.
     inline constexpr std::int64_t kTopicMaxCountStep = std::int64_t{1} << 20;

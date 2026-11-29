@@ -660,7 +660,7 @@ def test_a_callback_that_raises_stops_the_reader_visibly(sessions):
         commands.send(joints={"j": 0.1 * (k + 1)})
         time.sleep(0.02)
     wait_until(lambda: reader.refused == 5)
-    assert len(got) == 1 and reader._queue == []
+    assert len(got) == 1 and list(reader._queue) == []
     values = reader._subscriber.status_values()
     assert "boom" in values[ros.STOPPED_KEY], values
     wait_until(lambda: "stopped" in commands.status()["refused_by_reader"])
@@ -742,3 +742,84 @@ def test_two_threads_sending_at_once_keep_their_counts_in_order(sessions):
     assert reader.refused == 0 and taken == sorted(taken), (reader.refused, sender.sent)
     for p in (commands, clock, reader):
         p.close()
+
+
+def test_a_full_queue_drops_the_oldest_command_and_keeps_the_newest(sessions):
+    """B7 of the third review: a slow callback and a burst; at most ``depth`` commands wait, a command that finds the
+    queue full drops the oldest waiting one (refused ``overrun``) and waits itself, so the controller acts on the
+    newest target, never on a stale one while newer ones are refused. As C++ ros::CommandReader (test_cpp_interop).
+    Before the fix the queue was unbounded and every one of a burst of 120 was called."""
+    a, b = sessions
+    got, refusals, gate, entered = [], [], threading.Event(), threading.Event()
+
+    def slow(command):
+        entered.set()
+        gate.wait(10)
+        got.append(command.stamp_ns)
+
+    reader = CommandSubscriber(b, "robot", "arms", slow, on_refused=refusals.append, depth=8)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT, lead=1.0))
+    stamps = [10_000 + i for i in range(30)]
+    commands.send(joints={"j": 0.1}, stamp_ns=stamps[0])
+    wait_until(entered.is_set)  # the first one is in the callback, which waits
+    for stamp in stamps[1:]:
+        commands.send(joints={"j": 0.1}, stamp_ns=stamp)
+    wait_until(lambda: reader.refused == 0 and reader._waiting == 8 and stamps[-1] in
+               [item[0].stamp_ns for item in list(reader._queue) if isinstance(item, tuple)])
+    gate.set()  # then the newest 8, and the 21 dropped told to on_refused in their place
+    wait_until(lambda: len(got) == 9 and len(refusals) == 21)
+    assert all("(overrun, publisher" in r for r in refusals), refusals
+    assert got == [stamps[0]] + stamps[-8:], got
+    assert reader.refused == 21 and len(refusals) == 21
+    with pytest.raises(ValueError, match="depth"):
+        CommandSubscriber(b, "robot", "arms", slow, depth=0)
+    for p in (commands, clock, reader):
+        p.close()
+
+
+def test_an_exception_of_on_refused_does_not_stop_the_reader(sessions, caplog):
+    """B7 (the review's P11): ``on_refused`` raises at the first refusal (a plain sample without our part); the
+    exception is caught, counted and said in one line, and the reader takes the next command. Before the fix it
+    stopped the reader."""
+    a, b = sessions
+    got = []
+
+    def fails(reason):
+        raise RuntimeError("the handler failed")
+
+    reader = CommandSubscriber(b, "robot", "arms", lambda c: got.append(c.stamp_ns), on_refused=fails)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    with caplog.at_level("WARNING", logger="xblick"):
+        put_command(a, "robot", "arms", a_payload(), ros.hash_of(RobotState.TYPE), tail=b"")  # refused: plain
+        commands.send(joints={"j": 0.1}, stamp_ns=5_000)
+        commands._sender.put(a_payload(4_000))  # past the publisher's own check: stale, on_refused raises again
+        commands.send(joints={"j": 0.1}, stamp_ns=6_000)
+        wait_until(lambda: got == [5_000, 6_000] and reader.on_refused_errors == 2)
+    reader.check()  # not stopped
+    lines = [r.getMessage() for r in caplog.records if "on_refused raised" in r.getMessage()]
+    assert len(lines) == 1 and "the handler failed" in lines[0], lines
+    for p in (commands, clock, reader):
+        p.close()
+
+
+def test_closing_a_reader_refuses_its_waiting_commands_as_closed(sessions, caplog):
+    """m2 of the third review, the same rule in both languages: commands still waiting when the reader closes are
+    refused ``closed``, counted and said in one line, never called."""
+    a, b = sessions
+    got, gate = [], threading.Event()
+    reader = CommandSubscriber(b, "robot", "arms", lambda c: (gate.wait(10), got.append(c.stamp_ns)))
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT, lead=1.0))
+    for stamp in range(7_000, 7_005):
+        commands.send(joints={"j": 0.1}, stamp_ns=stamp)
+    wait_until(lambda: reader._waiting == 4)  # the first is in the callback
+    with caplog.at_level("WARNING", logger="xblick"):
+        threading.Timer(0.3, gate.set).start()
+        reader.close()
+    assert got == [7_000] and reader.refused == 4
+    lines = [r.getMessage() for r in caplog.records if "refused (closed)" in r.getMessage()]
+    assert len(lines) == 1 and "closed with 4 command(s) waiting" in lines[0], lines
+    commands.close()
+    clock.close()

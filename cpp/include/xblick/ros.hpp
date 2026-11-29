@@ -59,6 +59,7 @@
 
 #include "xblick/command.hpp"
 #include "xblick/protocol.hpp"
+#include "xblick/ros2_cdr_msgs.hpp"
 #include "xblick/ros_cuda.hpp"
 #include "xblick/ros_gid.hpp"
 
@@ -725,6 +726,9 @@ namespace xblick::ros
         void note_refused(const Gid& gid, const std::string& kase);
         // Takes no more commands, for good: each later sample is refused kTopicStopped, status_values() says why.
         void stop_commands(const std::string& why);
+        // A command topic: called with a publisher's gid when its last token went (in Zenoh's thread), after this
+        // reader forgot what it kept of it; Python's RosSubscriber.on_publisher_gone.
+        void on_publisher_gone(std::function<void(const Gid&)> listener);
         std::optional<std::string> stopped() const;
         // What this command reader gives its controller's status (spec 9.10.6): kRefusedPrefix + gid hex = "<count>
         // <last case>" for the kMaxStatusPublishers publishers refused last, and kStoppedKey = why, once stopped.
@@ -820,36 +824,57 @@ namespace xblick::ros
     // ------------------------------------------------------------------ the reading side of a command topic
 
     inline constexpr std::size_t kCommandQueueDepth = 64;  // CommandReader: the commands waiting to be taken, at most
+    // CommandReader: a command whose stamp is a wall-clock time (after kWallClockNs, 2001) more than this off this
+    // PC's clock is refused kTopicAge (Python's controller.MAX_COMMAND_AGE)
+    inline constexpr std::chrono::nanoseconds kMaxCommandAge{250000000};
+    inline constexpr std::int64_t kWallClockNs = 1000000000LL * 1000000000LL;  // Python's controller.WALL_CLOCK_NS
 
-    // One command as a CommandReader gives it: the payload (the message's CDR bytes) and the sample (its command
-    // object in received.command).
+    // One command as a CommandReader gives it: the payload (the message's CDR bytes), the message it decodes to
+    // (moveit_msgs/msg/RobotState, checked as Python's controller.command_of checks it), its stamp, and the sample
+    // (its command object in received.command).
     struct Command
     {
         std::vector<std::uint8_t> payload;
+        ros2_cdr::RobotState message;
+        std::int64_t stamp_ns = 0;
         Received received;
     };
 
-    // The reading side of a command topic (spec 9.10), Python's controller.CommandSubscriber without the payload's
-    // checks (the application decodes the message): a Subscriber that runs every check of 9.10.4 on receipt and keeps
-    // the per-publisher state (tokens, chains of counts, refusals), and a queue of the commands taken, from which the
-    // application takes them in arrival order. take() checks the deadline again right before the effect (9.10.5): a
-    // command whose deadline has passed meanwhile is refused (kTopicExpired) and the next one looked at. A command
-    // that finds `depth` commands waiting is refused (kTopicFull). execute(run) takes the next command and runs it; an
-    // exception of `run` stops the reader for good (stop()): check() rethrows it, the waiting commands and every later
-    // one are refused (kTopicStopped), nothing is queued any more, and status_values() says kStoppedKey with the
-    // error. Every refusal is counted (refused(), one line per publisher and case, on_refused) and in the publisher's
-    // refusals. status_values() gives the controller's status its values: the clock (clock_values) and the reader's
-    // (Subscriber::status_values); publish them from this reader's session. Thread-safe.
+    // The reading side of a command topic (spec 9.10), Python's controller.CommandSubscriber, which is the reference:
+    // one sample gets the same case in both. A Subscriber runs every check of 9.10.4 on receipt and keeps the
+    // per-publisher state (tokens, chains of counts, refusals). Then, still on receipt, the payload's checks (9.10.4
+    // rule 4): a payload that does not decode as moveit_msgs/msg/RobotState, or that Python's command_of refuses (two
+    // stamps, a joint without its position, a joint or frame twice, poses without their frame), is refused
+    // kTopicPayload, and the reader goes on; a wall-clock stamp more than `max_age` off this PC's clock kTopicAge; a
+    // stamp not newer than the last one taken from its publisher (gid, forgotten with its token) kTopicStale. The
+    // commands that pass wait in a queue, from which the application takes them in arrival order. take() checks the
+    // deadline again right before the effect (9.10.5) and the stamp's age: a command that fails is refused
+    // (kTopicLate, kTopicAge) and the next one looked at. A command that finds `depth` commands waiting drops the
+    // oldest, which is refused kTopicOverrun, and waits itself: a controller acts on the newest target, never on a
+    // stale one while newer ones are refused. execute(run) takes the next command and runs it; only an exception of
+    // `run`, the application's own code, stops the reader for good (stop()): check() rethrows it, the waiting
+    // commands and every later one are refused (kTopicStopped), nothing is queued any more, and status_values() says
+    // kStoppedKey with the error. One executor at a time: execute() from two threads runs one command after the
+    // other, in arrival order (a second call waits for the first); run() must not call execute() (RosError). Every
+    // refusal is counted (refused(), one line per publisher and case, on_refused) and in the publisher's refusals;
+    // an exception of the on_refused callback is caught, counted (on_refused_errors()) and said once. Destroying the
+    // reader refuses the commands still waiting as kTopicClosed (counted, one line, not given to on_refused); no
+    // callback runs after the destructor. status_values() gives the controller's status its values: the clock
+    // (clock_values) and the reader's (Subscriber::status_values); publish them from this reader's session.
+    // Thread-safe.
     class CommandReader
     {
     public:
+        // RosError for a topic that is no command topic, a type other than moveit_msgs/msg/RobotState, a depth of 0.
         CommandReader(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
-                      const std::string& type_name, std::size_t depth = kCommandQueueDepth);
+                      const std::string& type_name, std::size_t depth = kCommandQueueDepth,
+                      std::chrono::nanoseconds max_age = kMaxCommandAge);
         ~CommandReader();
         CommandReader(const CommandReader&) = delete;
         CommandReader& operator=(const CommandReader&) = delete;
 
-        // The next command whose deadline still holds now, or none (nothing waiting, or stopped).
+        // The next command whose deadline still holds now, or none (nothing waiting, or stopped). A program that
+        // takes with take() runs the command itself: take from one thread only, or use execute().
         std::optional<Command> take();
         // take(), then run(command) when there was one: true then. An exception of run stops the reader (the class's
         // note) and is rethrown.
@@ -860,6 +885,7 @@ namespace xblick::ros
         std::uint64_t refused() const;  // every command refused, on receipt and when taken
         std::size_t waiting() const;    // the commands queued now
         void on_refused(std::function<void(const std::string&)> callback);  // in Zenoh's or take()'s thread
+        std::uint64_t on_refused_errors() const;  // exceptions of the on_refused callback, caught
         // The controller's status values of this reader: zid, clock_ns, refused/<gid hex>, commands_stopped.
         std::vector<std::pair<std::string, std::string>> status_values() const;
         const std::string& zid() const;

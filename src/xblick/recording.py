@@ -123,7 +123,13 @@ RECORD_OPTIONS = ("keys", "blocking", "log_time", "file", "ready_timeout")
 VIDEO_OPTIONS = ("streams", "offsets_ms", "camera_infos", "frame_ids", "poses", "size", "scale", "start", "end",
                  "fps", "hfov", "vfov")
 PLAY_OPTIONS = ("files", "rate", "loop", "prefix", "keys", "cuda_device", "pace", "clock", "commands",
-                "command_node") + VIDEO_OPTIONS
+                "command_node", "command_wait_s") + VIDEO_OPTIONS
+# A playback of command channels (spec 15.1.2, B3 and B4 of the third review): it waits at most COMMAND_WAIT_S s for
+# its command readers before the pace starts; a command channel's message later than one recorded period of its
+# channel at the rate, at least COMMAND_LATE_S s, after it was due ends the command channels (no catching up)
+COMMAND_WAIT_S = 5.0
+COMMAND_LATE_S = 0.05
+LIVE_LOOK_S = 1.0  # xblick play looks this long for live publishers of the topics it plays unasked (live_channels)
 STEP_OPTIONS = ("frames", "until_ns", "key")
 OPTIONS = {"record": RECORD_OPTIONS, "play": PLAY_OPTIONS, "step": STEP_OPTIONS}
 LOG_TIMES = ("receive", "header")
@@ -448,6 +454,17 @@ DATA_TYPES_BY_NAME = {
     "std_msgs/msg/Float64MultiArray": ("record",),
     JSON: ("events", "bodies")}
 DATA_BELOW = {"geometry_msgs/msg/WrenchStamped": "wrench"}  # data below a name part: <robot>/wrench/<sensor>
+# B6 of the third review: a wrench, a joint state or a tf channel with one of these parts in its recorded name or its
+# topic is a target that a controller follows (<ctl>/target/joint_states, robot/wrench/left/target, a 0.5
+# <robot>/target/tf that plays on /tf), not data, whatever the tables above say
+TARGET_PARTS = frozenset({"target", "reference", "desired", "setpoint", "goal", "cmd"})
+TARGET_TYPES = frozenset({"geometry_msgs/msg/WrenchStamped", "sensor_msgs/msg/JointState", "tf2_msgs/msg/TFMessage"})
+
+
+def names_a_target(name: str, type_name: str | None) -> bool:
+    """Whether a channel of a TARGET_TYPES type has a part of TARGET_PARTS in ``name`` (a recorded name or a
+    topic): then it is no plain data (spec 15.1.2)."""
+    return type_name in TARGET_TYPES and bool(TARGET_PARTS & set(name.strip("/").split("/")))
 
 
 def plain_data(topic: str, type_name: str | None) -> bool:
@@ -498,9 +515,11 @@ def is_command_channel(key: str, type_name: str | None, topic: str | None = None
     """A channel that can move a robot, which ``xblick play`` plays only when asked (``Player``'s ``commands``, spec
     15.1.2): every channel that is no plain data on the topic it plays on (``plain_data``; ``topic``, by default
     ``/<key>``), and whatever its type one with a part ``command`` (ros.commanding) in its recorded name or its topic,
-    or a message type of commands (``command_type``)."""
+    or a message type of commands (``command_type``), or a target's name (``names_a_target``, in its recorded name or
+    its topic)."""
     topic = topics.topic(key) if topic is None else topic
     return (ros.commanding(key) or ros.commanding(topic) or command_type(type_name)
+            or names_a_target(key, type_name) or names_a_target(topic, type_name)
             or not plain_data(topic, type_name))
 
 
@@ -549,6 +568,52 @@ def command_channels(files, keys=(), prefix: str = "") -> list[str]:
             if not confirmed_by_keys(key, keys):
                 found.add(key)
     return sorted(found)
+
+
+def live_channels(session: zenoh.Session, files, keys=(), prefix: str = "",
+                  look_s: float = LIVE_LOOK_S) -> dict[str, str]:
+    """The channels of MCAP recordings that would play unasked (no command channel, selected by ``keys``) whose ROS
+    topic already has a live publisher of another session in ROS's graph, looked for during ``look_s`` s (B6 of the
+    third review; spec 15.1.2): key -> a line that names the topic and the publishers' nodes ("/tf is already
+    published by /robot_state_publisher (session <zid>)"). ``xblick play`` asks about them as about command channels:
+    playing into a live system can move a robot through code that closes a loop on such a topic. JSON channels of our
+    keys and videos have no ROS topic and are not looked at."""
+    from . import video as videos
+
+    mcap = import_mcap()
+    keys = list(keys)
+    wanted: dict[str, str] = {}  # topic -> key
+    for path in [p for f in files for p in rosbag_files(f)]:
+        if videos.is_video_input(str(path)):
+            continue
+        with open(path, "rb") as stream:
+            summary = mcap.reader.make_reader(stream).get_summary()
+        if summary is None:
+            raise ValueError(f"{path}: no summary (an unfinished file: mcap recover)")
+        for channel in summary.channels.values():
+            key = key_of(channel)
+            if key is None or channel.message_encoding == "json":
+                continue
+            topic = play_topic(key, of_05(channel), prefix)
+            if is_command_channel(key, channel_type(channel, summary.schemas.get(channel.schema_id)), topic):
+                continue
+            if keys and not any(fnmatch.fnmatchcase(key, k) for k in keys):
+                continue
+            wanted.setdefault(topic, key)
+    if not wanted:
+        return {}
+    own = ros.of(session).zid
+    found: dict[str, set[str]] = {}
+    end = time.monotonic() + look_s
+    while True:  # a session just opened learns the graph's tokens in the first moments: asked until look_s passed
+        for token in ros.publishers(session, min(0.5, max(end - time.monotonic(), 0.05))):
+            if token.topic in wanted and token.zid != own:
+                found.setdefault(token.topic, set()).add(f"{token.fully_qualified_node} (session {token.zid})")
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.1)
+    return {wanted[topic]: f"{topic} is already published by {', '.join(sorted(nodes))}"
+            for topic, nodes in found.items()}
 
 
 _SCHEMA_SEPARATOR = re.compile(r"^={3,}\s*$", re.M)
@@ -710,13 +775,18 @@ def _label(publisher: tuple[str, str]) -> str:
 class Recorder:
     """The record and play node (module docstring): records the topics into ``directory`` (:meth:`record`), plays
     recordings (:meth:`play`); controlled by its methods or over Zenoh. Errors of its threads are raised by
-    :meth:`check`. ``prog``: the command its log lines start with (``xblick record`` or ``xblick play``)."""
+    :meth:`check`. ``prog``: the command its log lines start with (``xblick record`` or ``xblick play``).
+    ``remote_commands``: whether a checked ``play`` request over its control key may play command channels (spec
+    15.1.2); the record and play node (``xblick recorder``) takes them, ``xblick play`` only when it was started with
+    ``--commands`` or its question was answered yes (B5 of the third review: the answer binds the process)."""
 
     def __init__(self, session: zenoh.Session, directory: Path, name: str = "recorder", namespace: str = "*",
                  prefix: str = "", points: bool = False, split: float = 600.0, compression: str = "lz4",
-                 look_every: float = 5.0, queue_size: int = 20000, prog: str = "xblick record"):
+                 look_every: float = 5.0, queue_size: int = 20000, prog: str = "xblick record",
+                 remote_commands: bool = True):
         self.session = session
         self.prog = prog
+        self.remote_commands = bool(remote_commands)
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.name = name
@@ -782,12 +852,13 @@ class Recorder:
         self._last_play: dict | None = None  # the last play's arguments: position_s set after its end plays it again
         p = self.parameters = Parameters(session, name, "xblick")
         p.declare("rate", 1.0, range=(0.01, 100.0), description="the playback's rate: times the recorded (or the "
-                  "video's) pace; applies to the playback now",
+                  "video's) pace; applies to the playback now (not while command channels play)",
                   read=lambda: self._player.rate if self._player is not None else 1.0, write=self._set_rate)
         p.declare("paused", False, description="true pauses the playback, false resumes it",
                   read=lambda: self._player is not None and self._player.paused, write=self._set_paused)
         p.declare("position_s", 0.0, unit="s", description="where the playback is in its files; set: it goes on "
-                  "from there (0: from the start; after the end: plays them again), the stamps growing",
+                  "from there (0: from the start; after the end: plays them again), the stamps growing; not while "
+                  "command channels play",
                   read=lambda: round(self._player.position_s, 3) if self._player is not None else 0.0,
                   write=self._set_position)
         p.declare("loop", False, description="from the beginning again at the end",
@@ -927,11 +998,16 @@ class Recorder:
         command = None
         try:
             command, options = parse_command(payload)
-            if command == "play" and not checked and (options.get("commands") or any(
-                    ros.commanding(k) or not any(c in k for c in "*?[") for k in options.get("keys") or ())):
+            asks = command == "play" and (options.get("commands") or any(
+                ros.commanding(k) or not any(c in k for c in "*?[") for k in options.get("keys") or ()))
+            if asks and not checked:
                 raise ValueError("a play that asks for command channels (commands, or keys that can name one) is "
                                  "taken only as a checked command (recording.request or xblick recorder with a "
                                  "target), not as a put")
+            if asks and not self.remote_commands:
+                raise ValueError("a play that asks for command channels (commands, or keys that can name one): "
+                                 f"this {self.prog} was started without --commands and its question was not answered "
+                                 "yes, so it plays no command channel for a request over its control key")
 
             def now():
                 if gate is not None:
@@ -1261,13 +1337,16 @@ class Recorder:
 
     def play(self, files: list, rate: float = 1.0, loop: bool = False, prefix: str = "", keys: list = (),
              cuda_device: int | None = None, pace: str = "wall", clock: str | None = None,
-             streams: list | None = None, commands: bool = False, command_node: str | None = None, _gate=None,
+             streams: list | None = None, commands: bool = False, command_node: str | None = None,
+             command_wait_s: float = COMMAND_WAIT_S, live_channels: dict | None = None, _gate=None,
              _leave_out_commands: bool = False, **video) -> Player:
         """Play ``files`` (relative to the directory, or absolute) in a thread of its own; a playback before ends.
         MCAP recordings (told by their content) play one after another (Player); videos and image sequences at once,
         one stream each (``streams``; the other options for them in ``video``: video.VideoPlayer). ``commands``: the
         recordings' command channels play too (Player); ``command_node``: the session of the command reader they go
-        to, when several readers' clocks come (Player). Refused
+        to, when several readers' clocks come (Player); ``command_wait_s``: how long the playback waits for them;
+        ``live_channels``: channels that count as command channels because their topics are live (live_channels,
+        xblick play). Refused
         (RuntimeError) while it records; a missing file is a FileNotFoundError; options of the other kind, or both
         kinds of files, a ValueError."""
         from . import video as videos
@@ -1292,7 +1371,8 @@ class Recorder:
         if is_video:
             mcap_given = [name for name, used in (("prefix", prefix), ("keys", list(keys)), ("clock", clock),
                                                   (f"pace {pace}", pace != "wall"), ("commands", commands),
-                                                  ("command_node", command_node)) if used]
+                                                  ("command_node", command_node),
+                                                  ("live_channels", bool(live_channels))) if used]
             if mcap_given:
                 raise ValueError(f"{', '.join(mcap_given)}: for MCAP recordings, these are videos")
             if not streams:
@@ -1311,11 +1391,12 @@ class Recorder:
             else:
                 player = Player(self.session, [Path(p) for p in given], prefix=prefix, rate=rate, loop=loop,
                                 keys=list(keys), cuda_device=cuda_device, pace=pace, clock=clock,
-                                commands=commands, command_node=command_node,
-                                leave_out_commands=_leave_out_commands)
+                                commands=commands, command_node=command_node, command_wait_s=command_wait_s,
+                                live_channels=live_channels, leave_out_commands=_leave_out_commands)
             self._last_play = dict(files=list(files), rate=rate, loop=loop, prefix=prefix, keys=list(keys),
                                    cuda_device=cuda_device, pace=pace, clock=clock, streams=streams,
-                                   commands=commands, command_node=command_node, **video)
+                                   commands=commands, command_node=command_node, command_wait_s=command_wait_s,
+                                   live_channels=live_channels, **video)
             thread = threading.Thread(target=self._run_player, args=(player,), name="xblick-play", daemon=True)
             with self._player_lock:
                 self._player, self._player_thread = player, thread
@@ -1991,14 +2072,35 @@ class Player(Paced):
     goes on from where it paused). ``pace`` ``step``: a frame (the messages of one log time) only when :meth:`step`
     allows it; ``clock``: up to the time of each rosgraph_msgs/Clock sample on the key ``clock``; in both every key
     blocks instead of dropping (pause and rate are for the wall clock's pace). The record and play node
-    (``Recorder``) runs it."""
+    (``Recorder``) runs it.
+
+    A playback of command channels (spec 15.1.2) keeps the recorded pace or ends: only pace ``wall``; its rate is the
+    one it started with (``set_rate`` and ``seek`` refused while command channels play); a command channel's message
+    later than one recorded period of its channel at the rate (at least COMMAND_LATE_S) after it was due ends the
+    command channels with one line, the other channels go on (no catching up). Its command senders' readers must be
+    ready before the pace starts (``run`` waits up to ``command_wait_s`` s, else the playback ends with one line);
+    the first reader's session is pinned: when that reader goes, restarts or its clock stops, or a command is not
+    sent, the command channels end with one line, never going on with another session. ``live_channels``: key -> why,
+    channels that play only with ``commands`` although they are plain data (their topics are live, xblick play)."""
 
     def __init__(self, session: zenoh.Session, files: list[Path], prefix: str = "", rate: float = 1.0,
                  loop: bool = False, keys: list[str] = (), cuda_device: int | None = None, pace: str = "wall",
                  clock: str | None = None, commands: bool = False, command_node: str | None = None,
-                 leave_out_commands: bool = False):
+                 leave_out_commands: bool = False, command_wait_s: float = COMMAND_WAIT_S,
+                 live_channels: dict | None = None):
         self.mcap = import_mcap()
         super().__init__(rate, pace)
+        if not command_wait_s > 0:
+            raise ValueError(f"command_wait_s {command_wait_s!r}: above 0")
+        self.command_wait_s = float(command_wait_s)
+        self.live_channels = dict(live_channels or {})
+        self.commands_ended: str | None = None  # why the command channels ended (the class's docstring)
+        self._due: float | None = None  # the monotonic time the message being put was due (pace wall)
+        self._late_s: dict[str, float] = {}  # command channel -> how late its message may be
+        self._pinned: dict[str, str] = {}  # sent command channel -> its reader's session (pinned at ready)
+        self._reader_gone: dict[str, str] = {}  # sent command channel -> why its pinned reader went
+        self._reader_watch: list = []  # liveliness subscribers of the command topics' readers
+        self._readers_seen: dict[str, set[str]] = {}  # sent command channel -> sessions with a subscription token
         if (pace == "clock") != (clock is not None):
             raise ValueError("pace clock needs the key of its clock (clock), and only it takes one")
         self.clock = topics.check_name(clock) if clock is not None else None
@@ -2052,6 +2154,54 @@ class Player(Paced):
                         "(--commands plays them, or --keys naming them)")
         self._clock_subscriber = (session.ros.node.subscriber(topics.topic(self.clock), Clock.TYPE, self._on_clock)
                                   if self.clock is not None else None)
+        if self._played_commands and pace != "wall":  # TODO(David): commands in lockstep (a simulation's clock)?
+            played = ", ".join(sorted(self._played_commands))
+            self.close()
+            raise ValueError(f"{played}: command channels play only at the recorded pace (pace wall), not paced by "
+                             f"{pace}: a step or a clock could release them in a burst (leave them out with keys, "
+                             "or play without --commands)")
+        self._late_s = self._late_limits()
+        for key in self._senders:  # the readers of each sent command topic, for the pinned one (run)
+            self._watch_readers(key)
+
+    def _late_limits(self) -> dict[str, float]:
+        """Per played command channel: s its message may be late (the class's docstring): one mean recorded period
+        of the channel (the files' span over its messages) at the rate, at least COMMAND_LATE_S."""
+        if not self._played_commands:
+            return {}
+        counts: dict[str, int] = {}
+        for _, summary in self._summaries():
+            stats = summary.statistics
+            for channel_id, n in (stats.channel_message_counts.items() if stats is not None else ()):
+                key = key_of(summary.channels[channel_id])
+                if key in self._played_commands:
+                    counts[key] = counts.get(key, 0) + n
+        span = (self._end_ns - self._start_ns) if self._start_ns is not None else 0
+        return {key: max(COMMAND_LATE_S, (span / (counts[key] - 1) / 1e9 / self.rate) if counts.get(key, 0) > 1
+                         else 0.0) for key in self._played_commands}
+
+    def _watch_readers(self, key: str):
+        """The subscription tokens of a sent command topic's readers: a token of the pinned session that goes means
+        that reader went or restarted (``_reader_gone``)."""
+        topic = self._senders[key].topic
+        pattern = "/".join([ros.ADMIN_SPACE, str(self.session.ros.domain), "*", "*", "*", ros.SUBSCRIPTION,
+                            "*", "*", "*", ros.mangle(topic), "**"])
+        seen = self._readers_seen.setdefault(key, set())
+
+        def on_token(sample, key=key, seen=seen):
+            try:
+                token = ros.parse_token(str(sample.key_expr))
+            except ros.RosError:
+                return
+            if sample.kind == zenoh.SampleKind.PUT:
+                seen.add(token.zid)
+                return
+            seen.discard(token.zid)  # safe side: a session with two subscriptions waits for the other one again
+            if self._pinned.get(key) == token.zid and key not in self._reader_gone:
+                self._reader_gone[key] = (f"the subscription of its reader {token.fully_qualified_node} (session "
+                                          f"{token.zid}) went (the reader closed or restarted)")
+        self._reader_watch.append(ros._raw(self.session).liveliness().declare_subscriber(pattern, on_token,
+                                                                                          history=True))
 
     @property
     def topics(self) -> list[str]:
@@ -2064,18 +2214,70 @@ class Player(Paced):
                 "passes": self.passes, "rate": self.rate, "loop": self.loop, "prefix": self.prefix,
                 "cuda_device": self.cuda_device, "pace": self.pace, "clock": self.clock,
                 "log_time_ns": self.log_time_ns, "finished": self.finished,
-                "commands": {s.topic: s.status() for s in self._senders.values()}}
+                "commands": {s.topic: dict(s.status(), pinned=self._pinned.get(k)) for k, s in self._senders.items()},
+                "commands_ended": self.commands_ended}
+
+    def _not_ready(self) -> str | None:
+        """Why a sent command channel's reader is not ready (no reader matched, no clock or several, no subscription
+        token of the clock's session), None when every one is."""
+        for key, s in self._senders.items():
+            target = s.clock.target(s.target)
+            if not s.matched:
+                return f"{s.topic}: no reader matched"
+            if isinstance(target, str):
+                return target
+            if target[0] not in self._readers_seen.get(key, ()):
+                return f"{s.topic}: no subscription of the reader of session {target[0]} in ROS's graph yet"
+        return None
 
     def ready(self, timeout: float) -> bool:
         """Waits up to ``timeout`` s until every command channel's sender has a matched reader and its clock (one
-        reader's, or the one of ``command_node``); True then, and at once without command channels. ``run`` does not
-        wait: a command before then is not sent (CommandSender: counted, one line)."""
+        reader's, or the one of ``command_node``); True then, and at once without command channels. ``run`` waits
+        for this itself (up to ``command_wait_s``) before the pace starts."""
         end = time.monotonic() + timeout
-        while not all(s.matched and isinstance(s.clock.target(s.target), tuple) for s in self._senders.values()):
-            if time.monotonic() >= end:
+        while self._not_ready() is not None:
+            if time.monotonic() >= end or self._ended.is_set():
                 return False
             time.sleep(0.01)
         return True
+
+    def _start_commands(self) -> bool:
+        """Before the pace starts (``run``): wait for the senders' readers (``command_wait_s``) and pin each one's
+        session (CommandSender.target); False, with one line, when none came: the playback ends."""
+        if not self._senders or self.commands_ended is not None:
+            return True
+        if not self.ready(self.command_wait_s):
+            if self._ended.is_set():
+                return False
+            why = self._not_ready()
+            self.commands_ended = f"no command reader ready within {self.command_wait_s:g} s ({why})"
+            log.warning(f"{', '.join(sorted(self._senders))}: {self.commands_ended}: the playback ends, nothing was "
+                        "played")
+            return False
+        for key, s in self._senders.items():
+            zid = s.clock.target(s.target)[0]
+            self._pinned[key] = zid
+            s.target = zid  # the sender sends to this reader only from now on, never to another session
+        return True
+
+    def _commands_play(self) -> bool:
+        return bool(self._played_commands) and self.commands_ended is None
+
+    def _end_commands(self, why: str):
+        """The command channels end (the class's docstring), the other channels go on; one line."""
+        self.commands_ended = why
+        sent = sum(s.sent for s in self._senders.values())
+        log.warning(f"{', '.join(sorted(self._played_commands))}: the command channels end: {why}; at "
+                    f"{self.position_s:.3f} s of {self.duration_s:.3f} s"
+                    + (f", {sent} command(s) sent" if self._senders else "")
+                    + (" (the other channels go on)" if set(self._publishers) - self._played_commands
+                       or self._cameras else ""))
+
+    def set_rate(self, rate: float):
+        if self._commands_play():
+            raise ValueError(f"{', '.join(sorted(self._played_commands))}: a playback with command channels keeps "
+                             f"the rate it started with ({self.rate:g}): give the rate at its start (--rate)")
+        super().set_rate(rate)
 
     # ------------------------------------------------------------------------------------------- lockstep
 
@@ -2164,6 +2366,9 @@ class Player(Paced):
         self.loop = bool(loop)
 
     def seek(self, position_s: float):
+        if self._commands_play():
+            raise ValueError(f"{', '.join(sorted(self._played_commands))}: a playback with command channels plays "
+                             "its commands once, in their recorded pace: no seek (it would repeat or skip commands)")
         self._movable("sought")
         super().seek(position_s)
 
@@ -2230,6 +2435,13 @@ class Player(Paced):
             return False
         type_name = self._kind(key)[0]
         matched = not self.keys or any(fnmatch.fnmatchcase(key, k) for k in self.keys)
+        if key in self.live_channels:  # a live topic (live_channels): only with commands, a key alone is no answer
+            if not self.leave_out_commands and matched and self.commands:
+                self._played_commands.add(key)
+                return True
+            if matched:
+                self._commands_left_out.add(key)
+            return False
         if is_command_channel(key, type_name, self._topic(key)):
             if not self.leave_out_commands and (confirmed_by_keys(key, self.keys) or (matched and self.commands)):
                 self._played_commands.add(key)
@@ -2394,7 +2606,19 @@ class Player(Paced):
         return message
 
     def _put(self, key: str, payload: bytes, shift: int = 0):
-        """Publish a recorded sample, its stamps moved on by ``shift`` ns (a looped pass)."""
+        """Publish a recorded sample, its stamps moved on by ``shift`` ns (a looped pass). A command channel's sample
+        only while the command channels play, on time, to the pinned reader (the class's docstring)."""
+        if key in self._played_commands:
+            if self.commands_ended is not None:
+                return
+            late = time.monotonic() - self._due if self._due is not None else 0.0
+            if late > self._late_s.get(key, COMMAND_LATE_S):
+                self._end_commands(f"{key}: a command {late:.3f} s behind its recorded time (the player fell "
+                                   "behind; it does not send the missed commands at once)")
+                return
+            if key in self._reader_gone:
+                self._end_commands(f"{key}: {self._reader_gone[key]}; it does not go on with another reader")
+                return
         self.sent += 1
         moved = self._moved(key, payload, shift) if shift and key in self._types else None
         if key.endswith("/" + topics.COMPRESSED) and key[: -len(topics.COMPRESSED) - 1] in self._cameras:
@@ -2433,7 +2657,11 @@ class Player(Paced):
                 status.hardware_id = status.hardware_id or key.rpartition("/")[0]
             payload = bytes(array.serialize())
         if key in self._senders:  # the recorded payload, a fresh command object (spec 15.1.2)
-            self._senders[key].put(payload, source="play")
+            sender = self._senders[key]
+            if not sender.put(payload, source="play"):  # the pinned reader's clock stopped, it went, ...
+                self.sent -= 1
+                self._end_commands(f"{key}: a command not sent ({sender.last_unsent}); it does not go on with "
+                                   "another reader")
             return
         if last == "status" and self._encodings.get(key) == CDR + DiagnosticArray.TYPE:
             payload = self._without_clock(payload)
@@ -2480,6 +2708,8 @@ class Player(Paced):
         """Play until the end of the files (with ``loop`` until :meth:`end`). An error ends it and stays in
         ``error``."""
         try:
+            if not self._start_commands():  # the command readers first: the pace starts from the first message
+                return
             shift = 0  # ns the stamps of this pass are moved on by (looped passes, seeks)
             frame = None  # the log time of the frame being played (lockstep)
             from_ns = None  # a seek's log time to go on from
@@ -2494,7 +2724,8 @@ class Player(Paced):
                             raise Seeked()
                         t = log_time + shift
                         if self.pace == "wall":
-                            if self._wait_for(t, epoch) is None:
+                            self._due = self._wait_for(t, epoch)
+                            if self._due is None:
                                 return
                         elif t != frame:
                             if not self._admit(t):
@@ -2531,6 +2762,9 @@ class Player(Paced):
         self.end()
         if self._clock_subscriber is not None:
             self._clock_subscriber.close()
+        for watch in self._reader_watch:
+            watch.undeclare()
+        self._reader_watch = []
         for closable in self._queryables:
             closable.undeclare()
         for publisher in {id(p): p for p in self._publishers.values()}.values():

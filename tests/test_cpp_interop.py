@@ -885,10 +885,11 @@ def test_cpp_auto_closes_during_a_move(monkeypatch):
 COMMAND_TOPIC = "/robot/controller/arms/command"
 
 
-def command_reader(port: int, seconds: float = 20, extra=()) -> tuple[subprocess.Popen, str]:
+def command_reader(port: int, seconds: float = 20, extra=(), stderr=None) -> tuple[subprocess.Popen, str]:
     """The C++ command reader (probe --command-read), listening on ``port``, and its session's zid."""
     proc = subprocess.Popen([tool("xblick-cpp-probe"), "--listen", f"127.0.0.1:{port}", "--command-read",
-                             COMMAND_TOPIC, "--seconds", str(seconds), *extra], stdout=subprocess.PIPE, text=True)
+                             COMMAND_TOPIC, "--seconds", str(seconds), *extra], stdout=subprocess.PIPE, text=True,
+                            stderr=stderr)
     first = proc.stdout.readline().split()
     assert first[:1] == ["ready"], f"the C++ command reader did not start: {first}"
     return proc, first[1]
@@ -968,6 +969,7 @@ def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
                  (tail(5 + 2**20), announced.gid, None), (tail(1, start="fedcba9876543210"), announced.gid, None)]
         key = ros.data_key(ros.of(session).domain, COMMAND_TOPIC, RobotState.TYPE, ros.hash_of(RobotState.TYPE))
         for t, gid, expected in cases:  # one at a time: the reader takes its commands every 20 ms, refuses at once
+            payload = bytes(command_message(Command(time.time_ns(), "base_link", {}, {"j": 0.0})).serialize())
             ros._raw(session).put(key, payload, attachment=ros.encode_attachment(1, time.time_ns(), gid, t))
             (line,) = lines_until(proc, lambda lines: len(lines) == 1)
             if expected is None:
@@ -980,6 +982,206 @@ def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
         session.close()
         proc.terminate()
         proc.wait(10)
+
+
+def _case_of(line) -> str:
+    """The case of a reader's result: ``taken``, or the case its refusal names (``(<case>, publisher``; a plain
+    sample's reason names no case)."""
+    import re
+    if line == "taken" or (isinstance(line, dict) and "taken" in line):
+        return "taken"
+    reason = line if isinstance(line, str) else line.get("refused", "")
+    if "without xblick's part" in reason:
+        return "plain"
+    found = re.search(r"\((\w+), publisher", reason)
+    return found.group(1) if found else f"? {line}"
+
+
+def test_both_command_readers_give_each_sample_the_same_case():
+    """B7 of the third review: Python's CommandSubscriber (the reference) and C++'s ros::CommandReader get the same
+    samples and give each the same case: the payload's checks (stamps 5000, 5000, 4000: stale twice; a wall-clock
+    stamp 5 s old: age; a payload that does not decode, poses without their frame, a joint twice, two stamps:
+    payload, and the reader goes on) and the object's (plain, no_command, malformed, not_target,
+    unknown_publisher, expired, ahead, count). Before the fix C++ took the stale and the old ones, and stopped for
+    good on the payload that does not decode (the review's probe_cpp.py)."""
+    import threading
+    from xblick.controller import Command, CommandSubscriber, command_message
+    from xblick.msg import RobotState
+    from xblick.session import command_clock_ns
+    port = free_port()
+    proc, cpp_zid = command_reader(port, seconds=60)
+    a = open_session(connect=[f"127.0.0.1:{port}"])
+    b = open_session(connect=[f"127.0.0.1:{port}"])
+    py_results, lock = [], threading.Lock()
+
+    def note(result):
+        with lock:
+            py_results.append(result)
+
+    reader = CommandSubscriber(b, "robot", "arms", lambda c: note("taken"), on_refused=note)
+    try:
+        announced = ros.of(a).node.publisher(COMMAND_TOPIC, RobotState.TYPE)
+        time.sleep(0.8)
+        me, py_zid = ros.of(a).zid, ros.of(b).zid
+
+        def payload(stamp, **change):
+            m = command_message(Command(stamp, "base_link", {}, {"j": 0.0}))
+            if change.get("no_frame"):
+                m = command_message(Command(stamp, "", {"tcp": ([0, 0, 0], [1, 0, 0, 0])}, {}))
+            if change.get("twice"):
+                m.joint_state.name = ["j", "j"]
+                m.joint_state.position = np.array([0.1, 0.2])
+            if change.get("two_stamps"):
+                m.multi_dof_joint_state.header.stamp = m.multi_dof_joint_state.header.stamp.from_ns(stamp + 1)
+            return bytes(m.serialize())
+
+        def tail(node, n, /, **changes):
+            t = {"v": 1, "seq": n, "publish_ns": time.time_ns(), "source": "", "xblick_command": 1, "node": node,
+                 "deadline_ns": command_clock_ns() + 500_000_000, "count": n, "start": "0123456789abcdef",
+                 "zid": me}
+            t.update(changes)
+            return {k: v for k, v in t.items() if v is not None}
+
+        wall = time.time_ns()
+        rows = [  # (payload, object changes, gid: the announced one unless named, expected case)
+            (payload(5000), {}, None, "taken"), (payload(5000), {}, None, "stale"), (payload(4000), {}, None, "stale"),
+            (payload(wall - 5 * 10**9), {}, None, "age"), (b"\x00\x01\x00\x00garbage", {}, None, "payload"),
+            (payload(6000, no_frame=True), {}, None, "payload"), (payload(6001, twice=True), {}, None, "payload"),
+            (payload(6002, two_stamps=True), {}, None, "payload"), (payload(7000), {}, None, "taken"),
+            (payload(7001), "plain", None, "plain"), (payload(7002), "no_command", None, "no_command"),
+            (payload(7003), {"count": None}, None, "malformed"), (payload(7004), {"node": "0123abcd"}, None,
+                                                                   "not_target"),
+            (payload(7005), {}, bytes(range(16)), "unknown_publisher"),
+            (payload(7006), {"deadline_ns": command_clock_ns() - 1}, None, "expired"),
+            (payload(7007), {"deadline_ns": command_clock_ns() + 5 * 10**9}, None, "ahead"),
+            (payload(7008), {"count": 2}, None, "count"), (payload(8000), {}, None, "taken")]
+        key = ros.data_key(ros.of(a).domain, COMMAND_TOPIC, RobotState.TYPE, ros.hash_of(RobotState.TYPE))
+        cpp_cases, py_cases = [], []
+        for n, (data, changes, gid, expected) in enumerate(rows, start=1):
+            gid = announced.gid if gid is None else gid
+            for node in (cpp_zid, py_zid):
+                if changes == "plain":
+                    t = b""
+                elif changes == "no_command":
+                    t = {"v": 1}
+                else:
+                    changes_now = dict(changes)
+                    if "deadline_ns" in changes_now:  # made now, as the sample goes
+                        changes_now["deadline_ns"] = (command_clock_ns() - 1 if expected == "expired"
+                                                      else command_clock_ns() + 5 * 10**9)
+                    t = tail(node, n, **changes_now)
+                with lock:
+                    before = len(py_results)
+                ros._raw(a).put(key, data, attachment=ros.encode_attachment(1, time.time_ns(), gid, t))
+                # both readers get every sample: each gives one result, the one it is not meant for not_target (or
+                # a case checked before the target, the same in both)
+                (line,) = lines_until(proc, lambda lines: len(lines) == 1)
+                end = time.monotonic() + 5
+                while len(py_results) == before and time.monotonic() < end:
+                    time.sleep(0.01)
+                time.sleep(0.05)
+                with lock:
+                    py = _case_of(py_results[-1]) if len(py_results) == before + 1 else f"{len(py_results) - before}"
+                mine, other = (_case_of(line), py) if node == cpp_zid else (py, _case_of(line))
+                (cpp_cases if node == cpp_zid else py_cases).append(mine)
+                assert other in ("not_target", mine), (n, node == cpp_zid, mine, other)
+        expected = [row[3] for row in rows]
+        assert py_cases == expected, list(zip(expected, py_cases))
+        assert cpp_cases == expected, list(zip(expected, cpp_cases))
+        reader.check()
+        announced.close()
+    finally:
+        reader.close()
+        b.close()
+        a.close()
+        proc.terminate()
+        proc.wait(10)
+
+
+def test_both_command_readers_keep_the_newest_commands_when_full():
+    """B7 and m2: a controller that takes its commands too slowly (C++: every 1.5 s, Python: a callback that waits)
+    and a burst of 100. Both keep the newest 64 waiting (the default depth) and refuse the older ones that find the
+    queue full as ``overrun``; the C++ reader destroyed with commands waiting refuses them as ``closed`` with one
+    line. Before the fix C++ took the oldest 64 and refused the newest 36 (``full``), Python took all 100."""
+    import threading
+    from xblick.controller import CommandPublisher, CommandSubscriber
+    stamps = [20_000 + i for i in range(100)]
+    port = free_port()
+    proc, cpp_zid = command_reader(port, seconds=30, extra=("--take-every-ms", "400"))
+    session = open_session(connect=[f"127.0.0.1:{port}"])
+    try:
+        commands = CommandPublisher(session, "robot", "arms", "base_link", lead=1.0, node=cpp_zid)
+        assert commands.ready(10.0), commands.status()
+        commands.send(joints={"j": 0.1}, stamp_ns=19_999)  # its take: the burst goes out right after one
+        assert lines_until(proc, lambda got: len(got) == 1)[0].get("stamp_ns") == 19_999
+        for stamp in stamps:
+            commands.send(joints={"j": 0.1}, stamp_ns=stamp)
+        lines = lines_until(proc, lambda got: sum("taken" in x for x in got) == 64, timeout=10)
+        taken = [x["stamp_ns"] for x in lines if "taken" in x]
+        overrun = [x for x in lines if "(overrun, publisher" in x.get("refused", "")]
+        assert taken == stamps[-64:] and len(overrun) == 36, (taken[:3], len(overrun), lines[:3])
+        commands.close()
+    finally:
+        session.close()
+        proc.terminate()
+        proc.wait(10)
+    # destroyed with commands waiting: refused as closed, one line (stderr), not told to on_refused (stdout)
+    port = free_port()
+    proc, cpp_zid = command_reader(port, seconds=4, extra=("--take-every-ms", "100000"), stderr=subprocess.PIPE)
+    session = open_session(connect=[f"127.0.0.1:{port}"])
+    try:
+        commands = CommandPublisher(session, "robot", "arms", "base_link", lead=1.0, node=cpp_zid)
+        assert commands.ready(3.0), commands.status()
+        for stamp in range(30_000, 30_005):
+            assert commands.send(joints={"j": 0.1}, stamp_ns=stamp) is not None
+        out, err = proc.communicate(timeout=30)
+        assert "destroyed with 5 command(s) waiting: refused (closed)" in err, err
+        assert "closed" not in out and "taken" not in out, out
+        commands.close()
+    finally:
+        session.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(10)
+
+    port = free_port()
+    a = open_session(listen=[f"127.0.0.1:{port}"])
+    b = open_session(connect=[f"127.0.0.1:{port}"])
+    got, refusals, gate, entered = [], [], threading.Event(), threading.Event()
+
+    def slow(command):
+        entered.set()
+        gate.wait(10)
+        got.append(command.stamp_ns)
+
+    reader = CommandSubscriber(b, "robot", "arms", slow, on_refused=refusals.append)
+    status = StatusBeat(b)
+    try:
+        commands = CommandPublisher(a, "robot", "arms", "base_link", lead=1.0)
+        assert commands.ready(10.0), commands.status()
+        commands.send(joints={"j": 0.1}, stamp_ns=19_999)
+        end = time.monotonic() + 5
+        while not entered.is_set() and time.monotonic() < end:
+            time.sleep(0.01)
+        for stamp in stamps:
+            commands.send(joints={"j": 0.1}, stamp_ns=stamp)
+        end = time.monotonic() + 5
+        while reader._waiting < 64 or commands.status()["sent"] < 101:
+            assert time.monotonic() < end, (reader._waiting, commands.status())
+            time.sleep(0.01)
+        time.sleep(0.2)
+        gate.set()
+        end = time.monotonic() + 10
+        while len(got) < 65 and time.monotonic() < end:
+            time.sleep(0.01)
+        assert got == [19_999] + stamps[-64:], got[:3]
+        assert len(refusals) == 36 and all("(overrun, publisher" in r for r in refusals), refusals[:2]
+        commands.close()
+    finally:
+        reader.close()
+        status.close()
+        b.close()
+        a.close()
 
 
 def test_a_stopped_reader_is_seen_by_the_sender_across_languages():
@@ -999,8 +1201,7 @@ def test_a_stopped_reader_is_seen_by_the_sender_across_languages():
         for k in range(3):
             commands.send(joints={"j": 0.1 * (k + 1)})
             time.sleep(0.02)
-        refused = lines_until(proc, lambda got: len(got) == 3)
-        assert all("(stopped," in line.get("refused", "") for line in refused), refused
+        # refused as stopped: counted and in the status (below), not told to on_refused (as Python's reader)
         end = time.monotonic() + 5
         while "stopped" not in commands.status()["refused_by_reader"] and time.monotonic() < end:
             time.sleep(0.02)

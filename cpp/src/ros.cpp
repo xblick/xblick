@@ -12,6 +12,7 @@
 #include <cstring>
 #include <random>
 #include <regex>
+#include <shared_mutex>
 
 #include "xblick/camera.hpp"
 #include "xblick/msg.hpp"
@@ -2195,6 +2196,7 @@ namespace xblick::ros
         std::string zid;
         std::atomic<std::int64_t> max_ahead{kTopicCommandMaxAheadNs};
         std::function<void(const std::string&)> on_refused;
+        std::function<void(const Gid&)> on_gone;  // on_publisher_gone's listener
         // per publisher gid its chains (start, the last count taken), the least recently taken first, at most
         // kMaxStarts; its refusals (count, last case, when: the order of the last refusals); all go with its token
         std::map<Gid, std::vector<std::pair<std::string, std::int64_t>>> counts;
@@ -2457,36 +2459,46 @@ namespace xblick::ros
         void on_publisher(const zenoh::Sample& sample)
         {
             const std::string key(sample.get_keyexpr().as_string_view());
-            std::lock_guard lock(mutex);
             if (sample.get_kind() != Z_SAMPLE_KIND_PUT)
             {
-                const auto it = announced_keys.find(key);
-                if (it == announced_keys.end())
+                std::function<void(const Gid&)> listener;
+                Gid g{};
                 {
-                    return;
-                }
-                const Gid g = it->second;
-                announced_keys.erase(it);
-                for (const auto& [k, other] : announced_keys)
-                {
-                    if (other == g)
+                    std::lock_guard lock(mutex);
+                    const auto it = announced_keys.find(key);
+                    if (it == announced_keys.end())
                     {
-                        return;  // another token of the same gid stays
+                        return;
                     }
+                    g = it->second;
+                    announced_keys.erase(it);
+                    for (const auto& [k, other] : announced_keys)
+                    {
+                        if (other == g)
+                        {
+                            return;  // another token of the same gid stays
+                        }
+                    }
+                    announced.erase(g);
+                    counts.erase(g);
+                    refusals.erase(g);
+                    for (auto said = said_case.begin(); said != said_case.end();)
+                    {
+                        said = said->second == g ? said_case.erase(said) : std::next(said);
+                    }
+                    for (std::set<Gid>* said_of : {&said_hash, &said_tail, &said_refused, &said_refused_hash})
+                    {
+                        said_of->erase(g);
+                    }
+                    listener = on_gone;
                 }
-                announced.erase(g);
-                counts.erase(g);
-                refusals.erase(g);
-                for (auto said = said_case.begin(); said != said_case.end();)
+                if (listener)
                 {
-                    said = said->second == g ? said_case.erase(said) : std::next(said);
-                }
-                for (std::set<Gid>* said_of : {&said_hash, &said_tail, &said_refused, &said_refused_hash})
-                {
-                    said_of->erase(g);
+                    listener(g);  // outside the lock: it may take its owner's
                 }
                 return;
             }
+            std::lock_guard lock(mutex);
             try
             {
                 const Token t = Token::parse(key);
@@ -2829,6 +2841,12 @@ namespace xblick::ros
     {
         std::lock_guard lock(state_->mutex);
         state_->count_refusal(gid, kase);
+    }
+
+    void Subscriber::on_publisher_gone(std::function<void(const Gid&)> listener)
+    {
+        std::lock_guard lock(state_->mutex);
+        state_->on_gone = std::move(listener);
     }
 
     void Subscriber::stop_commands(const std::string& why)
@@ -3532,27 +3550,122 @@ namespace xblick::ros
 
     // ------------------------------------------------------------------ the reading side of a command topic
 
+    namespace
+    {
+        // Why a decoded command is no command, as Python's controller.command_of and CommandSubscriber say; empty
+        // when it is one.
+        std::string payload_problem(const ros2_cdr::RobotState& m)
+        {
+            const auto& j = m.joint_state;
+            const auto& d = m.multi_dof_joint_state;
+            if (not(j.header.stamp == d.header.stamp))
+            {
+                return "joint_state stamped " + std::to_string(j.header.stamp.to_ns()) + ", multi_dof_joint_state " +
+                       std::to_string(d.header.stamp.to_ns()) + " (one command, one stamp)";
+            }
+            if (j.position.size() != j.name.size())
+            {
+                return "joint_state needs a position per joint";
+            }
+            for (const auto* names : {&j.name, &d.joint_names})
+            {
+                std::set<std::string> seen;
+                for (const std::string& n : *names)
+                {
+                    if (not seen.insert(n).second)
+                    {
+                        return std::string("a ") + (names == &j.name ? "joint" : "frame") + " twice (" + n + ")";
+                    }
+                }
+            }
+            if (d.transforms.size() != d.joint_names.size())
+            {
+                return "multi_dof_joint_state needs a transform per frame";
+            }
+            if (not d.joint_names.empty() and d.header.frame_id.empty())
+            {
+                return "poses without their frame (multi_dof_joint_state.header.frame_id)";
+            }
+            return {};
+        }
+    }  // namespace
+
     struct CommandReader::State
     {
         std::string topic, zid;
         std::size_t depth = kCommandQueueDepth;
+        std::int64_t max_age_ns = kMaxCommandAge.count();
         mutable std::mutex mutex;
         std::deque<Command> queue;
+        std::map<Gid, std::int64_t> last_ns;  // publisher gid -> the stamp of its last command taken (with its token)
         std::exception_ptr error;  // what stopped it
-        std::atomic<std::uint64_t> refused{0};  // refused here (full, late, stopped); the subscriber counts its own
+        bool closed = false;       // the reader was destroyed
+        std::atomic<std::uint64_t> refused{0};  // refused here (payload, overrun, late, stopped); the subscriber's own
+        std::atomic<std::uint64_t> on_refused_errors{0};
         std::function<void(const std::string&)> on_refused;
+        // the subscriber, null from the start of the destructor on: a refusal in Zenoh's thread looks at it under
+        // the shared lock, and the destructor clears it under the exclusive one before it frees the subscriber (m1)
+        std::shared_mutex subscriber_mutex;
         Subscriber* subscriber = nullptr;
         std::set<std::pair<std::string, Gid>> said;
+        std::mutex executor_mutex;  // one execute() at a time (m2)
+        std::atomic<std::thread::id> executor{};
+
+        // The on_refused callback with `reason`; its exception is caught, counted and said once (it never stops the
+        // reader). Not after the destructor began, nor once stopped (as Python's: stopped ones are only counted).
+        void tell(const std::string& reason)
+        {
+            std::function<void(const std::string&)> callback;
+            {
+                std::lock_guard lock(mutex);
+                if (closed or error)
+                {
+                    return;
+                }
+                callback = on_refused;
+            }
+            if (not callback)
+            {
+                return;
+            }
+            try
+            {
+                callback(reason);
+            }
+            catch (const std::exception& e)
+            {
+                if (on_refused_errors.fetch_add(1) == 0)
+                {
+                    say(topic + ": its on_refused callback threw: " + e.what() + "; the reader goes on, later "
+                                "exceptions of on_refused are counted without a line (on_refused_errors)");
+                }
+            }
+            catch (...)
+            {
+                if (on_refused_errors.fetch_add(1) == 0)
+                {
+                    say(topic + ": its on_refused callback threw; the reader goes on, later exceptions of "
+                                "on_refused are counted without a line (on_refused_errors)");
+                }
+            }
+        }
+
+        void note(const Gid& gid, const std::string& kase)
+        {
+            std::shared_lock lock(subscriber_mutex);
+            if (subscriber != nullptr)
+            {
+                subscriber->note_refused(gid, kase);
+            }
+        }
 
         void refuse(const Gid& gid, const std::string& kase, const std::string& reason)
         {
             ++refused;
-            subscriber->note_refused(gid, kase);
-            std::function<void(const std::string&)> callback;
+            note(gid, kase);
             bool say_it = false;
             {
                 std::lock_guard lock(mutex);
-                callback = on_refused;
                 say_it = said.size() < kMaxSaid and said.insert({kase, gid}).second;
             }
             std::string hex;
@@ -3566,53 +3679,141 @@ namespace xblick::ros
                 say(topic + ": a command of publisher " + hex + " refused (" + kase + "): " + reason +
                     "; its later ones of this case are refused without a line");
             }
-            if (callback)
-            {
-                callback(topic + ": a command refused (" + kase + ", publisher " + hex.substr(0, 8) + "): " + reason);
-            }
+            tell(topic + ": a command refused (" + kase + ", publisher " + hex.substr(0, 8) + "): " + reason);
         }
 
+        // Why a wall-clock stamp is too old or from the future, empty when it is not (or not on the wall clock).
+        std::string age_of(std::int64_t stamp_ns) const
+        {
+            if (stamp_ns <= kWallClockNs)
+            {
+                return {};
+            }
+            const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count();
+            const double off = static_cast<double>(now - stamp_ns) * 1e-9;
+            if (std::abs(off) * 1e9 <= static_cast<double>(max_age_ns))
+            {
+                return {};
+            }
+            char text[64];
+            std::snprintf(text, sizeof text, "%+.3f", off);
+            return std::string("stamped ") + text + " s from now (more than " +
+                   std::to_string(static_cast<double>(max_age_ns) * 1e-9) +
+                   " s: too old, or the clocks of client and controller disagree)";
+        }
+
+        // A sample that passed the Subscriber's checks (spec 9.10.4): the payload's checks, then the queue.
         void arrived(std::vector<std::uint8_t>&& payload, const Received& received)
         {
-            std::string kase;
+            const Gid& gid = received.attachment.gid;
+            Command command;
+            std::string kase, reason;
+            try
+            {
+                command.message = ros2_cdr::RobotState::deserialize(payload);
+                reason = payload_problem(command.message);
+            }
+            catch (const std::exception& e)  // any payload that does not decode is refused, the reader goes on
+            {
+                reason = e.what();
+            }
+            if (not reason.empty())
+            {
+                kase = std::string(kTopicPayload);
+            }
+            else
+            {
+                command.stamp_ns = command.message.joint_state.header.stamp.to_ns();
+            }
+            std::optional<Command> dropped;
             {
                 std::lock_guard lock(mutex);
+                if (closed)
+                {
+                    ++refused;  // destroyed: counted, nothing queued, no callback
+                    return;
+                }
                 if (error)
                 {
                     kase = std::string(kTopicStopped);
+                    reason = "this reader takes no more commands";
                 }
-                else if (queue.size() >= depth)
+                else if (kase.empty())
                 {
-                    kase = std::string(kTopicFull);
+                    reason = age_of(command.stamp_ns);
+                    if (not reason.empty())
+                    {
+                        kase = std::string(kTopicAge);
+                    }
+                    else if (const auto it = last_ns.find(gid); it != last_ns.end() and command.stamp_ns <= it->second)
+                    {
+                        kase = std::string(kTopicStale);
+                        reason = "stamp " + std::to_string(command.stamp_ns) + " is not newer than the last one "
+                                 "taken from its publisher, " + std::to_string(it->second);
+                    }
+                    else
+                    {
+                        last_ns[gid] = command.stamp_ns;
+                    }
                 }
-                else
+                if (kase.empty())
                 {
-                    queue.push_back(Command{std::move(payload), received});
-                    return;
+                    if (queue.size() >= depth)  // the oldest goes, the newest stays
+                    {
+                        dropped = std::move(queue.front());
+                        queue.pop_front();
+                    }
+                    command.payload = std::move(payload);
+                    command.received = received;
+                    queue.push_back(std::move(command));
                 }
             }
-            refuse(received.attachment.gid, kase,
-                   kase == kTopicFull ? std::to_string(depth) + " commands wait to be taken (the application takes "
-                                                                "them too slowly)"
-                                      : "this reader takes no more commands");
+            if (dropped)
+            {
+                refuse(dropped->received.attachment.gid, std::string(kTopicOverrun),
+                       std::to_string(depth) + " commands waited to be taken (the application takes them too "
+                                               "slowly): the oldest is dropped, the newest kept");
+            }
+            if (not kase.empty())
+            {
+                refuse(gid, kase, reason);
+            }
+        }
+
+        void forget(const Gid& gid)
+        {
+            std::lock_guard lock(mutex);
+            last_ns.erase(gid);
         }
     };
 
     CommandReader::CommandReader(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
-                                 const std::string& type_name, std::size_t depth)
+                                 const std::string& type_name, std::size_t depth, std::chrono::nanoseconds max_age)
         : state_(std::make_shared<State>())
     {
         if (not commanding(topic))
         {
             throw RosError(topic + ": no command topic (a name with a part \"command\", rule 12.8)");
         }
+        if (type_name != protocol::kRobotStateType.name)
+        {
+            throw RosError(topic + ": a command reader takes " + std::string(protocol::kRobotStateType.name) +
+                           " (its payload's checks are that type's), not " + type_name);
+        }
         if (depth == 0)
         {
             throw RosError(topic + ": a command reader's queue holds at least one command");
         }
+        if (max_age.count() <= 0)
+        {
+            throw RosError(topic + ": a command's max_age is above 0");
+        }
         state_->topic = topic;
         state_->zid = session.get_zid().to_string();
         state_->depth = depth;
+        state_->max_age_ns = max_age.count();
         std::weak_ptr<State> weak = state_;
         subscriber_ = std::make_unique<Subscriber>(session, ros, node, topic, type_name,
                                                    [weak](std::vector<std::uint8_t>&& payload, const Received& r) {
@@ -3621,12 +3822,46 @@ namespace xblick::ros
                                                            state->arrived(std::move(payload), r);
                                                        }
                                                    });
-        state_->subscriber = subscriber_.get();
+        {
+            std::unique_lock lock(state_->subscriber_mutex);
+            state_->subscriber = subscriber_.get();
+        }
+        subscriber_->on_publisher_gone([weak](const Gid& gid) {
+            if (const auto state = weak.lock())
+            {
+                state->forget(gid);
+            }
+        });
+        subscriber_->on_refused([weak](const std::string& reason) {  // the Subscriber's refusals, through tell()
+            if (const auto state = weak.lock())
+            {
+                state->tell(reason);
+            }
+        });
     }
 
     CommandReader::~CommandReader()
     {
-        subscriber_.reset();  // no callback after this
+        {
+            std::unique_lock lock(state_->subscriber_mutex);  // waits for a refusal that looks at the subscriber
+            state_->subscriber = nullptr;
+        }
+        {
+            std::lock_guard lock(state_->mutex);
+            state_->closed = true;  // no callback and nothing queued from now on
+        }
+        subscriber_.reset();  // undeclared; a callback still running sees the state closed
+        std::deque<Command> left;
+        {
+            std::lock_guard lock(state_->mutex);
+            left.swap(state_->queue);
+        }
+        if (not left.empty())
+        {
+            state_->refused += left.size();
+            say(state_->topic + ": destroyed with " + std::to_string(left.size()) + " command(s) waiting: refused (" +
+                std::string(kTopicClosed) + "), not run");
+        }
     }
 
     std::optional<Command> CommandReader::take()
@@ -3643,10 +3878,17 @@ namespace xblick::ros
                 command = std::move(state_->queue.front());
                 state_->queue.pop_front();
             }
-            // right before the effect (spec 9.10.5)
+            const Gid& gid = command.received.attachment.gid;
+            // right before the effect (spec 9.10.5), as Python's CommandSubscriber before its callback
             if (const auto late = command_late(command.received, subscriber_->max_ahead_ns()))
             {
-                state_->refuse(command.received.attachment.gid, late->schema, late->reason + " (when taken)");
+                state_->refuse(gid, std::string(kTopicLate), "(" + late->schema + ") right before its effect: " +
+                                                                  late->reason);
+                continue;
+            }
+            if (const std::string age = state_->age_of(command.stamp_ns); not age.empty())
+            {
+                state_->refuse(gid, std::string(kTopicAge), age);
                 continue;
             }
             return command;
@@ -3655,6 +3897,17 @@ namespace xblick::ros
 
     bool CommandReader::execute(const std::function<void(const Command&)>& run)
     {
+        if (state_->executor.load() == std::this_thread::get_id())
+        {
+            throw RosError(state_->topic + ": execute() called inside its own run (one command at a time)");
+        }
+        std::lock_guard executing(state_->executor_mutex);  // a second thread waits: one command after the other
+        state_->executor.store(std::this_thread::get_id());
+        struct Done
+        {
+            State& state;
+            ~Done() { state.executor.store(std::thread::id{}); }
+        } done{*state_};
         std::optional<Command> command = take();
         if (not command)
         {
@@ -3695,7 +3948,7 @@ namespace xblick::ros
             left.swap(state_->queue);
         }
         subscriber_->stop_commands(why);
-        for (const Command& c : left)
+        for (const Command& c : left)  // counted and in the publisher's refusals; not told (as Python's)
         {
             state_->refuse(c.received.attachment.gid, std::string(kTopicStopped), "this reader takes no more commands");
         }
@@ -3731,11 +3984,13 @@ namespace xblick::ros
 
     void CommandReader::on_refused(std::function<void(const std::string&)> callback)
     {
-        {
-            std::lock_guard lock(state_->mutex);
-            state_->on_refused = callback;
-        }
-        subscriber_->on_refused(std::move(callback));
+        std::lock_guard lock(state_->mutex);
+        state_->on_refused = std::move(callback);
+    }
+
+    std::uint64_t CommandReader::on_refused_errors() const
+    {
+        return state_->on_refused_errors.load();
     }
 
     std::vector<std::pair<std::string, std::string>> CommandReader::status_values() const
