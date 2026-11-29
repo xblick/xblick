@@ -157,10 +157,13 @@ its metadata. `play` publishes the channel on the topic of 0.6, with the source 
 A channel whose key is no ROS name is not played, and `play` writes one line for it. A recording of 0.6 names each typed channel by its topic, as `ros2 bag record` does.
 
 `xblick play` plays every channel of a recording, of 0.5, of 0.6 or a bag of another program, except its command
-channels: a name with a part `command`, or a type of commands such as `geometry_msgs/msg/Twist`. On a terminal it
-lists them and asks whether to play them too. Without a terminal it leaves them out with one line, and `--commands`
-plays them. A `--key` that names a command channel plays it, as in 0.5, so a script that played commands with such a
-pattern needs no change.
+channels: every channel that is not camera or sensor data, such as a type of another program, ros2_control's
+commands or a controller's status. On a terminal it lists them and asks whether to play them too. Without a terminal
+it leaves them out with one line, and `--commands` plays them. A `--key` that names a command channel plays it, as in
+0.5, so a script that played commands with such a pattern needs no change, unless it loops: `--loop` plays command
+channels only with `--commands`. A script that played a type of another program without `--commands` names it with
+`--key` or gives `--commands`. A controller's commands go out with a new command object for the live controller
+([recording guide](recording.md#playback)).
 
 ## A node author
 

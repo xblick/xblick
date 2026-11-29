@@ -205,10 +205,10 @@ def test_a_channel_without_known_stamps_is_not_looped(sessions, tmp_path):  # no
         for k in range(2):
             writer.add_message(channel, log_time=k * 1000, data=b"\0\1\0\0\0\0\0\0", publish_time=k * 1000)
         writer.finish()
-    a, _ = sessions
+    a, _ = sessions  # a type of another program is no camera or sensor data: it plays when asked (commands)
     with pytest.raises(ValueError, match="cannot be looped"):
-        recording.Player(a, [path], loop=True)
-    recording.Player(a, [path]).close()
+        recording.Player(a, [path], loop=True, commands=True)
+    recording.Player(a, [path], commands=True).close()
 
 
 def test_compressed_frames_pass_as_recorded(sessions):  # noqa: F811
@@ -772,21 +772,24 @@ def test_a_schema_gives_the_hash_of_ros(own_types):
 
 def test_a_rosbag2_plays_every_channel_but_its_commands_unless_asked(sessions, tmp_path, caplog, own_types):  # noqa
     """Spec 15.1.2: of a recording of another program every channel plays, as ros2 bag play plays it, a type that
-    xblick lacks too (its hash from the schema); a command channel (by type, /cmd_vel, or by name, a part command)
-    only with ``commands`` or a pattern of keys that asks for it, and one line lists those left out."""
+    xblick lacks too (its hash from the schema); a command channel (every channel that is no camera or sensor data:
+    by type, /cmd_vel, by name, a part command, and a type of another program, /order) only with ``commands`` or a
+    pattern of keys that asks for it, and one line lists those left out."""
     a, b = sessions
     path = tmp_path / "foreign.mcap"
     write_foreign_bag(path)
-    assert recording.command_channels([path]) == ["cmd_vel", "r/command/joints"]
+    assert recording.command_channels([path]) == ["cmd_vel", "order", "r/command/joints"]
     assert recording.command_channels([path], ["r/command/*"]) == []  # asked for by the pattern
-    assert recording.command_channels([path], ["order"]) == []  # not selected
+    assert recording.command_channels([path], ["clock"]) == []  # not selected
     with caplog.at_level("WARNING", logger="xblick"):
         player = recording.Player(a, [path])
     try:
-        assert player._wanted("clock") and player._wanted("order")
+        assert player._wanted("clock") and not player._wanted("order")
         assert not player._wanted("cmd_vel") and not player._wanted("r/command/joints")
         said = [r.getMessage() for r in caplog.records if "command channels not played" in r.getMessage()]
-        assert len(said) == 1 and "cmd_vel, r/command/joints" in said[0] and "--commands" in said[0], said
+        assert len(said) == 1 and "cmd_vel, order, r/command/joints" in said[0] and "--commands" in said[0], said
+        player.close()
+        player = recording.Player(a, [path], keys=["order", "clock"])  # the exact key: /order plays
         got = []
         reader = b.ros.node.subscriber("/order", "test_msgs/msg/Order", lambda payload, sample: got.append(payload))
         time.sleep(0.5)
@@ -884,6 +887,346 @@ def test_a_put_of_a_play_with_command_keys_is_refused(sessions, tmp_path):  # no
         assert "only as a checked command" not in json.dumps(reply), reply
     finally:
         recorder.close()
+
+
+POSE_STAMPED = ("std_msgs/Header header\ngeometry_msgs/Pose pose\n" + "=" * 80 + "\nMSG: std_msgs/Header\n"
+                "builtin_interfaces/Time stamp\nstring frame_id\n" + "=" * 80 + "\nMSG: builtin_interfaces/Time\n"
+                "int32 sec\nuint32 nanosec\n" + "=" * 80 + "\nMSG: geometry_msgs/Pose\ngeometry_msgs/Point position\n"
+                "geometry_msgs/Quaternion orientation\n" + "=" * 80 + "\nMSG: geometry_msgs/Point\nfloat64 x\n"
+                "float64 y\nfloat64 z\n" + "=" * 80 + "\nMSG: geometry_msgs/Quaternion\nfloat64 x\nfloat64 y\n"
+                "float64 z\nfloat64 w\n")
+
+
+def write_bag(path, channels, messages=3):
+    """A rosbag2 (library rosbag2) with ``channels``: {topic: (type, ros2msg text, payload)}, 10 Hz from 1 s."""
+    mcap = recording.import_mcap()
+    with open(path, "wb") as stream:
+        writer = mcap.writer.Writer(stream)
+        writer.start(profile="ros2", library="rosbag2")
+        ids = {}
+        for type_name, text, _ in channels.values():
+            if type_name not in ids:
+                ids[type_name] = writer.register_schema(type_name, "ros2msg", text.encode())
+        registered = {t: writer.register_channel(t, "cdr", ids[n]) for t, (n, _, _) in channels.items()}
+        for i in range(messages):
+            ns = 10**9 + i * 10**8
+            for topic, channel in registered.items():
+                writer.add_message(channel, log_time=ns, publish_time=ns, data=channels[topic][2])
+        writer.finish()
+
+
+def robot_moving_bag(path):
+    """The review's five channels that can move a robot, none with a part ``command`` nor a known command type, a
+    custom type and an action's topic."""
+    from xblick.msg import Float64MultiArray, JointState
+    array = bytes(Float64MultiArray(data=[0.1, 0.2]).serialize())
+    channels = {
+        "/forward_position_controller/commands": ("std_msgs/msg/Float64MultiArray",
+                                                  MSGDEFS["std_msgs/msg/Float64MultiArray"], array),
+        "/forward_velocity_controller/commands": ("std_msgs/msg/Float64MultiArray",
+                                                  MSGDEFS["std_msgs/msg/Float64MultiArray"], array),
+        "/joint_command": ("sensor_msgs/msg/JointState", MSGDEFS["sensor_msgs/msg/JointState"],
+                           bytes(JointState(name=["j"], position=[0.1]).serialize())),
+        "/goal_pose": ("geometry_msgs/msg/PoseStamped", POSE_STAMPED, b"\x00\x01\x00\x00" + bytes(64)),
+        "/robot/controller/arms/cmd": ("my_msgs/msg/ArmTarget", "float64[] targets\n", b"\x00\x01\x00\x00" + bytes(4)),
+        "/fibonacci/_action/feedback": ("example_interfaces/action/Fibonacci_FeedbackMessage",
+                                        "int32[] sequence\n", b"\x00\x01\x00\x00" + bytes(4)),
+    }
+    write_bag(path, channels)
+    return sorted(t.lstrip("/") for t in channels)
+
+
+def camera_only_bag(path):
+    """A bag of camera and sensor data only: an image stream, /tf, /tf_static, a clock, joint_states, an IMU and
+    diagnostics."""
+    from xblick.msg import Clock, DiagnosticArray, Imu, JointState
+    image = Image(Header(Time.from_ns(1), "cam"), 4, 4, "rgb8", 0, 12, np.zeros(48, np.uint8))
+    tf = bytes(TFMessage([transform("base", "cam", 0.1)]).serialize())
+    channels = {
+        "/cam/image_raw": ("sensor_msgs/msg/Image", MSGDEFS["sensor_msgs/msg/Image"], bytes(image.serialize())),
+        "/tf": ("tf2_msgs/msg/TFMessage", MSGDEFS["tf2_msgs/msg/TFMessage"], tf),
+        "/tf_static": ("tf2_msgs/msg/TFMessage", MSGDEFS["tf2_msgs/msg/TFMessage"], tf),
+        "/clock": ("rosgraph_msgs/msg/Clock", MSGDEFS["rosgraph_msgs/msg/Clock"],
+                   bytes(Clock(Time.from_ns(1)).serialize())),
+        "/robot/joint_states": ("sensor_msgs/msg/JointState", MSGDEFS["sensor_msgs/msg/JointState"],
+                                bytes(JointState(name=["j"], position=[0.1]).serialize())),
+        "/robot/imu": ("sensor_msgs/msg/Imu", MSGDEFS["sensor_msgs/msg/Imu"], bytes(Imu().serialize())),
+        "/diagnostics": ("diagnostic_msgs/msg/DiagnosticArray", MSGDEFS["diagnostic_msgs/msg/DiagnosticArray"],
+                         bytes(DiagnosticArray().serialize())),
+    }
+    write_bag(path, channels)
+
+
+def test_every_channel_that_is_not_sensor_data_is_a_command_channel(sessions, tmp_path, own_types):  # noqa: F811
+    """Spec 15.1.2, an allow-list: ros2_control's commands (Float64MultiArray), Isaac Sim's /joint_command
+    (JointState not on joint_states), nav2's /goal_pose, a custom type and an action's topic are command channels,
+    left out unless asked, though no name part is ``command`` and no type a known command type."""
+    a, _ = sessions
+    path = tmp_path / "moving.mcap"
+    names = robot_moving_bag(path)
+    assert recording.command_channels([path]) == names
+    player = recording.Player(a, [path])
+    try:
+        assert not any(player._wanted(n) for n in names)
+        assert player._commands_left_out == set(names)
+        player.commands = True
+        assert all(player._wanted(n) for n in names)
+        player.commands, player.keys = False, ["goal_pose"]  # an exact key is the confirmation
+        assert player._wanted("goal_pose") and not player._wanted("joint_command")
+    finally:
+        player.close()
+    for name, type_name in [("robot/joint_states", "sensor_msgs/msg/JointState"), ("tf", "tf2_msgs/msg/TFMessage"),
+                            ("c/image_raw", "sensor_msgs/msg/Image"), ("diagnostics",
+                                                                        "diagnostic_msgs/msg/DiagnosticArray")]:
+        assert not recording.is_command_channel(name, type_name), name
+    for name, type_name in [("robot/command/joints", "sensor_msgs/msg/JointState"),  # a part command
+                            ("robot/target/tf", "tf2_msgs/msg/TFMessage"), ("cmd_vel", "geometry_msgs/msg/Twist"),
+                            ("x/_service_event", "rcl_interfaces/srv/SetParameters_Event"), ("y", None),
+                            ("c/command/image_raw", "sensor_msgs/msg/Image")]:
+        assert recording.is_command_channel(name, type_name), name
+
+
+def test_a_camera_only_bag_plays_without_a_question(tmp_path):
+    """A bag of camera and sensor data only: xblick play on a terminal asks nothing and plays it."""
+    path = tmp_path / "camera.mcap"
+    camera_only_bag(path)
+    assert recording.command_channels([path]) == []
+    out, _ = _play_cli(path, free_port(), answer=b"y\n")
+    assert "play them too?" not in out and "not played" not in out, out
+
+
+COMMANDED = "robot/controller/arms/command"
+
+
+def record_commands(path, count=10, period=0.02):
+    """A recorded command stream of ours: a live CommandPublisher's ``count`` commands (stamps 1000 + i, a
+    simulation's time, so that the reader's wall-clock age check plays no role) to a live CommandSubscriber, with
+    the controller's status (its clock in ``zid`` and ``clock_ns``), recorded by the record node. The stamps."""
+    from test_controller import Clock, ready
+    from xblick.controller import CommandPublisher, CommandSubscriber
+    port = free_port()
+    a = open_session(listen=[f"127.0.0.1:{port}"])
+    b = open_session(connect=[f"127.0.0.1:{port}"])
+    got = []
+    reader = CommandSubscriber(b, "robot", "arms", got.append)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", "base_link"))
+    with recording.Recording(a, path, ["robot/controller/arms/*"], blocking=False, log_time="receive"):
+        time.sleep(0.3)
+        stamps = []
+        for i in range(count):
+            stamps.append(commands.send(joints={"j": 0.1 * i}, stamp_ns=1_000 + i))
+            time.sleep(period)
+        wait_until(lambda: len(got) == count)
+        time.sleep(0.2)
+    for closable in (commands, clock, reader, b, a):
+        closable.close()
+    _, messages = read(path)
+    assert sum(k == COMMANDED for k, _ in messages) == count
+    assert any(k == "robot/controller/arms/status" and b"clock_ns" in m.data for k, m in messages)
+    return stamps
+
+
+def three_sessions():
+    port = free_port()
+    a = open_session(listen=[f"127.0.0.1:{port}"])
+    return a, open_session(connect=[f"127.0.0.1:{port}"]), open_session(connect=[f"127.0.0.1:{port}"])
+
+
+def test_a_recorded_command_stream_plays_through_a_command_sender(tmp_path, caplog):
+    """Spec 15.1.2: a confirmed command channel /<X>/command goes out through a command sender. Each recorded command
+    reaches a new CommandSubscriber once, in order, at the recorded pace, with a fresh command object: the player's
+    session, the reader as node, a deadline ahead on the reader's clock and the player's own count. The recording
+    is older than any deadline it saw (the file holds no command object, and the recorded statuses' clock is left
+    out), so the old deadlines play no role."""
+    from test_controller import Clock
+    from xblick.controller import CommandSubscriber
+    from xblick.msg import RobotState
+    from xblick.session import command_clock_ns
+    path = tmp_path / "commands.mcap"
+    stamps = record_commands(path)
+    time.sleep(1.2)  # every deadline of the recording (at most 1 s ahead) has passed
+    a, b, c = three_sessions()
+    got, arrived, objects = [], [], []
+    reader = CommandSubscriber(b, "robot", "arms",
+                               lambda cmd: (got.append(cmd.stamp_ns), arrived.append(time.monotonic())))
+    clock = Clock(b)
+    tap = b.ros.node.subscriber("/" + COMMANDED, RobotState.TYPE,
+                                lambda payload, sample: objects.append((sample.command, command_clock_ns())))
+    player = recording.Player(a, [path], commands=True)
+    try:
+        assert player.ready(5.0), player.status()
+        with caplog.at_level("WARNING", logger="xblick"):
+            player.run()
+        wait_until(lambda: len(got) == len(stamps) and len(objects) == len(stamps))
+        time.sleep(0.2)
+        assert got == stamps and reader.refused == 0  # once each, in order
+        assert arrived[-1] - arrived[0] >= 0.5 * 0.02 * (len(stamps) - 1)  # the recorded pace, not at once
+        assert [o["count"] for o, _ in objects] == list(range(1, len(stamps) + 1))
+        for command, at in objects:
+            assert command["zid"] == ros.of(a).zid and command["node"] == ros.of(b).zid
+            assert at < command["deadline_ns"] <= at + 10**9  # fresh: ahead on the reader's clock, within its limit
+        status = player.status()["commands"]["/" + COMMANDED]
+        assert status["sent"] == len(stamps) and status["unsent"] == 0, status
+        assert not [r for r in caplog.records if "not sent" in r.getMessage()]
+    finally:
+        player.close()
+        for closable in (tap, clock, reader, c, b, a):
+            closable.close()
+
+
+def test_a_command_channel_is_not_sent_without_confirmation(tmp_path):
+    """Without ``commands`` and without a key that names it, a recorded command channel is left out: the reader gets
+    nothing and the player has no sender."""
+    from test_controller import Clock
+    from xblick.controller import CommandSubscriber
+    path = tmp_path / "commands.mcap"
+    record_commands(path, count=3)
+    a, b, c = three_sessions()
+    got, refused = [], []
+    reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refused.append)
+    clock = Clock(b)
+    player = recording.Player(a, [path], keys=["robot/**"])
+    try:
+        assert COMMANDED not in player.topics and player.status()["commands"] == {}
+        player.run()
+        time.sleep(0.5)
+        assert got == [] and refused == []
+    finally:
+        player.close()
+        for closable in (clock, reader, c, b, a):
+            closable.close()
+
+
+def test_a_command_channel_with_two_readers_is_sent_only_to_the_named_one(tmp_path, caplog):
+    """Two command readers' clocks on the topic (a simulation and a robot): nothing is sent, and one line says why
+    and names both sessions; with ``command_node`` every command goes to that reader, and the other refuses them
+    (not_target)."""
+    from test_controller import Clock
+    from xblick.controller import CommandSubscriber
+    path = tmp_path / "commands.mcap"
+    stamps = record_commands(path, count=5)
+    a, b, c = three_sessions()
+    got_b, got_c, refused_c = [], [], []
+    reader_b = CommandSubscriber(b, "robot", "arms", lambda cmd: got_b.append(cmd.stamp_ns))
+    reader_c = CommandSubscriber(c, "robot", "arms", lambda cmd: got_c.append(cmd.stamp_ns),
+                                 on_refused=refused_c.append)
+    clocks = [Clock(b), Clock(c)]
+    player = recording.Player(a, [path], commands=True)
+    try:
+        sender = player._senders[COMMANDED]
+        wait_until(lambda: sender.matched and len(sender.status()["readers"]) == 2)
+        time.sleep(0.3)  # both clocks
+        with caplog.at_level("WARNING", logger="xblick"):
+            player.run()
+        time.sleep(0.3)
+        assert got_b == [] and got_c == [] and refused_c == []
+        status = player.status()["commands"]["/" + COMMANDED]
+        assert status["sent"] == 0 and status["unsent"] == len(stamps), status
+        lines = [r.getMessage() for r in caplog.records if "not sent" in r.getMessage()]
+        assert len(lines) == 1 and "2 readers' clocks" in lines[0], lines
+        assert ros.of(b).zid in lines[0] and ros.of(c).zid in lines[0], lines
+    finally:
+        player.close()
+    player = recording.Player(a, [path], commands=True, command_node=ros.of(b).zid)
+    try:
+        assert player.ready(5.0), player.status()
+        player.run()
+        wait_until(lambda: len(got_b) == len(stamps) and len(refused_c) == len(stamps))
+        assert got_b == stamps and got_c == [] and all("(not_target" in r for r in refused_c), refused_c
+    finally:
+        player.close()
+        for closable in (*clocks, reader_b, reader_c, c, b, a):
+            closable.close()
+
+
+def test_a_confirmation_of_command_channels_holds_for_one_playback(sessions, tmp_path):  # noqa: F811
+    """Review N5: a position set after a confirmed playback ended starts a new playback, which leaves the command
+    channels out; a loop of command channels is asked for at the start, with ``commands`` (keys alone do not do),
+    and a playback with command channels that did not start looped is never looped later."""
+    from test_controller import Clock
+    from xblick.controller import CommandSubscriber
+    a, b = sessions
+    path = tmp_path / "commands.mcap"
+    stamps = record_commands(path, count=3)
+    got = []
+    reader = CommandSubscriber(b, "robot", "arms", lambda cmd: got.append(cmd.stamp_ns))
+    clock = Clock(b)
+    recorder = recording.Recorder(a, tmp_path, name="once", split=0)
+    try:
+        first = recorder.play([path.name], commands=True)
+        assert set(first._senders) == {COMMANDED} and first.ready(5.0)
+        assert recorder.wait_played(30)
+        wait_until(lambda: len(got) == len(stamps))
+        assert recorder._set_position(0.0) is None  # played to its end: a new playback from the start
+        assert recorder.wait_played(30)
+        time.sleep(0.5)
+        assert got == stamps  # not again
+    finally:
+        recorder.close()
+        clock.close()
+        reader.close()
+    with pytest.raises(ValueError, match="looped playback play only with commands"):
+        recording.Player(a, [path], loop=True, keys=[COMMANDED, "robot/controller/arms/status"])
+    looped = recording.Player(a, [path], loop=True, commands=True)
+    looped.set_loop(False)
+    looped.set_loop(True)  # it started looped
+    looped.close()
+    player = recording.Player(a, [path], commands=True)
+    try:
+        with pytest.raises(ValueError, match="loops only when its start asked for the loop"):
+            player.set_loop(True)
+    finally:
+        player.close()
+
+
+def test_a_controller_status_plays_only_when_asked_and_without_its_clock(sessions, tmp_path):  # noqa: F811
+    """Review N2: a recorded controller status (/<X>/status, with the reader's clock in zid and clock_ns) is no plain
+    data: left out by default; asked for, it plays without those two values, since a replayed clock would stop every
+    live command sender."""
+    from xblick.msg import DiagnosticArray
+    a, b = sessions
+    path = tmp_path / "commands.mcap"
+    record_commands(path, count=3)
+    status = "robot/controller/arms/status"
+    assert recording.is_command_channel(status, DiagnosticArray.TYPE)
+    got = []
+    reader = b.ros.node.subscriber("/" + status, DiagnosticArray.TYPE,
+                                   lambda payload, sample: got.append(DiagnosticArray.deserialize(payload)))
+    player = recording.Player(a, [path])
+    try:
+        assert not player._wanted(status)
+        time.sleep(0.3)
+        player.run()
+        time.sleep(0.3)
+        assert got == []
+    finally:
+        player.close()
+    player = recording.Player(a, [path], keys=[status])
+    try:
+        time.sleep(0.3)
+        player.run()
+        wait_until(lambda: len(got) >= 3)
+        keys = {kv.key for array in got for s in array.status for kv in s.values}
+        assert "active" in keys and not keys & set(ros.CLOCK_KEYS), keys
+    finally:
+        player.close()
+        reader.close()
+
+
+def test_the_command_test_also_takes_the_played_topic(sessions, tmp_path):  # noqa: F811
+    """A prefix with a part command makes every channel below it a command channel: the test takes the recorded name
+    and the topic it plays on."""
+    a, _ = sessions
+    path = tmp_path / "camera.mcap"
+    camera_only_bag(path)
+    assert recording.command_channels([path]) == []
+    assert "robot/joint_states" in recording.command_channels([path], prefix="robot/command")
+    player = recording.Player(a, [path], prefix="robot/command")
+    try:
+        assert not player._wanted("robot/joint_states") and player._wanted("tf")  # /tf takes no prefix
+    finally:
+        player.close()
 
 
 RECORDING_0_5 = Path(__file__).parent / "data" / "recording_0_5.mcap"  # made by tests/data/make_recording_0_5.py

@@ -551,6 +551,7 @@ def _recorder(args) -> int:
                 options = {"files": args.files, "rate": args.rate, "loop": args.loop, "prefix": args.prefix,
                            "keys": args.key or [], "cuda_device": args.cuda_device, "pace": args.pace,
                            "clock": args.clock, **({"commands": True} if args.commands else {}),
+                           **({"command_node": args.command_node} if args.command_node else {}),
                            **_video_options(args, here=False)}
             elif args.command_ == "record":
                 options = {k: v for k, v in (("keys", args.key), ("blocking", args.blocking or None),
@@ -567,17 +568,18 @@ def _recorder(args) -> int:
     return 0
 
 
-def _confirm_commands(files, keys) -> bool:
-    """Whether ``xblick play`` plays the recordings' command channels (spec 15.1.2): those that ``--key`` does not
-    ask for already are listed and asked about on the terminal, ``play them too? [y/N]``. Without a terminal on stdin
+def _confirm_commands(files, keys, prefix: str = "") -> bool:
+    """Whether ``xblick play`` plays the recordings' command channels (spec 15.1.2: every channel that is not camera
+    or sensor data, recording.is_command_channel): those that ``--key`` does not ask for already are listed and asked
+    about on the terminal, ``play them too? [y/N]``. Without a terminal on stdin
     nothing is asked: False (the player leaves them out with one line)."""
     try:
-        channels = recording.command_channels(files, keys)
+        channels = recording.command_channels(files, keys, prefix)
     except (ValueError, FileNotFoundError) as error:
         raise SystemExit(f"xblick play: {error}") from None
     if not channels or not sys.stdin.isatty():
         return False
-    print("xblick play: the recordings have command channels, which command a robot:", flush=True)
+    print("xblick play: these channels are not camera or sensor data and can move a robot:", flush=True)
     for channel in channels:
         print(f"  {channel}", flush=True)
     try:
@@ -592,14 +594,16 @@ def _play(args) -> int:
     # relative file as relative to the node's directory (files given over Zenoh)
     files = [expand_path(f).absolute() for f in args.files]
     directory = expand_path(args.dir) if args.dir else files[0].resolve().parent
-    commands = args.commands or _confirm_commands(files, args.key or [])
+    # a loop plays command channels only with --commands given with it, never by the question (spec 15.1.2)
+    commands = args.commands or (not args.loop and _confirm_commands(files, args.key or [], args.prefix))
     with zsession.open_from_args(args, prog=f"xblick {args.command}") as z:
         recorder = recording.Recorder(z, directory, name=args.name, prog="xblick play")
         try:
             try:
                 player = recorder.play(files, rate=args.rate, loop=args.loop, prefix=args.prefix,
                                        keys=args.key or [], cuda_device=args.cuda_device, pace=args.pace,
-                                       clock=args.clock, commands=commands, **_video_options(args))
+                                       clock=args.clock, commands=commands, command_node=args.command_node,
+                                       **_video_options(args))
             except (ValueError, FileNotFoundError, ImportError) as error:
                 raise SystemExit(f"xblick play: {error}") from None
             print(f"xblick play: {len(player.topics)} topics" + (f" below {args.prefix}" if args.prefix else "")
@@ -1008,7 +1012,11 @@ def build_parser(prog: str = "xblick") -> argparse.ArgumentParser:
             q.add_argument("--key", action="append", metavar="KEY_EXPR",
                            help="only topics that match this key expression")
             q.add_argument("--commands", action="store_true",
-                           help="also the command channels (a name part command, or a message type of commands)")
+                           help="also the channels that can move a robot (every channel that is not camera or "
+                                "sensor data)")
+            q.add_argument("--command-node", default=None, metavar="ZID",
+                           help="the session of the command reader that played commands go to, when several "
+                                "readers' clocks come (the sender's warning line names them)")
             q.add_argument("--cuda-device", type=int, default=None, metavar="ORDINAL",
                            help="image streams also in a CUDA ring on this device")
             q.add_argument("--pace", choices=recording.PACES, default="wall",
@@ -1034,8 +1042,11 @@ def build_parser(prog: str = "xblick") -> argparse.ArgumentParser:
     p.add_argument("--key", action="append", metavar="KEY_EXPR",
                    help="only topics that match this key expression, e.g. 'test/camera/*' (repeat for more)")
     p.add_argument("--commands", action="store_true",
-                   help="also the command channels (a name part command, or a message type of commands) without "
-                        "asking; without it, xblick play asks on a terminal and leaves them out without one")
+                   help="also the channels that can move a robot (every channel that is not camera or sensor data) "
+                        "without asking; without it, xblick play asks on a terminal and leaves them out without one")
+    p.add_argument("--command-node", default=None, metavar="ZID",
+                   help="the session of the command reader that played commands go to, when several readers' clocks "
+                        "come (the sender's warning line names them)")
     add_cuda_device(p)
     p.add_argument("--name", default="recorder", help="the node's name: its control topics "
                                                       "(xblick/<name>/control, xblick/<name>/status)")

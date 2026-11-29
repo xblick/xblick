@@ -174,22 +174,57 @@ recorder drops them, and the blocking key in the same recording is complete.
 `play` sends the recorded `camera_info`, answers the info records of streams and detections, and keeps
 `/tf_static` for readers that start later. `--rate` changes the pace, and `--key KEY_EXPR` selects topics by a key expression.
 
-**Commands.** `play` plays every channel of a recording, as `ros2 bag play` does, except its command channels. A
-command channel commands a robot: its name has a part `command`, such as `/robot/command/joints` or
-`/robot/controller/arms/command`, or its type is one of commands, such as `geometry_msgs/msg/Twist` on `/cmd_vel`,
-a type of `trajectory_msgs` or `control_msgs`, or `moveit_msgs/msg/RobotState`. The rule is the same for recordings
-of Durchblick and for bags of other programs.
+**Commands.** `play` plays every channel of a recording, as `ros2 bag play` does. Camera and sensor data plays at
+once. Every other channel can move a robot, so `play` plays it only when the user confirms it. These channels are
+the command channels. The rule is the same for recordings of Durchblick and for bags of other programs.
 
-- On a terminal, `xblick play` lists the command channels and asks `play them too? [y/N]`. With `y` it plays
-  everything. Otherwise it plays everything else.
+The test is a list of what plays at once, not a list of commands: a bag can hold any type of any program, and no list
+of command names and types is complete. ros2_control's `/forward_position_controller/commands`
+(`std_msgs/msg/Float64MultiArray`), Isaac Sim's `/joint_command` (`sensor_msgs/msg/JointState`) and nav2's
+`/goal_pose` are command channels, and so is a type of another program, an action's topics and a service's events.
+
+| Plays at once | Type |
+| --- | --- |
+| images, compressed images, `camera_info`, point clouds, IMUs | `sensor_msgs`: `Image`, `CompressedImage`, `CameraInfo`, `PointCloud2`, `Imu` |
+| detections | `vision_msgs`: `Detection2DArray`, `Detection3DArray`, `Classification` |
+| Durchblick's data | compressed clouds, rays, ring notes (`xblick_msgs`) |
+| clocks | `rosgraph_msgs/msg/Clock` |
+| diagnostics, on a topic not named `status` | `diagnostic_msgs/msg/DiagnosticArray` |
+| transforms on `/tf` and `/tf_static`, and a world's `bodies` | `tf2_msgs/msg/TFMessage` |
+| joint states on a topic named `joint_states` | `sensor_msgs/msg/JointState` |
+| a robot's `odom`, its `wrench/<sensor>`, a controller's `record` | `nav_msgs/msg/Odometry`, `geometry_msgs/msg/WrenchStamped`, `std_msgs/msg/Float64MultiArray` |
+| a world's `events` and `bodies` on Durchblick's keys | JSON |
+
+A channel whose recorded name or whose topic has a part `command` is a command channel whatever its type, and so is a
+type of commands, such as `geometry_msgs/msg/Twist`. The topic counts with its `--prefix`. A controller's status
+`/<X>/status` is a command channel too. When it plays, it plays without the values `zid` and `clock_ns`: they are
+the clock of the recorded controller, and a live sender that followed it would stop sending.
+
+- On a terminal, `xblick play` lists the command channels: "these channels are not camera or sensor data and can move
+  a robot", and asks `play them too? [y/N]`. With `y` it plays everything. Otherwise it plays everything else.
 - Without a terminal on stdin, such as in a script, nothing can be asked. `play` leaves the command channels out and
   names them in one line. `--commands` plays them without asking.
 - A `--key` pattern that names a command channel plays it without asking: the pattern must match the channel and
   have a part `command` itself, or name the channel exactly. `--key 'robot/**'` plays no command, and
-  `--key 'robot/command/*'` does.
+  `--key 'robot/command/*'` and `--key goal_pose` do.
 - The record and play node never asks. A checked `play` request (`xblick recorder play`) plays the command channels
   with `--commands` or with a `--key` that names them. A plain put of `play` on the node's control key that asks for
   command channels is refused.
+- A confirmation holds for one playback. Setting the position after a playback has ended starts a new one without the
+  command channels.
+- A loop repeats the commands on each pass, so `--loop` plays command channels only with `--commands` given with it.
+  `xblick play --loop` asks no question, and a `--key` alone is refused with `--loop`. A playback with command
+  channels that did not start with `--loop` cannot be looped later.
+
+A controller's command topic `/<X>/command` (`moveit_msgs/msg/RobotState`) goes out through a command sender, as
+`CommandPublisher` sends: each command carries a new command object for the live controller, with a deadline on its
+clock from its status, and the player's own count. The recorded payload and pace stay. The sender sends nothing while
+no controller is matched or its clock is unknown, and it counts these commands and names them in one line. When two
+controllers' clocks come, it sends nothing unless `--command-node ZID` names the session of one, which the line
+names. A payload stamp on the wall clock stays as recorded: a controller refuses a command stamped more than its
+`max_age` ago. TODO(David): should playback move such stamps to the time it sends? Other command channels, such as
+`/cmd_vel`, `/<robot>/command/joints` and `/<robot>/command/tf`, play as plain ROS samples: a stock robot's
+readers take them, and Durchblick's command readers refuse them.
 
 **Loops.** With `--loop`, each pass moves every stamp forward by the length of the recording plus one period of
 its slowest channel. This covers headers, transforms and `stamp_ns` of JSON samples, and it leaves `tf_static`
@@ -209,8 +244,9 @@ topic as it is.
 | `/<base>/image_raw/compressed` without `image_raw` | the stream `<base>` from the recorded JPEG or PNG |
 | `/<base>/image_raw/compressedDepth` alone | the stream `<base>` from the decoded depth, compressed again as a camera does |
 | `/<base>/cloud` (`sensor_msgs/PointCloud2`) | the point cloud stream `<base>`, raw, with its info record |
-| any other topic, such as `/tf`, `/tf_static`, `/clock` or `/resize/image` | the topic as recorded, also of a type that Durchblick does not know: its type hash comes from the definitions in the bag's schema |
-| a command channel, such as `/cmd_vel` | only when asked ([commands](#playback)) |
+| any other topic of camera or sensor data, such as `/tf`, `/tf_static`, `/clock` or `/resize/image` | the topic as recorded |
+| a topic of a type that Durchblick does not know | when asked, as a command channel; its type hash comes from the definitions in the bag's schema |
+| a command channel: any topic that is not camera or sensor data, such as `/cmd_vel` or `/goal_pose` | only when asked ([commands](#playback)) |
 
 A bag with both `image_raw` and `image_raw/compressed` of one stream plays `image_raw`. `play` says so in one line.
 A channel whose schema is not in rosbag2's `ros2msg` encoding, and whose type Durchblick does not know, is not

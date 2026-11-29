@@ -692,6 +692,9 @@ request does. The rules below replace rule 9.9.3's object of a command sample.
     publishes on them what it told its own controller, without a command object. A reader of ours refuses those
     samples (`no_command`); a recorder reads them with plain Zenoh subscribers and records them. TODO(David): do
     these topics need a sender with a command object, or another name than a command topic's?
+12. A recording holds the payloads of a command topic, not their objects. `xblick play` sends a confirmed recorded
+    `/<X>/command` through a sender of rule 8 with a new object, and plays a recorded `/<X>/status` without `zid`
+    and `clock_ns` (section 15.1 rule 2).
 
 ## 10. RVL depth
 
@@ -887,12 +890,23 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
 2. **Decided 2026-11-29:** `xblick play` plays every channel of a recording, ours (of 0.5 or 0.6) or a rosbag2 of
    another program, as `ros2 bag play` does. A channel of a type that `ros.TYPE_HASHES` lacks takes its hash and its
    buffer status from the definitions of its `ros2msg` schema (`ros.add_message_type`); without such a schema it is
-   not played, with one line. The exception are the command channels: a name with a part `command`
-   (`ros.commanding`) or a message type of commands (`recording.command_type`: `geometry_msgs/msg/Twist` and
-   `TwistStamped`, every type of `trajectory_msgs` and `control_msgs`, `moveit_msgs/msg/RobotState`). One rule holds
-   for recordings of ours and for foreign bags:
-   - `xblick play` with a terminal on stdin lists the command channels and asks `play them too? [y/N]`. Yes plays
-     everything, no everything except those channels.
+   not played, with one line. The exception are the command channels, every channel that can move a robot.
+   **Decided 2026-11-29 (review N1):** the test is an allow-list (`recording.plain_data`, `DATA_TYPES` and the
+   tables beside it), because no list of command names and types can be complete. A channel plays unasked only when
+   its type is camera or sensor data on the topic it plays on: `sensor_msgs` `Image`, `CompressedImage`,
+   `CameraInfo`, `PointCloud2` and `Imu`; `rosgraph_msgs/msg/Clock`; `diagnostic_msgs/msg/DiagnosticArray` on a
+   topic whose last part is not `status`; `vision_msgs` `Detection2DArray`, `Detection3DArray` and `Classification`;
+   our data types of `xblick_msgs`; `tf2_msgs/msg/TFMessage` on `/tf` and `/tf_static`; `sensor_msgs/msg/JointState`
+   on a topic named `joint_states`. TODO(David): the list also holds `TFMessage` on `bodies`, `nav_msgs/msg/Odometry`
+   on `odom`, `geometry_msgs/msg/WrenchStamped` below a part `wrench`, `std_msgs/msg/Float64MultiArray` on `record`
+   and JSON channels of ours named `events` or `bodies`, the data of our robots and worlds; confirm or remove. Every
+   other channel is a command channel, and so is a channel whose recorded name or topic (with the prefix) has a part
+   `command` (`ros.commanding`), or whose type is one of commands (`recording.command_type`), whatever the list says.
+   Services' and actions' topics of a bag are command channels. One rule holds for recordings of ours and for foreign
+   bags:
+   - `xblick play` with a terminal on stdin lists the command channels ("these channels are not camera or sensor data
+     and can move a robot") and asks `play them too? [y/N]`. Yes plays everything, no everything except those
+     channels.
    - Without a terminal (a script, the record and play node) nothing is asked. The command channels are left out
      with one line, unless `--commands` was given, or the node's checked `play` request carries `"commands": true`.
    - A pattern of `--key` names a command channel when it matches the channel and has a part `command` itself, or
@@ -900,6 +914,24 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
      `--key 'robot/command/*'` does.
    - A plain put of `play` on the node's control key that asks for command channels (by `commands` or by keys that
      can name one) is refused, as review finding I4 asks. Only a checked request plays them.
+   - **Decided 2026-11-29 (review N5):** a confirmation holds for one playback. A position set after the playback
+     ended starts a new playback, which leaves every command channel out. A loop repeats the commands, so a looped
+     playback plays command channels only with `commands` given with the loop (`--loop --commands`): `xblick play
+     --loop` asks nothing, and keys alone are refused with a loop. A playback with command channels that did not
+     start looped is not looped later (`Player.set_loop` refuses).
+   - **Decided 2026-11-29 (review N2):** a controller's status `/<X>/status` plays only as a command channel, and
+     without the values `zid` and `clock_ns` (rule 9.10.7): a replayed clock would make a live sender send to the
+     recorded reader, or see two readers and stop.
+   - **Decided 2026-11-29:** replaying commands on purpose works. A command channel `/<X>/command` of
+     `moveit_msgs/msg/RobotState` (`recording.sent_as_command`) goes out through a `ros.CommandSender`, as a
+     `CommandPublisher` sends: it follows the live reader's clock from `/<X>/status`, writes a new command object (the
+     player's zid, the reader's session as `node`, a new deadline, its own count) and keeps the recorded payload and
+     pace. It sends nothing while no reader is matched or no clock came, and with the clocks of two readers unless
+     `--command-node ZID` (`command_node`) names one, as rule 9.10.8 says. The recording holds no command object, so
+     its old deadlines play no role. TODO(David): a payload stamp on the wall clock stays as recorded, so a reader
+     refuses a command recorded more than `max_age` ago (rule 9.10.4); should playback move such stamps to the time it
+     sends? Every other command channel plays as plain ROS samples: a stock robot's `/cmd_vel`, whose stock readers
+     ignore our part, and `/<robot>/command/joints` and `command/tf`, which have no sender of ours (rule 9.10.11).
 3. The player answers `<base>/info` from the channel's info record and sets `v` to 5.
 4. **Choice of the spec:** a recording of 0.6 names each typed channel by its topic, with its schema and no Zenoh
    key in the metadata. A JSON channel keeps its Zenoh key. `xblick play` tells the two versions apart by the
