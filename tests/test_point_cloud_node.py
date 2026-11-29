@@ -455,18 +455,19 @@ def test_max_hz_limits_the_pair(node, max_hz, offset_ms):
         session.close()
 
 
-def test_the_cloud_through_ros(node):
-    """xblick-points with --ros: the plain cloud on ROS's /t/k/points/cloud, computed while only a ROS subscriber takes
-    it, read by our reader with transport ros (docs/integrations/ros2.md)."""
+def test_the_cloud_on_another_ros_domain(node):
+    """xblick-points with --ros-domain: the camera, the node and a reader on ROS domain 94 (every program is a ROS 2
+    node in 0.6; 0.5's --ros, which added the ROS topic, is removed): the plain cloud on /t/k/points/cloud, read as
+    its bytes (transport raw, docs/integrations/ros2.md)."""
     port = free_port()
-    session = open_session(listen=[f"127.0.0.1:{port}"])
+    session = open_session(listen=[f"127.0.0.1:{port}"], ros_options=RosOptions(94, "py_camera"))
     camera = Camera(session, cuda=False)
-    node(port, "--color", "t/k/color", "--ros", "--ros-domain", "94")
+    node(port, "--color", "t/k/color", "--ros-domain", "94")
     reader = open_session(connect=[f"127.0.0.1:{port}"], ros_options=RosOptions(94, "py_points"))
     try:
         sub = PointCloudSubscriber(reader, "t/k/points", "raw")
         got = first_cloud(sub)
-        assert got.seq is None and got.header.frame_id == "Depth" and got.stamp_ns in camera.stamps
+        assert got.seq is not None and got.header.frame_id == "Depth" and got.stamp_ns in camera.stamps
         points = got.numpy()
         check_colour(points, *check_geometry(points))
         sub.close()
