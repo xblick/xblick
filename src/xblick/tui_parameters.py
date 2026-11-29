@@ -145,6 +145,9 @@ class ParametersPane(Vertical):
 
     def show_nodes(self, nodes: list[str], session: zenoh.Session | None):
         if session is not self.session:  # connected anew: nothing of the old session is valid
+            if self._open_timer is not None:  # an open of the old session's node
+                self._open_timer.stop()
+                self._open_timer = None
             self._close_client()
             self.session = session
             self.nodes = []

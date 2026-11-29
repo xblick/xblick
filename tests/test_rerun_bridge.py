@@ -365,7 +365,8 @@ def test_a_nodes_bodies_below_the_camera(sessions):  # noqa: F811
                             camera_info=CameraInfo.pinhole(64, 48, 50.0, 50.0, 31.5, 23.5, frame_id="depth_cam"))
     color = CameraPublisher(a, color_base, encoding="rgb8", frame_id="color_cam",
                             camera_info=CameraInfo.pinhole(64, 48, 50.0, 50.0, 31.5, 23.5, frame_id="color_cam"))
-    kinect, gemx = a.declare_publisher(topics.own(0, f"{CAMERA}/bodies")), a.declare_publisher(topics.own(0, f"{CAMERA}/gem_x/bodies"))
+    kinect = a.declare_publisher(topics.own(0, f"{CAMERA}/bodies"))
+    gemx = a.declare_publisher(topics.own(0, f"{CAMERA}/gem_x/bodies"))
     rr = FakeRerun()
     bridge = RerunBridge(b, rr, [color_base, depth_base])
     wait_until(lambda: depth.subscribed and color.subscribed)

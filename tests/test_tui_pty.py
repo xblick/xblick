@@ -108,8 +108,8 @@ def test_blick_in_a_real_terminal(fake, terminal, tmp_path, size):  # noqa: F811
     assert "measuring every topic" in terminal.screen()
 
     # the table is a tree: Enter on a prefix folds it and unfolds it again; on a key (camera_info, the first key of
-    # the camera's stream) it shows the topic
-    terminal.press("Enter")
+    # the camera's stream) it shows the topic. The first row is ROS's global diagnostics, then the camera's prefix
+    terminal.press("ArrowDown", "Enter")
     terminal.wait(regex=r"▸ robot/fakecam/ +\(\d+ keys\)")
     terminal.press("Enter")
     terminal.wait("├─ ▾ color/")
@@ -180,7 +180,10 @@ def test_parameters_in_a_real_terminal(fake, terminal, tmp_path, size):  # noqa:
         terminal.connect(fake.endpoint)
         terminal.press("5")
         terminal.wait(f"{CAMERA}/tracker")
-        terminal.press("Enter")
+        # every program is a ROS node with parameter services: the list is fake_camera, the tracker, and later this
+        # interface's own node xblick (sorted, so the tracker stays second); the highlight follows its node
+        terminal.wait("fake_camera")
+        terminal.press("Home", "ArrowDown", "Enter")
         terminal.wait("max_boxes")
         terminal.wait("string  read-only")
         terminal.press("Tab", "Tab")  # the checkbox, then max_boxes
