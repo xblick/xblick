@@ -42,7 +42,9 @@ may name its node and carry a deadline (session.CommandQuery): the node is check
 before the command acts, inside its locks (record: before it subscribes; play: before it ends a playback that runs;
 stop: before it ends a playback, then the recording; pause, resume, step: before the playback is told). Refused, it
 is an error reply. A play acts in two steps: building the new playback (a decoder, CUDA) comes after the check and
-can take longer than the deadline. A put on the control key has neither check.
+can take longer than the deadline. A put on the control key has neither check, so a ``play`` whose keys can name a
+command channel (a pattern with a part ``command``, or an exact name) is refused there with one line and taken only
+as a query with our command object.
 
 **Recording a simulation.** ``record`` with ``keys`` (a list of key expressions) subscribes to exactly those (no
 discovery), looks for their publishers and answers *ready* once it is subscribed to all of them, with the keys it
@@ -406,6 +408,20 @@ def sqlite_text(path: Path) -> str:
             "all_topics: true; or record with ros2 bag record -s mcap")
 
 
+# a rosbag2's channels that play without --keys (Player._wanted): the camera and transform types
+ROSBAG_DEFAULT_TYPES = frozenset({Image.TYPE, CompressedImage.TYPE, CameraInfo.TYPE, PointCloud2.TYPE, TFMessage.TYPE})
+# message types of commands (command_type): a channel of one is a command channel, whatever its name
+COMMAND_TYPES = frozenset({"geometry_msgs/msg/Twist", "geometry_msgs/msg/TwistStamped", "moveit_msgs/msg/RobotState"})
+COMMAND_TYPE_PACKAGES = ("trajectory_msgs/", "control_msgs/")
+
+
+def command_type(type_name: str | None) -> bool:
+    """Whether ``type_name`` carries commands to a robot: geometry_msgs' Twist and TwistStamped (a base's
+    ``/cmd_vel``), every type of trajectory_msgs and control_msgs, and a controller's command of ours
+    (moveit_msgs/msg/RobotState, controller.py)."""
+    return type_name is not None and (type_name in COMMAND_TYPES or type_name.startswith(COMMAND_TYPE_PACKAGES))
+
+
 def key_of(channel) -> str | None:
     """The name of a channel's messages, by which a playback knows it (a 0.5 key: a topic without its leading ``/``):
     a 0.5 recording's ``zenoh_key``, a 0.6 JSON channel's key of ours without ``xblick/<domain>/``, else the topic
@@ -719,7 +735,7 @@ class Recorder:
                 received = CommandQuery(query, node_id(self.session), control_key(self.name, self._domain))
                 received.check_node()
                 payload = query.payload.to_bytes() if query.payload is not None else b""
-                reply = self._execute(payload, received.check_deadline)
+                reply = self._execute(payload, received.check_deadline, checked=received.kind == "ours")
             except CommandRefused as refused:
                 self.refused = str(refused)
                 print(f"{self.prog}: refused: {refused}", flush=True)
@@ -739,14 +755,20 @@ class Recorder:
         """A control sample: done, or refused (its reason in the status and the log; the node goes on)."""
         self._execute(payload)
 
-    def _execute(self, payload: bytes, gate=None) -> dict:
+    def _execute(self, payload: bytes, gate=None, checked: bool = False) -> dict:
         """Do a command: the reply of a request (REPLY_VERSION): ``ok`` and its ``result``, or why it was refused or
         failed (also in the status and the log). ``gate``: called just before the command acts, inside its locks
-        (CommandQuery.check_deadline; its CommandRefused goes to the caller)."""
+        (CommandQuery.check_deadline; its CommandRefused goes to the caller). ``checked``: a query with our command
+        object (node and deadline); a ``play`` whose keys can name a command channel is taken only so, never as a put
+        on the control key or a query without the object (anyone on the domain could replay a robot's commands)."""
         self.refused = None  # the reason of this command's refusal, if it is refused
         command = None
         try:
             command, options = parse_command(payload)
+            if command == "play" and not checked and any(ros.commanding(k) or not any(c in k for c in "*?[")
+                                                         for k in options.get("keys") or ()):
+                raise ValueError("a play whose keys can name a command channel is taken only as a checked command "
+                                 "(recording.request or xblick recorder with a target), not as a put")
 
             def now():
                 if gate is not None:
@@ -1815,6 +1837,8 @@ class Player(Paced):
         self.loop = loop
         self.keys = list(keys)
         self._commands_left_out: set[str] = set()  # command channels not played (_wanted), said once each
+        self._channel_kinds: dict[str, tuple[str | None, bool]] | None = None  # key -> (type, rosbag2's), _kind
+        self._bag_left_out: set[str] = set()  # a rosbag2's channels not played by default (_wanted), one line
         self.cuda_device = cuda_device
         self.sent = 0
         self.error: BaseException | None = None
@@ -1876,10 +1900,13 @@ class Player(Paced):
     def _topic(self, key: str) -> str:
         """The topic a recorded name plays on (spec 15.1): a 0.5 recording's ``<camera>/tf``, ``<robot>/tf`` and
         ``<world>/tf`` on ROS's ``/tf``, its ``<camera>/tf_static`` on ``/tf_static``, its diagnostics on
-        ``/diagnostics``; ROS's global topics without the prefix; every other name ``/<prefix>/<name>``."""
+        ``/diagnostics``; ROS's global topics without the prefix; every other name ``/<prefix>/<name>``. A controller's
+        frames ``<robot>/controller/<ctl>/tf`` and the commanded ``<robot>/command/tf`` keep their own topics (spec
+        9.6, 9.7): a name with a part ``controller`` or ``command`` never goes to ``/tf``."""
         last = key.rpartition("/")[2]
+        own_tf = bool({"controller", topics.COMMAND} & set(key.split("/")[:-1]))
         if key in (topics.TF, topics.TF_STATIC, topics.DIAGNOSTICS) or (
-                key in self._v05 and last in (topics.TF, topics.TF_STATIC, topics.DIAGNOSTICS)):
+                key in self._v05 and last in (topics.TF, topics.TF_STATIC, topics.DIAGNOSTICS) and not own_tf):
             return "/" + last
         return topics.topic(self._out(key))
 
@@ -1973,19 +2000,46 @@ class Player(Paced):
             raise ValueError(f"{', '.join(map(str, self.files))}: shorter than two messages of a channel, cannot loop")
         return span + max(periods)
 
+    def _kind(self, key: str) -> tuple[str | None, bool]:
+        """A recorded name's message type (None: not known, JSON) and whether its channel is a rosbag2's (a recording
+        that is not ours: no ``zenoh_key`` and no ``xblick_info`` in its metadata)."""
+        if self._channel_kinds is None:
+            kinds = {}
+            for _, summary in self._summaries():
+                for channel in summary.channels.values():
+                    name = key_of(channel)
+                    schema = summary.schemas.get(channel.schema_id)
+                    rosbag = "zenoh_key" not in channel.metadata and "xblick_info" not in channel.metadata
+                    if name is not None:
+                        kinds[name] = (schema.name if schema is not None else None, rosbag)
+            self._channel_kinds = kinds
+        return self._channel_kinds.get(key, (None, False))
+
     def _wanted(self, key: str) -> bool:
         """Whether a recorded name plays: every one without ``keys``, else those that match one of them. A command
-        channel (a part ``command``, ros.commanding: a robot's or a controller's commands) plays only when a
-        pattern of ``keys`` that itself names a command matches it (spec 15.1.2): a playback commands a robot only
-        when asked to, also with a pattern such as ``robot/**``."""
-        if ros.commanding(key):
-            wanted = any(fnmatch.fnmatchcase(key, k) and ros.commanding(k) for k in self.keys)
+        channel (a part ``command``, ros.commanding: a robot's or a controller's commands; or a message type of
+        commands, ``command_type``) plays only when a pattern of ``keys`` that itself names a command matches it, or
+        names the channel exactly (spec 15.1.2): a playback commands a robot only when asked to, also with a pattern
+        such as ``robot/**``. Of a rosbag2 (a recording that is not ours), only images, compressed images,
+        camera_info, clouds and transforms play by default (ROSBAG_DEFAULT_TYPES); every other channel only when a
+        pattern of ``keys`` matches it, and one line lists those left out. TODO(David): the final rule for bags that
+        are not ours (interim rule of 2026-11-29)."""
+        type_name, rosbag = self._kind(key)
+        if ros.commanding(key) or command_type(type_name):
+            wanted = any(fnmatch.fnmatchcase(key, k) and (ros.commanding(k) or k == key) for k in self.keys)
             if not wanted and key not in self._commands_left_out:
                 self._commands_left_out.add(key)
                 log.warning(f"{key}: a command channel, not played (name it with --keys, such as --keys {key}, to "
                             "play it)")
             return wanted
-        return not self.keys or any(fnmatch.fnmatchcase(key, k) for k in self.keys)
+        matched = any(fnmatch.fnmatchcase(key, k) for k in self.keys)
+        if rosbag and type_name not in ROSBAG_DEFAULT_TYPES and not matched:
+            if key not in self._bag_left_out:
+                self._bag_left_out.add(key)
+                log.warning(f"not played by default from a rosbag2 (name them with --keys to play them): "
+                            f"{', '.join(sorted(self._bag_left_out))}")
+            return False
+        return not self.keys or matched
 
     def _first_frames(self, bases: set[str], raw: set[str] = frozenset(),
                       clouds: set[str] = frozenset(), depth: set[str] = frozenset()) -> dict[str, tuple]:

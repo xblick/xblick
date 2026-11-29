@@ -716,7 +716,79 @@ def test_a_ros_camera_is_recorded_in_the_form_that_keeps_its_encoding():
     assert form is None and "none of the offered forms" in why
 
 
+def test_a_rosbag2_plays_only_camera_and_tf_channels_by_default(sessions, tmp_path, caplog):  # noqa: F811
+    """Of a rosbag2 (a recording that is not ours) only images, compressed images, camera_info, clouds and tf play
+    without --keys; another channel (a clock) plays when a pattern names it, and a channel of a command type
+    (geometry_msgs/msg/Twist, /cmd_vel) only when named exactly or by a pattern with a part command (interim rule)."""
+    from xblick.msg import Clock, Time
+    a, _ = sessions
+    path = tmp_path / "bag.mcap"
+    write_rosbag(path, frames=2)
+    mcap = recording.import_mcap()
+    extra = tmp_path / "extra.mcap"
+    with open(extra, "wb") as stream:
+        writer = mcap.writer.Writer(stream)
+        writer.start(profile="ros2", library="rosbag2")
+        clock = writer.register_schema("rosgraph_msgs/msg/Clock", "ros2msg",
+                                       MSGDEFS["rosgraph_msgs/msg/Clock"].encode())
+        twist = writer.register_schema("geometry_msgs/msg/Twist", "ros2msg", b"float64 x")
+        channels = {"/clock": writer.register_channel("/clock", "cdr", clock),
+                    "/cmd_vel": writer.register_channel("/cmd_vel", "cdr", twist)}
+        payloads = {"/clock": bytes(Clock(Time.from_ns(10**9)).serialize()), "/cmd_vel": bytes(4) + bytes(8)}
+        for topic, channel in channels.items():
+            writer.add_message(channel, log_time=10**9, publish_time=10**9, data=payloads[topic])
+        writer.finish()
+    with caplog.at_level("WARNING", logger="xblick"):
+        player = recording.Player(a, [path, extra])
+    try:
+        assert not player._wanted("clock") and not player._wanted("cmd_vel")
+        assert any("not played by default from a rosbag2" in r.getMessage() and "clock" in r.getMessage()
+                   for r in caplog.records)
+        assert any("cmd_vel: a command channel, not played" in r.getMessage() for r in caplog.records)
+        # the rule with --keys (set here: a playback of /cmd_vel would need geometry_msgs, which xblick lacks)
+        player.keys = ["*"]
+        assert player._wanted("clock") and not player._wanted("cmd_vel")  # a wildcard never plays commands
+        player.keys = ["cmd_vel"]
+        assert player._wanted("cmd_vel") and not player._wanted("clock")
+    finally:
+        player.close()
+
+
+def test_a_put_of_a_play_with_command_keys_is_refused(sessions, tmp_path):  # noqa: F811
+    """A put on the control key has no node and no deadline: a play whose keys can name a command channel is taken
+    only as a checked query, never as a put (anyone on the domain could replay a robot's commands)."""
+    a, b = sessions
+    recorder = recording.Recorder(b, tmp_path, name="cmdput", split=0)
+    try:
+        reply = recorder._execute(json.dumps({"command": "play", "files": ["x.mcap"],
+                                              "keys": ["robot/command/*"]}).encode())
+        assert not reply["ok"] and "only as a checked command" in reply["refused"], reply
+        reply = recorder._execute(json.dumps({"command": "play", "files": ["x.mcap"], "keys": ["cmd_vel"]}).encode())
+        assert not reply["ok"] and "only as a checked command" in reply["refused"], reply
+        # a wildcard without a part command plays no command channel: not refused for that (here: no such file)
+        reply = recorder._execute(json.dumps({"command": "play", "files": ["x.mcap"], "keys": ["robot/**"]}).encode())
+        assert "only as a checked command" not in json.dumps(reply), reply
+    finally:
+        recorder.close()
+
+
 RECORDING_0_5 = Path(__file__).parent / "data" / "recording_0_5.mcap"  # made by tests/data/make_recording_0_5.py
+
+
+def test_a_0_5_recording_puts_only_camera_robot_and_world_tf_on_tf(sessions):  # noqa: F811
+    """Of a 0.5 recording's names that end in tf, a camera's, a robot's and a world's play on ROS's /tf; a
+    controller's frames (<robot>/controller/<ctl>/tf, spec 9.7) and the commanded <robot>/command/tf (spec 9.6) keep
+    their own topics, so that targets never enter the live tf tree."""
+    a, _ = sessions
+    player = recording.Player(a, [RECORDING_0_5])
+    try:
+        names = ["rec05/camera/tf", "rec05/robot/tf", "rec05/sim/tf", "rec05/robot/controller/arms/tf",
+                 "rec05/robot/command/tf"]
+        player._v05.update(names)  # as channels of a 0.5 recording
+        assert [player._topic(n) for n in names] == [
+            "/tf", "/tf", "/tf", "/rec05/robot/controller/arms/tf", "/rec05/robot/command/tf"]
+    finally:
+        player.close()
 
 
 def test_a_recording_of_0_5_plays_on_the_topics_of_0_6(sessions, caplog):  # noqa: F811
