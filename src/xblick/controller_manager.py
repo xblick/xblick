@@ -1,4 +1,4 @@
-"""A robot's controller manager over Zenoh (protocol.hpp: ``<robot>/controller_manager/<service>``), as ROS 2's
+"""A robot's controller manager as ROS 2 services ``/<robot>/controller_manager/<service>`` (spec 9.7), as ROS 2's
 controller_manager: list the controllers, activate and deactivate them, delete them, and, with Durchblick's own services,
 create one from a type and a JSON config, read back the config it runs with and read a config file of the robot. The
 robot's software, or a bridge to it, serves it.
@@ -45,10 +45,11 @@ Check the robot's state before acting on a NoAnswer.
 from __future__ import annotations
 
 import json
+import time
 
 import zenoh
 
-from . import _core, topics
+from . import _core, ros, topics
 from .msg import (
     CreateControllerRequest,
     CreateControllerResponse,
@@ -66,66 +67,107 @@ from .msg import (
     UnloadControllerRequest,
     UnloadControllerResponse,
 )
-from .session import CommandTarget, ask, checked, command, one_node, timed_out
+from .session import ASK_PERIOD, CommandTarget, checked, command, command_clock_ns, count, replies, target_of, timed_out
 
 P = _core.protocol
 
 STATES = ("unconfigured", "inactive", "active", "finalized")
+# the ROS service types of the services (spec 9.7, 9.9: ROS services on ROS's keys)
+SERVICE_TYPES = {P.LIST_CONTROLLERS: "controller_manager_msgs/srv/ListControllers",
+                 P.SWITCH_CONTROLLER: "controller_manager_msgs/srv/SwitchController",
+                 P.UNLOAD_CONTROLLER: "controller_manager_msgs/srv/UnloadController",
+                 P.CREATE_CONTROLLER: "xblick_msgs/srv/CreateController",
+                 P.GET_CONTROLLER_CONFIG: "xblick_msgs/srv/GetControllerConfig",
+                 P.GET_CONFIG_FILE: "xblick_msgs/srv/GetConfigFile",
+                 P.TORQUE_STEP: "xblick_msgs/srv/TorqueStep",
+                 P.LIST_PARAMETERS: "rcl_interfaces/srv/ListParameters"}
 
 
-def _read(session: zenoh.Session, key: str, request, response_type, timeout: float):
-    """A request that only reads, asked again while nothing answers (session.ask); exactly one answer."""
-    answers = ask(session, key, timeout, payload=bytes(request.serialize()))
+def _client(session, name: str, service: str) -> ros.RosClient:
+    """A ROS client of the service ``/<name>/<service>``."""
+    return ros.of(session).node.client(f"{topics.topic(name)}/{service}", SERVICE_TYPES[service])
+
+
+def _ask(session, client: ros.RosClient, request, timeout: float) -> list:
+    """A read: one request (its own sequence number) after the other until a reply came or ``timeout`` passed."""
+    end = time.monotonic() + timeout
+    while True:
+        answers = replies(session, client.key, max(end - time.monotonic(), 0.01),
+                          **client.request_options(request.serialize()))
+        if answers or time.monotonic() >= end:
+            return answers
+        time.sleep(min(ASK_PERIOD, max(0.0, end - time.monotonic())))
+
+
+def _read(session, client: ros.RosClient, request, response_type, timeout: float):
+    """A request that only reads, asked again while nothing answers; exactly one answer."""
+    answers = _ask(session, client, request, timeout)
     errors = [reply.err.payload.to_string() for reply in answers if reply.err is not None and not timed_out(reply)]
     if errors:
         raise RuntimeError(errors[0])
     ok = [reply.ok for reply in answers if reply.ok is not None]
     if not ok:
-        raise TimeoutError(f"no answer from {key} within {timeout:g} s")
+        raise TimeoutError(f"no answer from {client.topic} within {timeout:g} s")
     if len(ok) > 1:
-        raise RuntimeError(f"{len(ok)} nodes answer {key}: one robot, one controller manager")
+        raise RuntimeError(f"{len(ok)} nodes answer {client.topic}: one robot, one controller manager")
     return response_type.deserialize(ok[0].payload.to_bytes())
 
 
-def _command(session: zenoh.Session, key: str, request, response_type, timeout: float, to: CommandTarget | None):
-    """A command, sent once to ``to`` (session.command); its one answer and whether its node checked node and
-    deadline (session.checked)."""
-    ok = command(session, key, timeout, to, payload=bytes(request.serialize()))
-    return response_type.deserialize(ok[0].payload.to_bytes()), checked(ok[0], to)
+def _command(session, client: ros.RosClient, request, response_type, timeout: float, to: CommandTarget | None):
+    """A command, sent once to ``to`` (session.command, our command object after ROS's 33 bytes); its one answer and
+    whether its node checked node and deadline (session.checked)."""
+    ok = command(session, client.key, timeout, to, client, payload=bytes(request.serialize()))
+    return response_type.deserialize(ok[0].payload.to_bytes()), checked(ok[0], to, ros_head=True)
 
 
-def _count(session: zenoh.Session, read_key: str, request, timeout: float, key: str) -> CommandTarget | None:
-    """The best-effort check before a command on ``key``: the read ``read_key`` of the same node must have exactly
-    one answer and no "Timeout" reply (session.one_node), else nothing is sent. The command's target: the node that
-    answered (None for an older one)."""
+def _count(session, reader: ros.RosClient, request, timeout: float, what: str) -> CommandTarget | None:
+    """The best-effort check before a command: the read ``reader`` of the same node must have exactly one answer and
+    no "Timeout" reply, else nothing is sent. The command's target: the node that answered (None when its answer
+    names none)."""
     try:
-        return one_node(session, read_key, timeout, payload=bytes(request.serialize()))
+        answers = _ask(session, reader, request, timeout)
+        answered = command_clock_ns()
+        (sample,) = count(answers, reader.topic)
+        return target_of(sample, answered, ros_head=True)
     except RuntimeError as error:
-        raise RuntimeError(f"{error} (the command {key})") from None
+        raise RuntimeError(f"{error} (the command {what})") from None
     except TimeoutError as error:
-        raise TimeoutError(f"{error} (the command {key})") from None
+        raise TimeoutError(f"{error} (the command {what})") from None
 
 
 class ControllerManager:
     """The controller manager of the robot ``robot`` (its Durchblick namespace, e.g. robot). ``last_checked``: the
     manager said that it checked node and deadline before executing the last command (session.checked)."""
 
-    def __init__(self, session: zenoh.Session, robot: str, timeout: float = 5.0):
+    def __init__(self, session, robot: str, timeout: float = 5.0):
         self.key = f"{topics.check_name(robot.strip('/'))}/{P.CONTROLLER_MANAGER}"
         self.timeout = timeout
         self.last_checked = False
         self._session = session
+        self._clients: dict[str, ros.RosClient] = {}
+
+    def _client(self, service: str) -> ros.RosClient:
+        if service not in self._clients:
+            self._clients[service] = _client(self._session, self.key, service)
+        return self._clients[service]
 
     def _call(self, service: str, request, response_type, timeout: float | None = None, read: bool = False):
-        key = f"{self.key}/{service}"
         timeout = self.timeout if timeout is None else timeout
         if read:
-            return _read(self._session, key, request, response_type, timeout)
+            return _read(self._session, self._client(service), request, response_type, timeout)
         # one manager, as far as a read shows (two would both execute it): its list_controllers has one answer
         self.last_checked = False
-        to = _count(self._session, f"{self.key}/{P.LIST_CONTROLLERS}", ListControllersRequest(), self.timeout, key)
-        response, self.last_checked = _command(self._session, key, request, response_type, timeout, to)
+        client = self._client(service)
+        to = _count(self._session, self._client(P.LIST_CONTROLLERS), ListControllersRequest(), self.timeout,
+                    client.topic)
+        response, self.last_checked = _command(self._session, client, request, response_type, timeout, to)
         return response
+
+    def close(self):
+        """Its ROS clients closed."""
+        for client in self._clients.values():
+            client.close()
+        self._clients = {}
 
     def list(self) -> list:
         """Every controller (controller_manager_msgs ControllerState: name, state, type, ...)."""
@@ -193,8 +235,13 @@ def torque_step(session: zenoh.Session, key: str, joint: str, torque: float, dur
     from .msg import ListParametersRequest
 
     key = topics.check_name(key.strip('/'))
-    to = _count(session, f"{key}/{P.LIST_PARAMETERS}", ListParametersRequest([], 0), timeout, f"{key}/{P.TORQUE_STEP}")
-    response, _ = _command(session, f"{key}/{P.TORQUE_STEP}", TorqueStepRequest(joint, float(torque), float(duration)),
-                           TorqueStepResponse, timeout, to)
+    reader, step = _client(session, key, P.LIST_PARAMETERS), _client(session, key, P.TORQUE_STEP)
+    try:
+        to = _count(session, reader, ListParametersRequest([], 0), timeout, step.topic)
+        response, _ = _command(session, step, TorqueStepRequest(joint, float(torque), float(duration)),
+                               TorqueStepResponse, timeout, to)
+    finally:
+        reader.close()
+        step.close()
     if not response.ok:
         raise RuntimeError(f"torque step refused: {response.message}")
