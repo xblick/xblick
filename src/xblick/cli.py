@@ -551,8 +551,6 @@ def _recorder(args) -> int:
                 options = {"files": args.files, "rate": args.rate, "loop": args.loop, "prefix": args.prefix,
                            "keys": args.key or [], "cuda_device": args.cuda_device, "pace": args.pace,
                            "clock": args.clock, **({"commands": True} if args.commands else {}),
-                           **({"command_node": args.command_node} if args.command_node else {}),
-                           **({"command_wait_s": args.command_wait} if args.command_wait is not None else {}),
                            **_video_options(args, here=False)}
             elif args.command_ == "record":
                 options = {k: v for k, v in (("keys", args.key), ("blocking", args.blocking or None),
@@ -569,30 +567,22 @@ def _recorder(args) -> int:
     return 0
 
 
-def _confirm_commands(files, keys, prefix: str = "", rate: float = 1.0, live: dict | None = None) -> bool:
+def _confirm_commands(files, keys, prefix: str = "") -> bool:
     """Whether ``xblick play`` plays the recordings' command channels (spec 15.1.2: every channel that is not camera
-    or sensor data, recording.is_command_channel, and every channel whose topic already has a live publisher,
-    ``live``: key -> the line that names it): those that ``--key`` does not ask for already are listed and asked
-    about on the terminal, ``play them too? [y/N]``, with the rate when it is not 1 (it holds for the whole
-    playback). Without a terminal on stdin nothing is asked: False (the player leaves them out with one line)."""
-    live = live or {}
+    or sensor data, recording.is_command_channel): those that ``--key`` does not ask for already are listed once and
+    asked about on the terminal, ``play them too? [y/N]``. Without a terminal on stdin nothing is asked: False (the
+    player leaves them out with one line)."""
     try:
-        channels = [c for c in recording.command_channels(files, keys, prefix) if c not in live]
+        channels = recording.command_channels(files, keys, prefix)
     except (ValueError, FileNotFoundError) as error:
         raise SystemExit(f"xblick play: {error}") from None
-    if not (channels or live) or not sys.stdin.isatty():
+    if not channels or not sys.stdin.isatty():
         return False
-    if channels:
-        print("xblick play: these channels are not camera or sensor data and can move a robot:", flush=True)
-        for channel in channels:
-            print(f"  {channel}", flush=True)
-    if live:
-        print("xblick play: these topics are live already (playing into a running system):", flush=True)
-        for key in sorted(live):
-            print(f"  {key}: {live[key]}", flush=True)
-    at = f" at rate {rate:g} ({rate:g} times the recorded pace, for the whole playback)" if rate != 1 else ""
+    print("xblick play: these channels are not camera or sensor data and can move a robot:", flush=True)
+    for channel in channels:
+        print(f"  {channel}", flush=True)
     try:
-        answer = input(f"play them too{at}? [y/N] ")
+        answer = input("play them too? [y/N] ")
     except EOFError:
         answer = ""
     return answer.strip().lower() in ("y", "yes")
@@ -604,14 +594,7 @@ def _play(args) -> int:
     files = [expand_path(f).absolute() for f in args.files]
     directory = expand_path(args.dir) if args.dir else files[0].resolve().parent
     with zsession.open_from_args(args, prog=f"xblick {args.command}") as z:
-        # channels that play unasked whose topics a live publisher has already (B6): they ask too
-        try:
-            live = recording.live_channels(z, files, args.key or [], args.prefix)
-        except (ValueError, FileNotFoundError) as error:
-            raise SystemExit(f"xblick play: {error}") from None
-        # a loop plays command channels only with --commands given with it, never by the question (spec 15.1.2)
-        commands = args.commands or (not args.loop and _confirm_commands(files, args.key or [], args.prefix,
-                                                                         args.rate, live))
+        commands = args.commands or _confirm_commands(files, args.key or [], args.prefix)
         # the answer binds this process: a play request over its control key plays command channels only when
         # this program was started with --commands or the answer was yes (spec 15.1.2)
         recorder = recording.Recorder(z, directory, name=args.name, prog="xblick play", remote_commands=commands)
@@ -619,9 +602,7 @@ def _play(args) -> int:
             try:
                 player = recorder.play(files, rate=args.rate, loop=args.loop, prefix=args.prefix,
                                        keys=args.key or [], cuda_device=args.cuda_device, pace=args.pace,
-                                       clock=args.clock, commands=commands, command_node=args.command_node,
-                                       command_wait_s=args.command_wait, live_channels=live,
-                                       **_video_options(args))
+                                       clock=args.clock, commands=commands, **_video_options(args))
             except (ValueError, FileNotFoundError, ImportError) as error:
                 raise SystemExit(f"xblick play: {error}") from None
             print(f"xblick play: {len(player.topics)} topics" + (f" below {args.prefix}" if args.prefix else "")
@@ -1032,12 +1013,6 @@ def build_parser(prog: str = "xblick") -> argparse.ArgumentParser:
             q.add_argument("--commands", action="store_true",
                            help="also the channels that can move a robot (every channel that is not camera or "
                                 "sensor data)")
-            q.add_argument("--command-node", default=None, metavar="ZID",
-                           help="the session of the command reader that played commands go to, when several "
-                                "readers' clocks come (the sender's warning line names them)")
-            q.add_argument("--command-wait", type=float, default=None, metavar="S",
-                           help="with played commands: how long the playback waits for its command reader (default "
-                                f"{recording.COMMAND_WAIT_S:g} s); it ends with one line if none comes")
             q.add_argument("--cuda-device", type=int, default=None, metavar="ORDINAL",
                            help="image streams also in a CUDA ring on this device")
             q.add_argument("--pace", choices=recording.PACES, default="wall",
@@ -1065,12 +1040,6 @@ def build_parser(prog: str = "xblick") -> argparse.ArgumentParser:
     p.add_argument("--commands", action="store_true",
                    help="also the channels that can move a robot (every channel that is not camera or sensor data) "
                         "without asking; without it, xblick play asks on a terminal and leaves them out without one")
-    p.add_argument("--command-node", default=None, metavar="ZID",
-                   help="the session of the command reader that played commands go to, when several readers' clocks "
-                        "come (the sender's warning line names them)")
-    p.add_argument("--command-wait", type=float, default=recording.COMMAND_WAIT_S, metavar="S",
-                   help="with played commands: how long the playback waits for its command reader before the pace "
-                        "starts (default %(default)g s); it ends with one line if none comes")
     add_cuda_device(p)
     p.add_argument("--name", default="recorder", help="the node's name: its control topics "
                                                       "(xblick/<name>/control, xblick/<name>/status)")
