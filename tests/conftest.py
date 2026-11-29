@@ -21,6 +21,21 @@ from _pytest.faulthandler import fault_handler_stderr_fd_key
 
 from xblick.session import EXIT_WATCHDOG  # one thread for the whole process, started with its first session
 
+JAZZY_REASON = "Jazzy, not a target of 0.6"
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", f"jazzy: a test against ROS 2 Jazzy, skipped ({JAZZY_REASON})")
+
+
+def pytest_collection_modifyitems(config, items):
+    """The tests marked ``jazzy`` are skipped: 0.6 does not target Jazzy (docs/project/one-wire-format.md, section 1);
+    they stay as they were for a later bridge."""
+    for item in items:
+        if item.get_closest_marker("jazzy") is not None:
+            item.add_marker(pytest.mark.skip(reason=JAZZY_REASON))
+
+
 THREADS_END_S = 6.0  # how long a test's threads may take to end after its teardown (session.close waits up to 5 s)
 HANG_EXIT_S = 30.0   # the watchdog: this long after the test's timeout (pytest-timeout's turn first)
 
