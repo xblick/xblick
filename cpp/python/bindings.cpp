@@ -211,13 +211,16 @@ NB_MODULE(_core, m)
     nb::module_ protocol = m.def_submodule("protocol", "the wire protocol's names and versions (protocol.hpp)");
     protocol.attr("IMAGE_RAW") = std::string(p::kImageRaw);
     protocol.attr("COMPRESSED") = std::string(p::kCompressed);
-    protocol.attr("SHM") = std::string(p::kShm);
-    protocol.attr("CUDA") = std::string(p::kCuda);
+    protocol.attr("COMPRESSED_DEPTH") = std::string(p::kCompressedDepth);
+    protocol.attr("BUF_CPU") = std::string(p::kBufCpu);
+    protocol.attr("BUF_SHM") = std::string(p::kBufShm);
+    protocol.attr("BUF_CUDA") = std::string(p::kBufCuda);
+    protocol.attr("BUF") = std::string(p::kBuf);
+    protocol.attr("OWN") = std::string(p::kOwn);
     protocol.attr("CAMERA_INFO") = std::string(p::kCameraInfo);
     protocol.attr("INFO") = std::string(p::kInfo);
     protocol.attr("WANT") = std::string(p::kWant);
     protocol.attr("TF_STATIC") = std::string(p::kTfStatic);
-    protocol.attr("ADVANCED_PUBLISHER") = std::string(p::kAdvancedPublisher);
     protocol.attr("TF") = std::string(p::kTf);
     protocol.attr("IMU") = std::string(p::kImu);
     protocol.attr("DIAGNOSTICS") = std::string(p::kDiagnostics);
@@ -225,8 +228,6 @@ NB_MODULE(_core, m)
     protocol.attr("ODOM") = std::string(p::kOdom);
     protocol.attr("WRENCH") = std::string(p::kWrench);
     protocol.attr("CLOUD") = std::string(p::kCloud);
-    protocol.attr("CLOUD_SHM") = std::string(p::kCloudShm);
-    protocol.attr("CLOUD_CUDA") = std::string(p::kCloudCuda);
     protocol.attr("CLOUD_COMPRESSED") = std::string(p::kCloudCompressed);
     protocol.attr("CLOUD_RAYS") = std::string(p::kCloudRays);
     protocol.attr("SENT") = std::string(p::kSent);
@@ -251,7 +252,6 @@ NB_MODULE(_core, m)
     protocol.attr("SET_PARAMETERS") = std::string(p::kSetParameters);
     protocol.attr("SET_PARAMETERS_ATOMICALLY") = std::string(p::kSetParametersAtomically);
     protocol.attr("PARAMETER_EVENTS") = std::string(p::kParameterEvents);
-    protocol.attr("PARAMETERS_TOKEN") = std::string(p::kParametersToken);
     protocol.attr("SESSIONS") = std::string(p::kSessions);
     protocol.attr("PROGRAM") = std::string(p::kProgram);
     protocol.attr("COMMAND_FIELD") = std::string(p::kCommandField);
@@ -265,7 +265,7 @@ NB_MODULE(_core, m)
     protocol.attr("PROGRAM_VERSION") = p::kProgramVersion;
     protocol.attr("RING_VERSION") = xblick::kVersion;
     protocol.attr("DEFAULT_PORT") = p::kDefaultPort;
-    nb::dict types;  // type name -> (schema, Zenoh encoding)
+    nb::dict types;  // type name -> its schema in recordings: the ROS name (0.6: no versions, no encodings)
     for (const p::MessageType& t : {p::kImageType, p::kCompressedImageType, p::kCameraInfoType, p::kTFMessageType,
                                     p::kImuType, p::kDiagnosticArrayType, p::kShmImageType, p::kCudaImageType,
                                     p::kPointCloud2Type, p::kShmPointCloud2Type, p::kCudaPointCloud2Type,
@@ -288,7 +288,7 @@ NB_MODULE(_core, m)
                                     p::kGetControllerConfigResponseType, p::kGetConfigFileRequestType,
                                     p::kGetConfigFileResponseType})
     {
-        types[nb::str(std::string(t.name).c_str())] = nb::make_tuple(t.schema(), t.encoding());
+        types[nb::str(std::string(t.name).c_str())] = std::string(t.name);
     }
     protocol.attr("TYPES") = types;
 

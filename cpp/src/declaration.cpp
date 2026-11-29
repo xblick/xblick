@@ -100,14 +100,14 @@ namespace xblick
         }
     }  // namespace
 
-    std::string declaration_key(const std::string& zid)
+    std::string declaration_key(int domain, const std::string& zid)
     {
-        return std::string(p::kSessions) + "/" + zid + "/" + std::string(p::kProgram);
+        return ros::own_key(domain, std::string(p::kSessions) + "/" + zid + "/" + std::string(p::kProgram));
     }
 
     namespace detail
     {
-        void declare_program(zenoh::Session& session, std::string program, const std::string& version)
+        void declare_program(zenoh::Session& session, int domain, std::string program, const std::string& version)
         {
             const std::vector<std::string> command = command_line();
             if (program.empty())
@@ -116,7 +116,7 @@ namespace xblick
                 program = command.empty() ? "c++" : command.front().substr(command.front().rfind('/') + 1);
             }
             const std::string zid = session.get_zid().to_string();
-            const std::string key = declaration_key(zid);
+            const std::string key = declaration_key(domain, zid);
             auto declared = std::make_shared<Declared>();
             declared->fields = {{"v", static_cast<std::int64_t>(p::kProgramVersion)},
                                 {"kind", std::string("program")},

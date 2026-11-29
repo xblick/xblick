@@ -66,8 +66,8 @@ if (auto frame = images.latest(true, std::chrono::milliseconds(100)))
     use(frame->data(), frame->height, frame->width, frame->step, frame->encoding);
 ```
 
-`SubscriberOptions` has the same fields as the arguments in Python: `transport`, `local`, `cuda_device`, `max_hz`
-and `keep_recent`. `transport_reason()` states which transport the subscriber chose and why.
+`SubscriberOptions` has the same fields as the arguments in Python: `transport`, `local`, `cuda_device`, `max_hz`,
+`keep_recent` and `strict_hash`. `transport_reason()` states which transport the subscriber chose and why.
 `frame->age_at_send_ns()` returns the age at send.
 
 A partner stream pairs its samples with the frames of a primary stream, as Python's `PartnerHistory` does
@@ -89,7 +89,7 @@ is the measured period.
 ## Transforms, IMU and diagnostics
 
 ```cpp
-// the fixed poses between the camera's frames (p_parent = R p_child + t), on test/camera/tf_static
+// the fixed poses between the camera's frames (p_parent = R p_child + t), on ROS's /tf_static
 xblick::StaticTransformPublisher tf(session, "test/camera",
     {{{{now, "DepthCamera"}, "ColorCamera", xblick::Transform::from_matrix(rotation, {0.032, 0.002, 0.004})}}});
 
@@ -155,9 +155,10 @@ CameraInfo and are in `xblick::xblick`. Python has the same as `xblick.rectify`.
 `camera.hpp` has the two kinds of query that a program sends to other nodes. `xblick::ask` sends a read, such as an info
 record or a node's parameter values. It asks again until a first reply comes or the timeout passed. `xblick::ask_once`
 sends a command, such as a parameter set. It waits until the session knows a queryable for the key and then sends the
-command once to each queryable of the key. It never sends the command again. Zenoh's default query target delivers a
-query to every queryable of its key, as long as none of them is declared complete. No Durchblick queryable is declared
-complete. `xblick::ParameterClient` sends a set only after a read had exactly one answer and ended before its timeout.
+command once to each queryable of the key. It never sends the command again. A ROS service is a queryable declared
+complete on the service's key, and a call with an `xblick::Attach` (a `ros::Client`'s attachment) asks every such
+queryable (target ALL_COMPLETE), as a ROS client does. `xblick::ParameterClient` calls the six parameter services of a
+node this way. It sends a set only after a read had exactly one answer and ended before its timeout.
 This check is best effort. A second node that drops the read or starts after it still gets the set. So does a second
 node that a session just opened has not linked to yet. The set then names the node that answered the read and carries
 a deadline. A node on `xblick::Parameters` of 0.5.13 or later refuses a set meant for another node, or one past its
@@ -187,36 +188,54 @@ same functions in `xblick.session`.
 
 ## ROS 2
 
-A session takes part in ROS 2 by default ([Durchblick and ROS 2](../integrations/ros2.md)). `SessionOptions::ros`
-starts as `ros::from_environment()`: a part, unless `XBLICK_ROS` is `0`. `std::nullopt` turns it off.
-`Options::add_session_options()` adds `--no-ros`, `--ros` (does nothing), `--ros-domain`, `--ros-node`,
-`--ros-params-writable` and `--ros-clock` with the rules of Python, and `session_options()` fills in `ros`:
+Every program is a ROS 2 node on `rmw_zenoh`, and its publishers, subscribers and services are ROS entities
+([xblick and ROS 2](../integrations/ros2.md), [the wire specification](../project/one-wire-format-spec.md)). There is
+no other wire format. `SessionOptions::ros` holds the node's settings, by default `ros::default_options("")`: the
+domain of `ROS_DOMAIN_ID`, else 0. `Options::add_session_options()` adds `--ros-domain`, `--ros-node`,
+`--ros-params-writable`, `--ros-clock` and `--strict-hash` with the rules of Python, and `session_options()` fills
+in `ros`. `--no-ros`, `--ros` and the setting `XBLICK_ROS` of 0.5 end a program with one line.
 
 ```cpp
 xblick::Options options("xblick-mycam", "my camera");
-options.add_session_options();  // also --no-ros, --ros-domain, --ros-node, --ros-params-writable, --ros-clock
+options.add_session_options();  // also --ros-domain, --ros-node, --ros-params-writable, --ros-clock, --strict-hash
 options.parse(argc, argv);
 zenoh::Session session = xblick::open_session(options.session_options());
-// or without Options: .ros = xblick::ros::Options{.domain = 0, .node = "my_camera"}, or .ros = std::nullopt
+// or without Options: .ros = xblick::ros::Options{.domain = 0, .node = "my_camera"}
 ```
 
-The session is then a ROS node, and its publishers and parameters offer themselves to ROS while a ROS subscriber or
-client is there. Its first `Parameters` serve their services on that node, and a default node name becomes theirs.
-`ImageSubscriber` and `PointCloudSubscriber` read a stream's ROS topic with `Transport::Ros`, and a ROS topic of any
-name with a base that starts with `/`. `Transport::Auto` takes a stream's ROS topic when only a ROS node of another
-program publishes it ([Read a ROS camera](../integrations/ros2.md#read-a-ros-camera)).
-`SubscriberOptions::camera_info_topic` names a ROS camera_info topic, `Transport::RosCompressed` is
-image_transport's compressed topic and `Transport::RosCompressedDepth` its compressedDepth topic, whose frames
-`decompress()` reads (`compressed_depth()` parses the format). A `CameraPublisher` with `cuda_device` gives ROS readers that accept CUDA
-buffers its GPU frames as such (`ros::GpuLink`), and `CameraPublisher::ros_gpu_stats()` gives its counters
+The session's first `Parameters` serve their services on its node, and a default node name becomes theirs. A stream
+base without a leading `/` names the topics of one of our streams, `/<base>/image_raw`, `/<base>/image_raw/compressed`,
+`/<base>/image_raw/compressedDepth` (RVL) and `/<base>/camera_info`, or `/<base>/cloud` and its forms. A base that
+starts with `/` is a ROS topic of any name. `Transport::Auto` takes a stock ROS node's topic when no program of ours
+publishes the stream ([Read a ROS camera](../integrations/ros2.md#read-a-ros-camera)), first the image topic, then
+`compressed`, then `compressedDepth`. `Transport::CompressedDepth` reads `compressedDepth`, whose frames `decompress()`
+reads (`compressed_depth()` parses the format). `SubscriberOptions::camera_info_topic` names another camera_info topic.
+
+A reader subscribes with `*` in place of the type hash. A publisher of another hash gets one warning line, and its
+samples are decoded. `SubscriberOptions::strict_hash` (or `--strict-hash` for the whole program) stops the reader at
+once: `latest()` throws `ProtocolError` with both hashes. A sample of another hash that does not decode stops the
+reader the same way.
+
+A `CameraPublisher` with `cuda_device` gives stock readers that accept CUDA buffers its GPU frames as such
+(`ros::GpuLink`), and `CameraPublisher::ros_gpu_stats()` gives its counters
 ([GPU frames for ROS readers](../integrations/ros2.md#gpu-frames-for-ros-readers)). An `ImageSubscriber` with
-`cuda_device` takes the CUDA buffers of ROS publishers on its GPU as frames in device memory (`Frame::device_ptr`), and
+`cuda_device` takes the CUDA buffers of stock publishers on its GPU as frames in device memory (`Frame::device_ptr`), and
 `ImageSubscriber::ros_gpu_stats()` gives its counters
 ([GPU frames from ROS publishers](../integrations/ros2.md#gpu-frames-from-ros-publishers)). `ros::Subscriber` with a
 `cuda_device` and `ros_cuda::Receiver` are the parts below it.
-`xblick::ros::of(session)` is the session's part in ROS 2, null for a session without one. `xblick/ros.hpp` also has
-the keys, names, tokens, QoS strings and the attachment of `rmw_zenoh`, and `ros::Publisher`, `ros::Subscriber` and
-`ros::Service` for topics and services of your own.
+
+`xblick::ros::of(session)` is the session's node. `xblick/ros.hpp` also has the keys, addresses, names, tokens, type
+hashes, QoS strings and the attachment of `rmw_zenoh` (`ros::encode_attachment` writes every attachment: ROS's 33
+bytes, then our JSON object), and `ros::Publisher`, `ros::Subscriber`, `ros::Service` and `ros::Client` for topics
+and services of your own. `xblick::topics::ros_topic("track", 16282, "mask")` makes the ROS name
+`/track/t_3f9a/mask` from values.
+
+### Commands
+
+A command topic has a part `command`, such as `/<robot>/controller/<instance>/command` or `/<robot>/command/joints`.
+Its readers always stop at a publisher of another type hash. A command sample without our object after ROS's 33
+bytes, as a stock ROS node or `ros2 topic pub` sends it, is refused with one line (`ros::refuses_without_tail`). An
+option to accept such commands is [issue 52](https://github.com/xblick/xblick/issues/52).
 
 ## Messages
 
@@ -234,6 +253,6 @@ definitions (vision_msgs 4.1.1, in `tests/data/vision_msgs`).
 | `options.hpp` | `Options`: a program's command-line options, parsed and offered as its parameters ([a C++ program's options](parameters.md#a-c-programs-options-as-parameters)) |
 | `pairing.hpp` | `partner_of`, `partner_period_ns`: a partner stream's sample of a primary frame, by stamp |
 | `paths.hpp` | `cache_dir`, `data_dir`, `config_dir`, `check_node_name`: where a node keeps its files ([Where files are](files.md)), in `xblick::core` |
-| `protocol.hpp` | topic names, message types and versions |
+| `protocol.hpp` | topic names, addresses, message types and the versions of our records |
 | `ros.hpp`, `ros_gid.hpp` | ROS 2 on `rmw_zenoh`: keys, tokens, attachment, the session's part ([ROS 2](#ros-2)); the gid in `xblick::core` |
 | `ring.hpp`, `cuda_ring.hpp` | the rings |

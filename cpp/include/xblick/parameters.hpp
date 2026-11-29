@@ -13,21 +13,24 @@
 //                                            .read_only = true});           // applies at the next start
 //   params.check_overrides();   // all declared: unknown --param entries refused, --dump-params written
 //
-// Keys: <namespace>/<name>/{list_parameters, describe_parameters, get_parameters, get_parameter_types,
-// set_parameters, set_parameters_atomically} (queryables: request in the query's payload, response in the reply),
-// parameter_events (every node's ParameterEvent, as ROS's /parameter_events), liveliness token
-// <namespace>/<name>/parameters. A change is checked against the descriptor (type, range and step, choices,
+// The node is the ROS node /<namespace>/<name> (the program's own node for its first parameters, ros.hpp
+// Ros::parameters_node; a node of their own for further ones): the six rcl_interfaces services
+// /<node>/{list_parameters, describe_parameters, get_parameters, get_parameter_types, set_parameters,
+// set_parameters_atomically} on rmw_zenoh's keys (complete queryables, answered in Zenoh's thread and dropped at once;
+// request in the query's payload, response in the reply) and its events on ROS's /parameter_events, so that ros2 param
+// works on it (the spec's section 9.5). A change is checked against the descriptor (type, range and step, choices,
 // read_only: "read-only: applies at the next start"), then given to the parameter's writer, which may fail with a
 // reason; the event has every value that differs after it (a write may change another parameter).
 //
-// With a session that takes part in ROS 2 (--ros, ros.hpp) the node is the ROS node /<namespace>/<name> as well: the
-// six services on rmw_zenoh's keys (complete queryables, answered in Zenoh's thread and dropped at once) and its events
-// on ROS's /parameter_events, so that ros2 param works on it. Reads are answered. A ROS client's set is refused (every
-// parameter with "sets through ROS 2 are off on this node ...") unless the session was started with
-// --ros-params-writable; then it is executed unchecked (ROS has no node and no deadline: no CommandQuery) and
-// uncounted (every node of the name executes it), while --params-read-only, read-only parameters, types, ranges and
-// choices apply as always. A call without ROS's attachment or with a request that does not decode gets an error
-// reply. As Python's Parameters (docs/integrations/ros2.md).
+// Every request carries ROS's attachment; a call without it or with a request that does not decode gets an error
+// reply. Every reply carries our reply object after ROS's 33 bytes (this node's zid and clock: answer_attachment), so
+// that a sender of ours can address a command to it. A set whose request carries a command object of ours (rule
+// 5.2.4: xblick's ParameterClient) is a command: its node checked on receipt, its deadline just before its first
+// change (CommandQuery). A set without one (a ROS client's) is refused (every parameter with "sets through ROS 2 are
+// off on this node ...") unless the session was started with --ros-params-writable; then it is executed unchecked (no
+// node, no deadline) and uncounted (every node of the name executes it), while --params-read-only, read-only
+// parameters, types, ranges and choices apply as always. describe marks every parameter read-only for a request
+// without our object while sets through ROS are off. As Python's Parameters (docs/integrations/ros2.md).
 #pragma once
 
 #include <cstdint>
@@ -185,8 +188,7 @@ namespace xblick
         // The ROS services and events gone; the program's node given back (ros::Ros::release_parameters) and served
         // without parameters again (serve_none): ~Parameters, and a constructor that throws after taking the node.
         void release_ros();
-        void answer(const std::string& service, const zenoh::Query& query);
-        // A ROS client's call on ROS's key (--ros): parameters.cpp has the rules.
+        // A call on the service's key: parameters.cpp has the rules.
         void answer_ros(const std::string& service, const std::string& key, const zenoh::Query& query);
 
         std::string key_, name_;
@@ -201,9 +203,6 @@ namespace xblick
         // for the calls that run, so that none runs on a dying object (parameters.cpp).
         struct CallGuard;
         std::shared_ptr<CallGuard> calls_;
-        std::optional<zenoh::Publisher> events_;
-        std::vector<zenoh::Queryable<void>> queryables_;
-        std::optional<zenoh::LivelinessToken> token_;
         // A session in ROS 2: the program's ROS node (ros::Ros::parameters_node; a node of their own, ros_node_, for
         // further parameters of one program), its six parameter services on ROS's keys, its events on
         // /parameter_events (none without a part in ROS)
@@ -216,15 +215,18 @@ namespace xblick
         std::unique_ptr<ros::Publisher> ros_events_;
     };
 
-    // Another node's parameters over Zenoh (key: its <namespace>/<name>): each call queries <key>/<service>; throws
-    // if none or several answer within the timeout, or the node replies an error. A set goes to the node that
-    // answered the read before it, with a deadline when that node takes part (Python's ParameterClient);
-    // last_checked(): the node of the last set said that it checked node and deadline before applying it.
+    // Another node's parameters (key: its <namespace>/<name>, or a ROS node's fully qualified name /ns/name): each call
+    // is a ROS service call of /<node>/<service> by a client of this program's node (ros::Client, target
+    // ALL_COMPLETE); throws if none or several answer within the timeout, or the node replies an error. A set goes to
+    // the node that answered the read before it, with our command object (its node and a deadline) when that node
+    // takes part (Python's ParameterClient); last_checked(): the node of the last set said that it checked node and
+    // deadline before applying it.
     class ParameterClient
     {
     public:
         bool last_checked() const { return last_checked_; }
         ParameterClient(zenoh::Session& session, std::string key, std::uint32_t timeout_ms = 2000);
+        ~ParameterClient();
         ListParametersResponse list(const ListParametersRequest& request = {});
         DescribeParametersResponse describe(const std::vector<std::string>& names);
         GetParametersResponse get(const std::vector<std::string>& names);
@@ -234,10 +236,12 @@ namespace xblick
 
     private:
         std::vector<std::uint8_t> call(const std::string& service, const std::vector<std::uint8_t>& request);
+        ros::Client& client(const std::string& service);
         zenoh::Session& session_;
-        std::string key_;
+        std::string node_;  // fully qualified
         std::uint32_t timeout_ms_;
         bool last_checked_ = false;
+        std::map<std::string, std::unique_ptr<ros::Client>> clients_;
     };
 
     // Params files: a ROS params file's values for the node `node` (fully qualified), as the YAML scalars' text, in

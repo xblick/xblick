@@ -1,6 +1,6 @@
-// What the image and the point cloud streams share (camera.cpp, points.cpp; not installed): declaring publishers,
-// sending a sample with its attachment, keeping the newest received sample, choosing a transport from the publisher's
-// info record, and reading a frame or cloud out of a host or CUDA ring.
+// What the image and the point cloud streams share (camera.cpp, points.cpp; not installed): the stream's own keys,
+// our part of a frame's attachment, keeping the newest received sample, choosing a form from the publishers' info
+// records and tokens (the spec's section 7.3), and reading a frame or cloud out of a host or CUDA ring.
 #pragma once
 
 #include <atomic>
@@ -30,69 +30,63 @@
 namespace xblick::detail
 {
     std::int64_t now_ns();
-    std::string key(const std::string& base, std::string_view suffix);
-    // The key of a ring: its place after the representation's suffix (protocol.hpp): the host, a CUDA ring's GPU too.
-    std::string ring_key(const std::string& base, std::string_view suffix, const std::string& host);
-    std::string ring_key(const std::string& base, std::string_view suffix, const std::string& host,
-                         std::string_view gpu);
-    // The key of a stream publisher's liveliness token, <base>/info/<host>/<an id of its own> (protocol.hpp).
-    std::string alive_key(const std::string& base, const std::string& host);
-    // The key of a reader's want token, <base>/want/<host>/<an id of its own> (protocol.hpp).
-    std::string want_key(const std::string& base, const std::string& host);
-    // The UUID of the GPU of a publisher's CUDA ring (in its key and info record); throws without a CUDA driver.
+    // The topic /<base>/<suffix> of a stream base of ours (or of a ROS name, which is a topic itself).
+    std::string topic(const std::string& base, std::string_view suffix);
+    // The own key xblick/<domain>/<base>/<suffix> (spec section 11).
+    std::string own(const zenoh::Session& session, const std::string& base, std::string_view suffix);
+    // The own key of a stream publisher's liveliness token, <base>/info/<PC id>/<an id of its own>.
+    std::string alive_key(const zenoh::Session& session, const std::string& base, const std::string& host);
+    // The own key of a reader's want token, <base>/want/<PC id>/<an id of its own>.
+    std::string want_key(const zenoh::Session& session, const std::string& base, const std::string& host);
+    // The UUID of the GPU of a publisher's CUDA ring (in its info record); throws without a CUDA driver.
     std::string ring_gpu(const std::string& base, int cuda_device);
-    // A publisher of latest-value data: drops under congestion, never queues.
-    zenoh::Publisher declare(zenoh::Session& session, const std::string& key_expr, const protocol::MessageType& type);
-    bool matching(const std::optional<zenoh::Publisher>& publisher);
-    void put(zenoh::Publisher& publisher, std::vector<std::uint8_t>&& payload, const std::string& attachment);
-    // The attachment of a frame or cloud (protocol.hpp).
-    std::string attachment(std::int64_t seq, const std::string& source);
-    // with "zid": the publishing session's id (diagnostics: several sessions publish on one key)
-    std::string attachment(std::int64_t seq, const std::string& source, const std::string& zid);
 
-    // The attachment of one frame's or cloud's samples, made anew at each put (put below): each transport's
-    // publish_ns is when that sample went out, after its encoding or its copy into a ring; publish_called_ns when
-    // publish was called.
+    // Our object of a sample after ROS's 33 bytes (rule 5.2.2), with the publish time of each put (rule 5.1.8):
+    // publish_ns taken right before that sample's put (after its encoding or its copy into a ring); publish_called_ns
+    // when publish was called.
     struct FrameAttachment
     {
         std::int64_t seq = 0;
         std::string source;
         std::int64_t called_ns = 0;
+        std::string zid;  // diagnostics: the publishing session
 
-        std::string now() const;
+        std::string json(std::int64_t publish_ns) const;
+        ros::Publisher::Tail tail() const;
     };
     FrameAttachment frame_attachment(std::int64_t seq, const std::string& source);
-    // The payload is made (encoded, serialized) when this is called: the attachment's publish_ns is taken here.
-    void put(zenoh::Publisher& publisher, std::vector<std::uint8_t>&& payload, const FrameAttachment& attachment);
 
     struct Item
     {
         std::vector<std::uint8_t> payload;
-        std::string attachment;
+        std::string tail;  // our object after ROS's 33 bytes (empty: none)
         std::string key;
-        std::string encoding;
+        std::string hash;         // the publisher's type hash
+        std::string reader_hash;  // the reader's
+        bool other_hash = false;
         std::int64_t receive_ns = 0;
-        Transport transport = Transport::Auto;  // the transport it came by
-        // a ROS form's sample of a subscription with a cuda_device (ros::Subscriber): reads it when it is a CUDA buffer
+        Transport transport = Transport::Auto;  // the form it came by
+        // a stock publisher's sample of a subscription with a cuda_device (ros::Subscriber): reads it when it is a
+        // CUDA buffer
         std::shared_ptr<ros_cuda::Receiver> receiver;
     };
 
-    // How long a subscription that changes its transport keeps the old one for the new one's first frame; after
-    // that, as long again the new route's samples are compared with the newest frame kept, and a stamp at most as
-    // far behind it is the same frame.
+    // How long a subscription that changes its form keeps the old one for the new one's first frame; after that, as
+    // long again the new route's samples are compared with the newest frame kept, and a stamp at most as far behind
+    // it is the same frame.
     inline constexpr std::chrono::milliseconds kHandover{2000};
-    // A subscription that reads or looks for a ROS form and has no sample this long looks at ROS's graph once (as
-    // Python's WAIT_HINT_S); Auto on a ROS name looks at the graph this often besides when it changes.
+    // A subscription that reads or looks for a stock publisher's form and has no sample this long looks at ROS's
+    // graph once (as Python's WAIT_HINT_S); Auto on a ROS name looks at the graph this often besides when it changes.
     inline constexpr std::chrono::milliseconds kWaitHint{5000};
     inline constexpr std::chrono::milliseconds kRosRecheck{1000};
 
     // The newest sample of a stream, kept as received; take() hands it out once. The samples come by routes (a
-    // subscription's subscribers, numbered); those of `route` are kept. When a subscription changes its transport
-    // (move), it reads the old and the new route side by side until the new one delivers its first sample (or
-    // leave_old). From then on it reads only the new one: a sample of the old route is left out, also one that Zenoh
-    // hands over while the old subscriber is undeclared. While both routes are read, and after that for kHandover or
-    // until the new route passes the newest frame kept (a relay's ring lags the network by a frame or more), a sample
-    // whose header stamp is not newer than the newest one kept is the same frame by the other route and is left out
+    // subscription's subscribers, numbered); those of `route` are kept. When a subscription changes its form (move),
+    // it reads the old and the new route side by side until the new one delivers its first sample (or leave_old).
+    // From then on it reads only the new one: a sample of the old route is left out, also one that Zenoh hands over
+    // while the old subscriber is undeclared. While both routes are read, and after that for kHandover or until the
+    // new route passes the newest frame kept (a relay's ring lags the network by a frame or more), a sample whose
+    // header stamp is not newer than the newest one kept is the same frame by the other route and is left out
     // (duplicates). Only on the new route, a stamp more than kHandover of stamp time behind the newest one is a
     // restart of the stream (a camera or a simulation): it is kept and ends the window. The old route's frames of a
     // restart come again by the new route. So the stamps handed out during a move only grow, except after a restart
@@ -122,7 +116,6 @@ namespace xblick::detail
         // after the move: the new route's samples are compared with newest_stamp until then
         std::optional<std::chrono::steady_clock::time_point> compare_until;
 
-        void put(const zenoh::Sample& sample, Transport transport, int from);
         // Keeps `made`, a sample of route `from`, unless it is left out.
         void offer(std::shared_ptr<Item> made, int from);
         // The samples of `to` are kept from now on; with a route before it, that one's too until `to` delivers its
@@ -138,45 +131,48 @@ namespace xblick::detail
         void leave_old_locked();  // with `mutex` held
     };
 
-    // A ROS subscription (a ROS form, a session in ROS 2) to `topic`: each sample into `latest` (route `route`) as
-    // one of ours of `type` (its encoding), by `transport`, without our attachment (no seq, source or publish time).
-    // cuda_device: it takes CUDA buffers on that GPU (ros::Subscriber's; publishers: those known now), its samples
-    // carry the receiver. std::invalid_argument for a session that takes no part in ROS 2.
-    std::unique_ptr<ros::Subscriber> ros_subscriber(zenoh::Session& session, const std::string& topic,
-                                                    const protocol::MessageType& type, std::shared_ptr<Latest> latest,
-                                                    int route, Transport transport = Transport::Ros,
-                                                    std::optional<int> cuda_device = std::nullopt,
-                                                    const std::vector<ros::Token>& publishers = {});
-    // The GPU on which a ROS form of `type` is read as CUDA buffers by a subscriber that works on `cuda_device`:
-    // that one for sensor_msgs/msg/Image unless ros_cuda::kEnableEnv is 0, else none.
+    // A reader of `topic` (type, what it reads) whose samples go into `latest` (route `route`) as Items of
+    // `transport`. cuda_device: it takes CUDA buffers on that GPU (ros::Subscriber's; publishers: those known now),
+    // its samples carry the receiver.
+    std::unique_ptr<ros::Subscriber> stream_reader(zenoh::Session& session, const std::string& topic,
+                                                   const protocol::MessageType& type, ros::Reads reads,
+                                                   std::shared_ptr<Latest> latest, int route, Transport transport,
+                                                   std::optional<bool> strict,
+                                                   std::optional<int> cuda_device = std::nullopt,
+                                                   const std::vector<ros::Token>& publishers = {});
+    // The GPU on which a stock publisher's images are read as CUDA buffers by a subscriber that works on
+    // `cuda_device`: that one for sensor_msgs/msg/Image unless ros_cuda::kEnableEnv is 0, else none.
     std::optional<int> ros_cuda_device(const protocol::MessageType& type, std::optional<int> cuda_device);
 
-    // A form of a stream on ROS: its transport (Ros, RosCompressed), its topic and message type.
-    struct RosForm
+    // A form of a stream: its topic, the type of the topic and what the reader reads there.
+    struct Form
     {
         Transport transport;
         std::string topic;
         const protocol::MessageType* type;
+        ros::Reads reads = ros::Reads::Bytes;
     };
-    bool is_ros_form(Transport t);
+    // The forms of a stream (`forms`, in the order Auto takes them from stock publishers: `stock`).
+    struct Forms
+    {
+        std::vector<Form> all;
+        std::vector<Transport> stock;
+        const Form* of(Transport t) const;
+    };
 
     // What a subscriber reads, as Python's Subscription takes its arguments: a base with a leading '/' is a ROS topic
-    // (ros_topic; a session in ROS 2), read by Auto, Ros (and Raw: the topic itself) or, with `compressed_form`,
-    // Compressed (image_transport's compressed topic); `forms` the ROS forms in the order Auto takes them (none
-    // without a part in ROS 2, or for a base that is no ROS name, which then refuses a ROS form). std::invalid_argument
-    // for a ROS name without a part in ROS 2, a transport a ROS name has not, Ros without a part in ROS 2.
-    struct RosSetup
+    // (ros_topic), read by Auto, Raw (the topic itself), Compressed or CompressedDepth (image_transport's topics
+    // below it); a base without one is a stream of ours with every form. std::invalid_argument for a transport the
+    // kind or a ROS name has not.
+    struct Setup
     {
         std::string base;
         Transport transport;
         bool ros_topic = false;
-        std::vector<RosForm> forms;
+        Forms forms;
     };
-    // `our_suffix` and `type`: the stream's key below its base and type on ROS (image_raw, Image); `compressed_type`:
-    // the type of image_transport's compressed topic, null for a kind without one (clouds).
-    RosSetup ros_setup(zenoh::Session& session, const std::string& base, Transport transport, bool copy,
-                       std::string_view our_suffix, const protocol::MessageType& type,
-                       const protocol::MessageType* compressed_type);
+    // `image`: an image stream (else a point cloud stream).
+    Setup setup_of(const std::string& base, Transport transport, bool copy, bool image);
 
     // max_hz: so many frames skipped in a row with the stamp of the frame taken last are said once (Python's
     // camera.STUCK_FRAMES): the publisher's stamps do not advance.
@@ -185,10 +181,7 @@ namespace xblick::detail
     // The header stamp of a stream's sample, not decoded (every representation starts with std_msgs/Header).
     std::int64_t stamp_of(const Item& item);
 
-    // ProtocolError unless the sample is of this type and version.
-    void check_encoding(const Item& item, const protocol::MessageType& type);
-
-    // seq, publish_ns and source of a sample's attachment (empty if it has none); ProtocolError for another version.
+    // seq, publish_ns and source of a sample's object (empty if it has none).
     struct Meta
     {
         std::optional<std::int64_t> seq;
@@ -196,29 +189,29 @@ namespace xblick::detail
         std::string source;
     };
     Meta parse_attachment(const Item& item);
+    // Called in the catch of a sample that does not decode (rule 12.5): another type hash stops `subscription`
+    // (ProtocolError naming both hashes, thrown); the same hash rethrows the error.
+    class Subscription;
+    [[noreturn]] void undecodable(Subscription& subscription, const Item& item, const std::exception& error);
 
-    // The subscription of one stream: a Zenoh subscriber on the key of the transport in use, keeping the newest sample.
-    // With Transport::Auto the transport is chosen in a thread of its own from the publishers' info records (whose
-    // "kind" must be `kind`): `local` on a publisher's host, `remote` elsewhere. The thread chooses again whenever a
-    // publisher of the stream comes or goes (their liveliness tokens), so the order in which programs start does not
-    // matter. While the subscription moves to another transport it reads both routes and hands out each frame once.
-    //
-    // With ROS forms (ros_setup; a session in ROS 2), Auto reads a stream of ours that no publisher of ours answers
-    // from its ROS form when a ROS publisher of another program offers it (never our programs' ROS copies), and moves
-    // to ours once one answers. A ROS name (ros_topic) is read from ROS's publishers only: Auto takes the first form
-    // its publishers offer. After kWaitHint without a sample of a ROS form, ROS's graph is looked at once: a topic of
-    // another type (ProtocolError), or a ROS name that is no topic but has topics of the kind below it
-    // (std::invalid_argument naming them), is the error take() throws; nothing is chosen in its place.
+    // The subscription of one stream: a ros::Subscriber of the form in use, keeping the newest sample. With
+    // Transport::Auto the form is chosen in a thread of its own (rule 7.3): from the info records of the publishers of
+    // ours (whose "kind" must be `kind`), `local` on a publisher's PC, `remote` elsewhere; without one, from the stock
+    // publishers in ROS's graph (forms.stock in order; never our programs' publishers). The thread chooses again
+    // whenever a publisher comes or goes (their liveliness tokens), so the order in which programs start does not
+    // matter. While the subscription moves to another form it reads both routes and hands out each frame once.
+    // After kWaitHint without a sample of a stock publisher's form, ROS's graph is looked at once: a topic of another
+    // type (ProtocolError), or a ROS name that is no topic but has topics of the kind below it (std::invalid_argument
+    // naming them), is the error take() throws; nothing is chosen in its place.
     class Subscription
     {
     public:
-        using Suffix = std::function<std::string_view(Transport)>;
-        using Used = std::function<void(Transport)>;  // called after the subscription took a transport
+        using Used = std::function<void(Transport)>;  // called after the subscription took a form
 
-        Subscription(zenoh::Session& session, std::string base, std::string kind, Transport requested, Transport local,
-                     Transport remote, Suffix suffix, std::optional<int> cuda_device = std::nullopt,
+        Subscription(zenoh::Session& session, std::string kind, Setup setup, Transport local, Transport remote,
+                     std::optional<int> cuda_device = std::nullopt,
                      std::optional<Transport> remote_else = std::nullopt,  // where a source lacks `remote`
-                     std::vector<RosForm> ros_forms = {}, bool ros_topic = false, Used used = {});
+                     std::optional<bool> strict = std::nullopt, Used used = {});
         ~Subscription();
         Subscription(const Subscription&) = delete;
         Subscription& operator=(const Subscription&) = delete;
@@ -228,11 +221,11 @@ namespace xblick::detail
             std::shared_ptr<const Item> item;
             Transport transport;
         };
-        // The newest sample and the transport it came by; nullopt if there is none (yet), as latest() describes.
+        // The newest sample and the form it came by; nullopt if there is none (yet), as latest() describes.
         std::optional<Taken> take(bool consume, std::optional<std::chrono::milliseconds> timeout);
-        // A ring descriptor named another host (cannot be by the rings' keys): with Auto choose again (true), else
-        // throw.
-        bool moved(const std::string& host, Transport transport);
+        // Stops the subscription with `error` (a sample of another hash that does not decode: rule 12.5); take()
+        // throws it from now on.
+        void fail(std::exception_ptr error);
         // At most max_hz samples a second taken (camera.py's MaxRate): a sample is taken when its header stamp lies
         // in a later period of 1/max_hz s than the last one taken (periods from the epoch: the streams of one camera
         // take the same frames); the others are skipped before they are decoded. 0: every sample.
@@ -241,31 +234,30 @@ namespace xblick::detail
         // Keep the last n samples as they came, not decoded: a partner stream, read at the stamps of another's
         // (ImageSubscriber::at).
         void keep_recent(std::size_t n);
-        // The samples kept and the transport they came by (empty before a transport was chosen).
+        // The samples kept and the form they came by (empty before a form was chosen).
         std::optional<std::pair<std::vector<std::shared_ptr<const Item>>, Transport>> recent() const;
 
         std::optional<Transport> transport() const;
-        // Why Auto took the transport it took, e.g. "cuda (on this subscriber's GPU)"; empty before it chose.
+        // Why Auto took the form it took, e.g. "cuda (on this subscriber's GPU)"; empty before it chose.
         std::string transport_reason() const;
         std::uint64_t received() const;
         std::uint64_t overwritten() const;
         const std::string& base() const { return base_; }
         const std::string& host() const { return host_; }
-        const std::vector<RosForm>& ros_forms() const { return ros_forms_; }
+        const Forms& forms() const { return forms_; }
         bool ros_topic() const { return ros_topic_; }
-        // The publishers in ROS's graph (of `topic` or all) once the graph is made (for a ROS name or a ROS transport
-        // at the start, else at Auto's first need); none before.
+        // The publishers in ROS's graph (of `topic` or all) once the graph is made (for a ROS name at the start, else
+        // at Auto's first need); none before.
         std::vector<ros::Token> ros_publishers(const std::optional<std::string>& topic = std::nullopt) const;
-        // The receiver of the ROS form in use when it takes CUDA buffers, else null.
+        // The receiver of the form in use when it takes CUDA buffers, else null.
         std::shared_ptr<ros_cuda::Receiver> ros_receiver() const;
         std::chrono::steady_clock::time_point started() const { return started_; }
 
     private:
-        std::string key_of(Transport t, std::string_view gpu) const;
-        void use(Transport t, const std::string& gpu);
+        void use(Transport t, bool stock);
         void choose();
         void recheck();
-        bool choose_ros(bool foreign_only, const std::string& why);
+        bool choose_stock(const std::string& why);
         void check_ros();
 
         zenoh::Session& session_;
@@ -273,25 +265,24 @@ namespace xblick::detail
         std::string kind_;
         Transport requested_, local_, remote_;
         std::optional<Transport> remote_else_;
-        Suffix suffix_;
         std::optional<int> cuda_device_;
+        std::optional<bool> strict_;
         std::string reason_;
         std::string host_;
         mutable std::mutex mutex_;
         std::condition_variable chosen_cv_;
         std::optional<Transport> transport_;
-        std::vector<RosForm> ros_forms_;
+        Forms forms_;
         bool ros_topic_ = false;
         Used used_;
         const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
-        std::atomic<bool> ros_checked_{false};  // the graph looked at, once, for a ROS form that brought nothing
+        std::atomic<bool> ros_checked_{false};  // the graph looked at, once, for a stock form that brought nothing
+        std::atomic<bool> stock_{false};        // the form in use is a stock publisher's
         std::shared_ptr<ros::Graph> graph_;     // with mutex_
-        int ros_domain_ = 0;
-        std::optional<zenoh::Subscriber<void>> subscriber_;
-        std::unique_ptr<ros::Subscriber> ros_subscriber_;  // a ROS form
+        std::unique_ptr<ros::Subscriber> reader_;  // the form in use
         std::optional<zenoh::Subscriber<void>> alive_;  // the publishers' liveliness tokens
-        std::optional<zenoh::LivelinessToken> want_;  // asks this host's relay for the stream (chooser's thread)
-        std::optional<std::pair<Transport, std::string>> using_;  // transport and GPU of the subscriber in use
+        std::optional<zenoh::LivelinessToken> want_;  // asks this PC's relay for the stream (chooser's thread)
+        std::optional<std::pair<Transport, bool>> using_;  // form and stock of the reader in use
         int route_ = 0;
         std::mutex recheck_mutex_;
         std::condition_variable recheck_cv_;
@@ -309,6 +300,7 @@ namespace xblick::detail
         bool stuck_said_ = false;      // said once (kStuckFrames)
         std::atomic<std::uint64_t> skipped_max_hz_{0};
     };
+
 
     // The bytes of a frame or cloud read out of a ring: a copy (bytes, or a DeviceBuffer behind device_ptr) or, with
     // copy = false, a view that stays right while valid() holds.

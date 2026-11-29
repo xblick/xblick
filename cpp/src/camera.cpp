@@ -32,14 +32,10 @@ namespace xblick
     namespace detail
     {
         // declaration.cpp
-        void declare_program(zenoh::Session& session, std::string program, const std::string& version);
+        void declare_program(zenoh::Session& session, int domain, std::string program, const std::string& version);
     }
 
-    using detail::declare;
-    using detail::key;
-    using detail::matching;
     using detail::now_ns;
-    using detail::put;
 
     namespace
     {
@@ -185,29 +181,23 @@ namespace xblick
 
     namespace
     {
-        // A session just opened: its program's declaration, its part in ROS 2 with one line on stderr, as
-        // Python's open_from_args says it.
+        // A session just opened: its program's declaration (before its node's token, rule 4.10), its node in ROS 2
+        // with one line on stderr, as Python's open_from_args says it.
         void take_part(zenoh::Session& session, const SessionOptions& o)
         {
             if (o.declare)
             {
-                detail::declare_program(session, o.program, o.version);
+                detail::declare_program(session, o.ros.domain, o.program, o.version);
             }
-            if (o.ros)
+            ros::detail::take_part(session, o.ros, o.program);
+            const std::shared_ptr<ros::Ros> part = ros::of(session);
+            Parameters::serve_none(session, part);  // the node's services until its first Parameters
+            if (not o.program.empty())  // a program's session (Options::session_options), as Python's
             {
-                ros::detail::take_part(session, *o.ros, o.program);
-                const std::shared_ptr<ros::Ros> part = ros::of(session);
-                Parameters::serve_none(session, part);  // the node's services until its first Parameters
-                if (not o.program.empty())  // a program's session (Options::session_options), as Python's
-                {
-                    const std::string clock = part->clock().empty() ? "" : "; " + part->clock() + " on /clock";
-                    std::fprintf(stderr,
-                                 "%s: in ROS 2 as node %s on domain %d (rmw_zenoh keys besides our own%s; --no-ros: "
-                                 "none)\n",
-                                 o.program.c_str(), part->node().fully_qualified().c_str(), part->domain(),
-                                 clock.c_str());
-                    std::fflush(stderr);
-                }
+                const std::string clock = part->clock().empty() ? "" : "; " + part->clock() + " also on /clock";
+                std::fprintf(stderr, "%s: in ROS 2 as node %s on domain %d%s\n", o.program.c_str(),
+                             part->node().fully_qualified().c_str(), part->domain(), clock.c_str());
+                std::fflush(stderr);
             }
         }
     }  // namespace
@@ -425,178 +415,39 @@ namespace xblick
         PublisherOptions o;
         EncodingInfo enc{};
         std::string host;
-        std::optional<zenoh::Publisher> raw, compressed, shm, cuda, camera_info;
-        std::string shm_key, cuda_key;  // the rings' keys: with the host, the CUDA ring's with its GPU too
+        // /<base>/image_raw: its bytes (raw), its host ring's notes (shm), its GPU ring's notes (cuda), as offered
+        std::unique_ptr<ros::Publisher> raw;
+        // /<base>/image_raw/compressed (JPEG, PNG) or /<base>/image_raw/compressedDepth (RVL: spec section 10)
+        std::unique_ptr<ros::Publisher> compressed;
+        std::unique_ptr<ros::Publisher> camera_info;
+        bool rvl = false;
         detail::RingWriters rings;
         std::int64_t seq = 0;
         std::vector<std::string> offered;  // PublisherOptions::transports, checked (all if it was empty)
-        // --ros: image_raw, image_raw/compressed (jpeg, png) and camera_info on ROS's keys (null: not offered)
-        std::unique_ptr<ros::Publisher> ros_raw, ros_compressed, ros_info;
-        // the GPU link of ros_raw (ros.hpp GpuLink): with cuda_device, ROS readers that accept CUDA buffers get the
-        // frames in the CUDA ring as such (null: none); after ros_raw, so destroyed before it
-        std::unique_ptr<ros::GpuLink> ros_gpu;
-        // Last, so destroyed first, also when the constructor throws: Zenoh's threads answer <base>/info (and rays)
-        // from the members above, and undeclaring waits for a callback that runs (zenoh-c 1.10). Declared before them,
-        // a query during the destruction read freed members (a CUDA ring's server takes up to 200 ms to stop;
+        // the GPU link of `raw` (ros.hpp GpuLink): with cuda_device, stock readers that accept CUDA buffers get the
+        // frames in the CUDA ring as such (null: none); after raw, so destroyed before it
+        std::unique_ptr<ros::GpuLink> gpu;
+        // Last, so destroyed first, also when the constructor throws: Zenoh's threads answer <base>/info from the
+        // members above, and undeclaring waits for a callback that runs (zenoh-c 1.10). Declared before them, a
+        // query during the destruction read freed members (a CUDA ring's server takes up to 200 ms to stop;
         // xblick-relay 0.2.1 stopped with std::length_error).
         std::optional<zenoh::Queryable<void>> info_queryable;
         std::optional<zenoh::LivelinessToken> alive;  // tells subscribers that this publisher came (and went)
 
-        // each put takes it anew: each transport's publish_ns after its encoding or ring copy
+        // each put takes its own publish_ns: after its encoding or ring copy
         detail::FrameAttachment attachment() const
         {
             return detail::frame_attachment(seq, o.source);
         }
 
-        // Host representations of a frame (rows packed if the image has padding where a ring needs none). With
-        // `in_shm`, the frame is already in the host ring's slot `*in_shm` (image points there): only its descriptor
-        // goes out.
-        // A frame's way to ROS readers while the GPU link is on (GpuLink::plan): its plan, and the attachment of all
-        // its ROS samples.
-        struct LinkFrame
-        {
-            ros_cuda::Plan plan;
-            std::vector<std::uint8_t> attachment;
-        };
+        bool matched(ros::Address a) const { return raw and raw->matched(a); }
+        // somebody takes the image's bytes (K/_buf_cpu, or a private reader)
+        bool wants_raw() const { return raw and raw->matched(); }
+        bool wants_compressed() const { return compressed and compressed->matched(); }
 
-        // The frame in the CUDA ring's slot `w` to the GPU link's readers when it is on: the way of its CPU form then.
-        std::optional<LinkFrame> to_gpu_readers(const Written& w, std::uint32_t height, std::uint32_t width,
-                                                const Header& header, std::vector<std::string>& sent)
+        static void note(std::vector<std::string>& sent, const ros::Publisher& p, ros::Address a)
         {
-            if (not ros_gpu or not ros_wants(ros_raw))
-            {
-                return std::nullopt;
-            }
-            std::optional<ros_cuda::Plan> plan = ros_gpu->plan();
-            if (not plan)
-            {
-                return std::nullopt;
-            }
-            LinkFrame frame{std::move(*plan), ros_raw->attachment()};
-            const std::uint32_t row = width * static_cast<std::uint32_t>(enc.pixel_bytes());
-            const ros_cuda::ImageHeader h{header.stamp.sec, header.stamp.nanosec, header.frame_id, height, width,
-                                          o.encoding, 0, row};
-            for (std::string& key : ros_gpu->send_gpu(frame.plan, *rings.cuda, w.slot,
-                                                      static_cast<std::uint64_t>(row) * height, h, frame.attachment))
-            {
-                sent.push_back(std::move(key));
-            }
-            return frame;
-        }
-
-        // ROS readers take the image's bytes: on the key, or (GPU link on) those of the plan that take the CPU form
-        bool ros_raw_bytes(const LinkFrame* link) const
-        {
-            return ros_wants(ros_raw) and (link == nullptr or link->plan.needs_cpu());
-        }
-
-        void publish_host(const std::string& base, const HostImage& image, const Header& header,
-                          const detail::FrameAttachment& attachment, std::vector<std::string>& sent,
-                          std::span<const std::uint8_t> jpeg, const Written* in_shm = nullptr,
-                          const LinkFrame* link = nullptr)
-        {
-            const std::uint32_t row = image.width * static_cast<std::uint32_t>(enc.pixel_bytes());
-            const std::uint32_t step = image.step == 0 ? row : image.step;
-            if (step < row)
-            {
-                throw EncodingError("step " + std::to_string(step) + " is smaller than a row of " +
-                                    std::to_string(row) + " bytes");
-            }
-            const auto* pixels = static_cast<const std::uint8_t*>(image.data);
-            if (in_shm)
-            {
-                ShmImage d;
-                fill(d, header, image.height, image.width, row, *in_shm);
-                d.segment = rings.host->name();
-                put(*shm, d.serialize(), attachment);
-                sent.push_back(shm_key);
-            }
-            else if (matching(shm))
-            {
-                std::vector<std::uint8_t> packed;
-                const std::uint8_t* tight = pixels;
-                if (step != row)
-                {
-                    packed.resize(static_cast<std::size_t>(row) * image.height);
-                    for (std::uint32_t y = 0; y < image.height; ++y)
-                    {
-                        std::memcpy(packed.data() + static_cast<std::size_t>(y) * row,
-                                    pixels + static_cast<std::size_t>(y) * step, row);
-                    }
-                    tight = packed.data();
-                }
-                const std::uint64_t nbytes = static_cast<std::uint64_t>(row) * image.height;
-                const Written w = rings.host_ring(o.slots, nbytes).write(tight, nbytes);
-                ShmImage d;
-                fill(d, header, image.height, image.width, row, w);
-                d.segment = rings.host->name();
-                put(*shm, d.serialize(), attachment);
-                sent.push_back(shm_key);
-            }
-            if (matching(raw) or ros_raw_bytes(link))
-            {
-                Image m;
-                m.header = header;
-                m.height = image.height;
-                m.width = image.width;
-                m.encoding = o.encoding;
-                m.step = step;
-                m.data = std::span<const std::uint8_t>(pixels, static_cast<std::size_t>(step) * image.height);
-                if (link == nullptr)
-                {
-                    send(raw, ros_raw, m.serialize(), attachment, key(base, p::kImageRaw), sent);
-                }
-                else  // the GPU link on: ROS's samples on the buffer keys only, nothing on ROS's key
-                {
-                    std::vector<std::uint8_t> payload = m.serialize();
-                    if (ros_raw_bytes(link))
-                    {
-                        for (std::string& k : ros_gpu->send_cpu(link->plan, payload, link->attachment))
-                        {
-                            sent.push_back(std::move(k));
-                        }
-                    }
-                    if (matching(raw))
-                    {
-                        put(*raw, std::move(payload), attachment);
-                        sent.push_back(key(base, p::kImageRaw));
-                    }
-                }
-            }
-            if (matching(compressed) or ros_wants(ros_compressed))
-            {
-                send(compressed, ros_compressed,
-                     (jpeg.empty() ? compress(image, o.encoding, o.codec, o.jpeg_quality, header)
-                                   : jpeg_message(jpeg, o.encoding, header))
-                         .serialize(),
-                     attachment, key(base, p::kCompressed), sent);
-            }
-        }
-
-        static bool ros_wants(const std::unique_ptr<ros::Publisher>& publisher)
-        {
-            return publisher and publisher->matched();
-        }
-
-        // somebody takes image_raw, image_raw/compressed: ours or ROS's
-        bool wants_raw() const { return matching(raw) or ros_wants(ros_raw); }
-        bool wants_compressed() const { return matching(compressed) or ros_wants(ros_compressed); }
-
-        // A sample made once (encoded, serialized) to our key and to ROS's, each that has subscribers.
-        static void send(std::optional<zenoh::Publisher>& ours, const std::unique_ptr<ros::Publisher>& theirs,
-                         std::vector<std::uint8_t>&& payload, const detail::FrameAttachment& attachment,
-                         const std::string& our_key, std::vector<std::string>& sent)
-        {
-            if (ros_wants(theirs))
-            {
-                theirs->put(payload);  // copied into its sample
-                sent.push_back(theirs->key());
-            }
-            if (matching(ours))
-            {
-                put(*ours, std::move(payload), attachment);
-                sent.push_back(our_key);
-            }
+            sent.push_back(ros::address_key(p.key(), a));
         }
 
         void check_jpeg(std::span<const std::uint8_t> jpeg) const
@@ -620,11 +471,114 @@ namespace xblick
             d.seq = w.seq;
         }
 
-        std::vector<std::string> publish_host_frame(const std::string& base, const HostImage& image,
-                                                    const Header& header, const detail::FrameAttachment& attachment,
+        // The frame in the CUDA ring's slot `w` to the GPU link's readers when it is on (served in `message`).
+        void to_gpu_readers(const Written& w, std::uint32_t height, std::uint32_t width, const Header& header,
+                            ros::Publisher::Message& message, const ros::Publisher::Tail& tail,
+                            std::vector<std::string>& sent)
+        {
+            if (not gpu)
+            {
+                return;
+            }
+            const std::optional<ros_cuda::Plan> plan = gpu->plan();
+            if (not plan)
+            {
+                return;
+            }
+            const std::uint32_t row = width * static_cast<std::uint32_t>(enc.pixel_bytes());
+            const ros_cuda::ImageHeader h{header.stamp.sec, header.stamp.nanosec, header.frame_id, height, width,
+                                          o.encoding, 0, row};
+            for (std::string& key : gpu->send_gpu(*plan, *rings.cuda, w.slot, static_cast<std::uint64_t>(row) * height,
+                                                  h, message, tail))
+            {
+                sent.push_back(std::move(key));
+            }
+        }
+
+        // Host forms of a frame (rows packed if the image has padding where a ring needs none). With `in_shm`, the
+        // frame is already in the host ring's slot `*in_shm` (image points there): only its note goes out.
+        void publish_host(const HostImage& image, const Header& header, const detail::FrameAttachment& attachment,
+                          ros::Publisher::Message* message, std::vector<std::string>& sent,
+                          std::span<const std::uint8_t> jpeg, const Written* in_shm = nullptr)
+        {
+            const ros::Publisher::Tail tail = attachment.tail();
+            const std::uint32_t row = image.width * static_cast<std::uint32_t>(enc.pixel_bytes());
+            const std::uint32_t step = image.step == 0 ? row : image.step;
+            if (step < row)
+            {
+                throw EncodingError("step " + std::to_string(step) + " is smaller than a row of " +
+                                    std::to_string(row) + " bytes");
+            }
+            const auto* pixels = static_cast<const std::uint8_t*>(image.data);
+            if (message != nullptr and (in_shm or matched(ros::Address::Shm)))
+            {
+                Written w{};
+                if (in_shm)
+                {
+                    w = *in_shm;
+                }
+                else
+                {
+                    std::vector<std::uint8_t> packed;
+                    const std::uint8_t* tight = pixels;
+                    if (step != row)
+                    {
+                        packed.resize(static_cast<std::size_t>(row) * image.height);
+                        for (std::uint32_t y = 0; y < image.height; ++y)
+                        {
+                            std::memcpy(packed.data() + static_cast<std::size_t>(y) * row,
+                                        pixels + static_cast<std::size_t>(y) * step, row);
+                        }
+                        tight = packed.data();
+                    }
+                    const std::uint64_t nbytes = static_cast<std::uint64_t>(row) * image.height;
+                    w = rings.host_ring(o.slots, nbytes).write(tight, nbytes);
+                }
+                ShmImage d;
+                fill(d, header, image.height, image.width, row, w);
+                d.segment = rings.host->name();
+                if (message->put(ros::Address::Shm, d.serialize(), tail))
+                {
+                    note(sent, *raw, ros::Address::Shm);
+                }
+            }
+            if (message != nullptr and message->wants_bytes())
+            {
+                Image m;
+                m.header = header;
+                m.height = image.height;
+                m.width = image.width;
+                m.encoding = o.encoding;
+                m.step = step;
+                m.data = std::span<const std::uint8_t>(pixels, static_cast<std::size_t>(step) * image.height);
+                if (message->put(ros::Address::Cpu, m.serialize(), tail))
+                {
+                    note(sent, *raw, ros::Address::Cpu);
+                }
+            }
+            if (wants_compressed())
+            {
+                send_compressed((jpeg.empty() ? compress(image, o.encoding, o.codec, o.jpeg_quality, header)
+                                              : jpeg_message(jpeg, o.encoding, header))
+                                    .serialize(),
+                                attachment, sent);
+            }
+        }
+
+        void send_compressed(std::vector<std::uint8_t>&& payload, const detail::FrameAttachment& attachment,
+                             std::vector<std::string>& sent)
+        {
+            if (compressed->put(std::move(payload), attachment.tail()))
+            {
+                note(sent, *compressed, compressed->data_address());
+            }
+        }
+
+        std::vector<std::string> publish_host_frame(const HostImage& image, const Header& header,
+                                                    const detail::FrameAttachment& attachment,
                                                     std::span<const std::uint8_t> jpeg);
-        std::vector<std::string> publish_device_frame(const std::string& base, const DeviceImage& image,
-                                                      const Header& header, const detail::FrameAttachment& attachment,
+        std::vector<std::string> publish_device_frame(const DeviceImage& image, const Header& header,
+                                                      const detail::FrameAttachment& attachment,
                                                       std::span<const std::uint8_t> jpeg);
 
         CudaRingWriter& cuda_ring(std::uint64_t nbytes)
@@ -632,26 +586,31 @@ namespace xblick
             return rings.cuda_ring(*o.cuda_device, o.slots, nbytes);
         }
 
-        void publish_cuda_descriptor(const Written& w, std::uint32_t height,
-                                     std::uint32_t width, const Header& header,
-                                     const detail::FrameAttachment& attachment, std::vector<std::string>& sent)
+        void publish_cuda_note(const Written& w, std::uint32_t height, std::uint32_t width, const Header& header,
+                               const detail::FrameAttachment& attachment, ros::Publisher::Message& message,
+                               std::vector<std::string>& sent)
         {
             CudaImage d;
             fill(d, header, height, width, width * static_cast<std::uint32_t>(enc.pixel_bytes()), w);
             d.endpoint = rings.cuda->endpoint();
             d.device_uuid = rings.cuda->device_uuid();
-            put(*cuda, d.serialize(), attachment);
-            sent.push_back(cuda_key);
+            if (message.put(ros::Address::Cuda, d.serialize(), attachment.tail()))
+            {
+                note(sent, *raw, ros::Address::Cuda);
+            }
         }
 
-        void publish_camera_info(const std::string& base, const Header& header,
-                                 const detail::FrameAttachment& attachment, std::vector<std::string>& sent)
+        void publish_camera_info(const Header& header, const detail::FrameAttachment& attachment,
+                                 std::vector<std::string>& sent)
         {
-            if (o.camera_info and (matching(camera_info) or ros_wants(ros_info)))
+            if (camera_info and camera_info->matched())
             {
                 CameraInfo info = *o.camera_info;
-                info.header = header;  // ROS's too: each frame's camera_info with the image's header
-                send(camera_info, ros_info, info.serialize(), attachment, key(base, p::kCameraInfo), sent);
+                info.header = header;  // each frame's camera_info with the image's header
+                if (camera_info->put(info.serialize(), attachment.tail()))
+                {
+                    note(sent, *camera_info, ros::Address::Key);
+                }
             }
         }
     };
@@ -665,177 +624,149 @@ namespace xblick
         m.enc = encoding_info(m.o.encoding);
         m.host = host_id();
         m.offered = offered_transports(m.o);
+        m.rvl = m.o.codec == kRvl;
         const auto offers = [&m](const char* t) {
             return std::find(m.offered.begin(), m.offered.end(), t) != m.offered.end();
         };
-        if (offers("raw"))
+        if (offers("cuda"))
         {
-            m.raw = declare(session, key(base_, p::kImageRaw), p::kImageType);
+            detail::ring_gpu(base_, *m.o.cuda_device);  // the CUDA driver, now
+        }
+        if (offers("raw") or offers("shm") or offers("cuda"))
+        {
+            m.raw = ros::topic_publisher(session, detail::topic(base_, p::kImageRaw).substr(1), p::kImageType,
+                                         ros::kStreamQos,
+                                         ros::Addresses{.cpu = offers("raw"), .shm = offers("shm"),
+                                                        .cuda = offers("cuda")});
         }
         if (offers("compressed"))
         {
-            m.compressed = declare(session, key(base_, p::kCompressed), p::kCompressedImageType);
-        }
-        if (offers("shm"))
-        {
-            m.shm_key = detail::ring_key(base_, p::kShm, m.host);
-            m.shm = declare(session, m.shm_key, p::kShmImageType);
-        }
-        if (offers("cuda"))
-        {
-            m.cuda_key = detail::ring_key(base_, p::kCuda, m.host, detail::ring_gpu(base_, *m.o.cuda_device));
-            m.cuda = declare(session, m.cuda_key, p::kCudaImageType);
+            m.compressed = ros::topic_publisher(
+                session, detail::topic(base_, m.rvl ? p::kCompressedDepth : p::kCompressed).substr(1),
+                p::kCompressedImageType);
         }
         if (m.o.camera_info)
         {
-            m.camera_info = declare(session, key(base_, p::kCameraInfo), p::kCameraInfoType);
+            m.camera_info = ros::topic_publisher(session, detail::topic(base_, p::kCameraInfo).substr(1),
+                                                 p::kCameraInfoType);
         }
-        if (const std::shared_ptr<ros::Ros> part = ros::of(session))
+        bool gpu_link = false;
+        try
         {
-            // the network forms this publisher offers, on ROS's topics (a relay, rings only, offers none); RVL has no
-            // image_transport format
-            // through ros::mirror, as every other mirror: a key with a part "command" never goes to ROS
-            const auto publisher = [&](std::string_view suffix, const p::MessageType& type) {
-                return ros::mirror(session, key(base_, suffix), type);
-            };
-            if (offers("raw"))
-            {
-                m.ros_raw = publisher(p::kImageRaw, p::kImageType);
-            }
-            bool gpu_link = false;
-            try
-            {
-                gpu_link = m.ros_raw and m.o.cuda_device and ros_cuda::enabled_by_environment();
-            }
-            catch (const std::invalid_argument& error)
-            {
-                throw ros::RosError(error.what());
-            }
-            if (gpu_link)
-            {
-                // frames in the CUDA ring go to ROS readers that accept CUDA buffers as such (ros.hpp GpuLink)
-                m.ros_gpu = std::make_unique<ros::GpuLink>(session, *m.ros_raw, *m.o.cuda_device);
-            }
-            if (offers("compressed") and (m.o.codec == kJpeg or m.o.codec == kPng))
-            {
-                m.ros_compressed = publisher(p::kCompressed, p::kCompressedImageType);
-            }
-            if (m.o.camera_info and (m.ros_raw or m.ros_compressed))
-            {
-                m.ros_info = publisher(p::kCameraInfo, p::kCameraInfoType);
-            }
+            gpu_link = m.raw and offers("raw") and m.o.cuda_device and ros_cuda::enabled_by_environment();
         }
-        const std::string info_key = key(base_, p::kInfo);
+        catch (const std::invalid_argument& error)
+        {
+            throw ros::RosError(error.what());
+        }
+        if (gpu_link)
+        {
+            // frames in the CUDA ring go to stock readers that accept CUDA buffers as such (ros.hpp GpuLink)
+            m.gpu = std::make_unique<ros::GpuLink>(session, *m.raw, *m.o.cuda_device);
+        }
+        const std::string info_key = detail::own(session, base_, p::kInfo);
         m.info_queryable = session.declare_queryable(
             zenoh::KeyExpr(info_key),
             [this, info_key](const zenoh::Query& query) { query.reply(zenoh::KeyExpr(info_key), info_record()); },
             zenoh::closures::none);
-        m.alive.emplace(session.liveliness_declare_token(zenoh::KeyExpr(detail::alive_key(base_, m.host))));
+        m.alive.emplace(
+            session.liveliness_declare_token(zenoh::KeyExpr(detail::alive_key(session, base_, m.host))));
     }
 
     CameraPublisher::~CameraPublisher() = default;  // Impl's queryable and token go first (its last members)
 
-    namespace
-    {
-        // A sample to ROS's mirror of a key while a ROS subscriber is there (no mirror: nothing).
-        void to_ros(const std::unique_ptr<ros::Publisher>& mirror, const std::vector<std::uint8_t>& payload)
-        {
-            if (mirror and mirror->matched())
-            {
-                mirror->put(payload);
-            }
-        }
-    }  // namespace
-
     ImuPublisher::ImuPublisher(zenoh::Session& session, const std::string& camera)
-        : publisher_(declare(session, check_name(camera) + "/" + std::string(p::kImu), p::kImuType)),
-          ros_(ros::mirror(session, check_name(camera) + "/" + std::string(p::kImu), p::kImuType))
+        : publisher_(ros::topic_publisher(session, check_name(camera) + "/" + std::string(p::kImu), p::kImuType))
     {
     }
 
     bool ImuPublisher::subscribed() const
     {
-        return publisher_.get_matching_status().matching or (ros_ and ros_->matched());
+        return publisher_->matched();
     }
 
     void ImuPublisher::publish(const Imu& sample)
     {
-        std::vector<std::uint8_t> payload = sample.serialize();
-        to_ros(ros_, payload);
-        publisher_.put(zenoh::Bytes(std::move(payload)));
+        publisher_->put(sample.serialize());
     }
 
     DiagnosticsPublisher::DiagnosticsPublisher(zenoh::Session& session, const std::string& camera)
-        : publisher_(
-              declare(session, check_name(camera) + "/" + std::string(p::kDiagnostics), p::kDiagnosticArrayType)),
-          ros_(ros::mirror(session, check_name(camera) + "/" + std::string(p::kDiagnostics), p::kDiagnosticArrayType)),
+        : publisher_(std::make_unique<ros::Publisher>(session, *ros::of(session), ros::of(session)->node(),
+                                                      "/" + std::string(p::kDiagnostics),
+                                                      std::string(p::kDiagnosticArrayType.name))),
+          camera_(check_name(camera)),
           zid_(session.get_zid().to_string())
     {
     }
 
     void DiagnosticsPublisher::publish(const DiagnosticArray& diagnostics)
     {
-        std::vector<std::uint8_t> payload = diagnostics.serialize();
-        to_ros(ros_, payload);
-        put(publisher_, std::move(payload), detail::attachment(++seq_, "", zid_));
+        DiagnosticArray a = diagnostics;
+        for (DiagnosticStatus& s : a.status)
+        {
+            if (s.hardware_id.empty())
+            {
+                s.hardware_id = camera_;  // the spec's section 9.3: a reader of one camera keeps its statuses
+            }
+        }
+        detail::FrameAttachment attachment{++seq_, "", 0, zid_};
+        publisher_->put(a.serialize(), attachment.tail());
     }
 
     MessagePublisher::MessagePublisher(zenoh::Session& session, const std::string& key,
                                        const protocol::MessageType& type)
-        : publisher_(declare(session, check_name(key), type)), ros_(ros::mirror(session, check_name(key), type))
+        : publisher_(ros::topic_publisher(session, check_name(key), type)),
+          clock_(ros::clock_publisher(session, check_name(key), type))
     {
+    }
+
+    bool MessagePublisher::subscribed() const
+    {
+        return publisher_->matched() or (clock_ and clock_->matched());
     }
 
     void MessagePublisher::put(const std::vector<std::uint8_t>& payload)
     {
-        to_ros(ros_, payload);
-        publisher_.put(zenoh::Bytes(payload));
+        const detail::FrameAttachment attachment = detail::frame_attachment(++seq_, "");
+        if (clock_)
+        {
+            clock_->put(std::span<const std::uint8_t>(payload), attachment.tail());
+        }
+        publisher_->put(std::span<const std::uint8_t>(payload), attachment.tail());
     }
 
     TransformPublisher::TransformPublisher(zenoh::Session& session, const std::string& camera)
-        : publisher_(declare(session, check_name(camera) + "/" + std::string(p::kTf), p::kTFMessageType)),
-          ros_(ros::mirror_tf(session, false, check_name(camera) + "/" + std::string(p::kTf)))
+        : publisher_((check_name(camera), ros::tf_publisher(session, false)))
     {
     }
 
     void TransformPublisher::publish(const TFMessage& transforms)
     {
-        std::vector<std::uint8_t> payload = transforms.serialize();
-        to_ros(ros_, payload);
-        publisher_.put(zenoh::Bytes(std::move(payload)));
+        publisher_->put(transforms.serialize());
     }
 
     RobotStatePublisher::RobotStatePublisher(zenoh::Session& session, const std::string& robot)
         : session_(session),
           robot_(check_name(robot)),
-          joint_states_(declare(session, robot_ + "/" + std::string(p::kJointStates), p::kJointStateType)),
-          tf_(declare(session, robot_ + "/" + std::string(p::kTf), p::kTFMessageType)),
-          odom_(declare(session, robot_ + "/" + std::string(p::kOdom), p::kOdometryType)),
-          ros_joint_states_(ros::mirror(session, robot_ + "/" + std::string(p::kJointStates), p::kJointStateType)),
-          ros_tf_(ros::mirror_tf(session, false, robot_ + "/" + std::string(p::kTf))),
-          ros_odom_(ros::mirror(session, robot_ + "/" + std::string(p::kOdom), p::kOdometryType))
+          joint_states_(ros::topic_publisher(session, robot_ + "/" + std::string(p::kJointStates), p::kJointStateType)),
+          tf_(ros::tf_publisher(session, false)),
+          odom_(ros::topic_publisher(session, robot_ + "/" + std::string(p::kOdom), p::kOdometryType))
     {
     }
 
     void RobotStatePublisher::joint_states(const JointState& message)
     {
-        std::vector<std::uint8_t> payload = message.serialize();
-        to_ros(ros_joint_states_, payload);
-        joint_states_.put(zenoh::Bytes(std::move(payload)));
+        joint_states_->put(message.serialize());
     }
 
     void RobotStatePublisher::tf(const TFMessage& message)
     {
-        std::vector<std::uint8_t> payload = message.serialize();
-        to_ros(ros_tf_, payload);
-        tf_.put(zenoh::Bytes(std::move(payload)));
+        tf_->put(message.serialize());
     }
 
     void RobotStatePublisher::odom(const Odometry& message)
     {
-        std::vector<std::uint8_t> payload = message.serialize();
-        to_ros(ros_odom_, payload);
-        odom_.put(zenoh::Bytes(std::move(payload)));
+        odom_->put(message.serialize());
     }
 
     void RobotStatePublisher::wrench(const std::string& sensor, const WrenchStamped& message)
@@ -843,170 +774,82 @@ namespace xblick
         auto it = wrenches_.find(sensor);
         if (it == wrenches_.end())
         {
-            const std::string key = check_name(robot_ + "/" + std::string(p::kWrench) + "/" + sensor);
-            it = wrenches_.emplace(sensor, declare(session_, key, p::kWrenchStampedType)).first;
-            ros_wrenches_.emplace(sensor, ros::mirror(session_, key, p::kWrenchStampedType));
+            const std::string name = check_name(robot_ + "/" + std::string(p::kWrench) + "/" + sensor);
+            it = wrenches_.emplace(sensor, ros::topic_publisher(session_, name, p::kWrenchStampedType)).first;
         }
-        std::vector<std::uint8_t> payload = message.serialize();
-        to_ros(ros_wrenches_.at(sensor), payload);
-        it->second.put(zenoh::Bytes(std::move(payload)));
+        it->second->put(message.serialize());
     }
 
     StaticTransformPublisher::StaticTransformPublisher(zenoh::Session& session, const std::string& camera,
                                                        TFMessage transforms)
-        : key_(check_name(camera) + "/" + std::string(p::kTfStatic)), payload_(transforms.serialize())
+        : publisher_((check_name(camera), ros::tf_publisher(session, true)))
     {
-        // the queryables first: a subscriber that starts after the put asks for it
-        auto answer = [this](const zenoh::Query& query)
-        {
-            zenoh::Query::ReplyOptions options;
-            options.encoding = zenoh::Encoding(p::kTFMessageType.encoding());
-            query.reply(zenoh::KeyExpr(key_), zenoh::Bytes(payload_), std::move(options));
-        };
-        queryable_ = session.declare_queryable(zenoh::KeyExpr(key_), answer, zenoh::closures::none);
-        // zenoh-ext's AdvancedSubscriber (zenoh-bridge-ros2dds) asks <key>/@adv/** and takes the reply on the key
-        // itself, which lies outside the query's key: only a query with _anyke accepts it, another gets no reply
-        history_queryable_ = session.declare_queryable(
-            zenoh::KeyExpr(key_ + "/" + std::string(p::kAdvancedPublisher) + "/" + session.get_zid().to_string() +
-                           "/**"),
-            [answer](const zenoh::Query& query)
-            {
-                if (query.get_accepts_replies() == Z_REPLY_KEYEXPR_ANY)
-                {
-                    answer(query);
-                }
-            },
-            zenoh::closures::none);
-        zenoh::Session::PutOptions options;
-        options.encoding = zenoh::Encoding(p::kTFMessageType.encoding());
-        session.put(zenoh::KeyExpr(key_), zenoh::Bytes(payload_), std::move(options));
-        ros_ = ros::mirror_tf(session, true, key_);
-        if (ros_)
-        {
-            ros_->put(payload_);  // kept in its cache for later ROS subscribers
-        }
+        publisher_->put(transforms.serialize());  // kept in its cache for later readers
+    }
+
+    const std::string& StaticTransformPublisher::key() const
+    {
+        return publisher_->key();
     }
 
     struct StaticTransformSubscriber::Impl
     {
-        std::string key;
         mutable std::mutex mutex;
         std::optional<TFMessage> transforms;
-        std::exception_ptr error;
         std::uint64_t received = 0;
-        std::optional<zenoh::Subscriber<void>> subscriber;
-        std::atomic<bool> closed{false};
-        std::thread asker;
-        std::unique_ptr<ros::Subscriber> ros_subscriber;  // ros: ROS's /tf_static
-        bool merge = false;  // ros: every transform received, the newest per child frame
+        std::unique_ptr<ros::Subscriber> subscriber;  // ROS's /tf_static
 
-        void deliver(const std::string& encoding, std::vector<std::uint8_t> payload)
+        void deliver(std::vector<std::uint8_t> payload)
         {
+            TFMessage message = TFMessage::deserialize(payload);  // a failure: ros::Subscriber's rules (12.5)
             std::lock_guard lock(mutex);
-            try
+            if (transforms)  // every transform received, the newest per child frame
             {
-                if (encoding != p::kTFMessageType.encoding())
+                for (TransformStamped& t : message.transforms)
                 {
-                    throw ProtocolError(key + ": the publisher sends '" + encoding + "', this subscriber reads '" +
-                                        p::kTFMessageType.encoding() + "'");
+                    auto& known = transforms->transforms;
+                    const auto same = std::find_if(known.begin(), known.end(), [&](const TransformStamped& k) {
+                        return k.child_frame_id == t.child_frame_id;
+                    });
+                    same == known.end() ? known.push_back(std::move(t)) : void(*same = std::move(t));
                 }
-                TFMessage message = TFMessage::deserialize(payload);
-                if (merge and transforms)
-                {
-                    for (TransformStamped& t : message.transforms)
-                    {
-                        auto& known = transforms->transforms;
-                        const auto same = std::find_if(known.begin(), known.end(), [&](const TransformStamped& k) {
-                            return k.child_frame_id == t.child_frame_id;
-                        });
-                        same == known.end() ? known.push_back(std::move(t)) : void(*same = std::move(t));
-                    }
-                }
-                else
-                {
-                    transforms = std::move(message);
-                }
-                ++received;
             }
-            catch (...)
+            else
             {
-                error = std::current_exception();
+                transforms = std::move(message);
             }
+            ++received;
         }
     };
 
     StaticTransformSubscriber::StaticTransformSubscriber(zenoh::Session& session, const std::string& camera,
-                                                         std::chrono::milliseconds timeout, bool ros)
+                                                         std::chrono::milliseconds)
         : impl_(std::make_unique<Impl>())
     {
-        Impl& m = *impl_;
-        if (ros)
+        if (not camera.empty())
         {
-            const std::shared_ptr<ros::Ros> part = ros::of(session);
-            if (not part)
-            {
-                throw std::invalid_argument("reading ROS 2's /tf_static needs a session with --ros");
-            }
-            m.key = "/tf_static";
-            m.merge = true;
-            Impl* self = &m;
-            m.ros_subscriber = std::make_unique<ros::Subscriber>(
-                session, *part, part->node(), "/tf_static", std::string(p::kTFMessageType.name),
-                [self](std::vector<std::uint8_t>&& payload, const ros::Attachment&) {
-                    self->deliver(p::kTFMessageType.encoding(), std::move(payload));
-                },
-                ros::kTfStaticReadQos);
-            return;
+            check_name(camera);
         }
-        m.key = check_name(camera) + "/" + std::string(p::kTfStatic);
-        Impl* self = &m;
-        m.subscriber.emplace(session.declare_subscriber(
-            zenoh::KeyExpr(m.key),
-            [self](const zenoh::Sample& s) {
-                self->deliver(s.get_encoding().as_string(), s.get_payload().as_vector());
-            },
-            zenoh::closures::none));
-        m.asker = std::thread([self, &session, timeout] {
-            const auto deadline = std::chrono::steady_clock::now() + timeout;
-            while (not self->closed.load() and std::chrono::steady_clock::now() < deadline)
-            {
-                bool answered = false;
-                for (const auto& reply : replies(session, self->key, std::chrono::milliseconds(500)))
-                {
-                    if (reply.is_ok())
-                    {
-                        answered = true;
-                        self->deliver(reply.get_ok().get_encoding().as_string(),
-                                      reply.get_ok().get_payload().as_vector());
-                    }
-                }
-                if (answered)
-                {
-                    return;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-        });
+        const std::shared_ptr<ros::Ros> part = ros::of(session);
+        Impl* self = impl_.get();
+        impl_->subscriber = std::make_unique<ros::Subscriber>(
+            session, *part, part->node(), "/" + std::string(p::kTfStatic), std::string(p::kTFMessageType.name),
+            [self](std::vector<std::uint8_t>&& payload, const ros::Received&) { self->deliver(std::move(payload)); },
+            ros::kTfStaticReadQos);
     }
 
     StaticTransformSubscriber::~StaticTransformSubscriber()
     {
-        impl_->closed.store(true);
-        if (impl_->asker.joinable())
-        {
-            impl_->asker.join();
-        }
         impl_->subscriber.reset();
-        impl_->ros_subscriber.reset();
     }
 
     std::optional<TFMessage> StaticTransformSubscriber::latest() const
     {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->error)
+        if (const std::exception_ptr error = impl_->subscriber->error())
         {
-            std::rethrow_exception(impl_->error);
+            std::rethrow_exception(error);
         }
+        std::lock_guard lock(impl_->mutex);
         return impl_->transforms;
     }
 
@@ -1105,22 +948,27 @@ namespace xblick
     bool CameraPublisher::subscribed() const
     {
         const Impl& m = *impl_;
-        // a ROS camera_info reader counts too: its message is each frame's, with the frame's header (stamp), so a
-        // frame must be published for it; needs_pixels() leaves it out, and publish() then encodes no image
-        return m.wants_raw() or m.wants_compressed() or matching(m.shm) or matching(m.cuda) or
-               m.ros_wants(m.ros_info);
+        // a camera_info reader counts too: its message is each frame's, with the frame's header (stamp), so a frame
+        // must be published for it; needs_pixels() leaves it out, and publish() then encodes no image
+        return m.wants_raw() or m.wants_compressed() or m.matched(ros::Address::Shm) or
+               m.matched(ros::Address::Cuda) or (m.camera_info and m.camera_info->matched());
     }
 
     std::optional<ros_cuda::LinkStats> CameraPublisher::ros_gpu_stats() const
     {
         const Impl& m = *impl_;
-        return m.ros_gpu ? std::optional<ros_cuda::LinkStats>(m.ros_gpu->stats()) : std::nullopt;
+        return m.gpu ? std::optional<ros_cuda::LinkStats>(m.gpu->stats()) : std::nullopt;
     }
 
     std::string CameraPublisher::info_record() const
     {
         const Impl& m = *impl_;
-        const std::vector<std::string>& transports = m.offered;
+        std::vector<std::string> transports = m.offered;
+        if (m.rvl)  // the spec's section 9.1: RVL goes on compressedDepth
+        {
+            std::replace(transports.begin(), transports.end(), std::string("compressed"),
+                         std::string("compressed_depth"));
+        }
         // the ring's GPU, also before a reader made the ring exist (a subscriber's local Auto compares it with its own)
         std::string cuda_uuid = m.rings.uuid();
         if (cuda_uuid.empty() and m.o.cuda_device)
@@ -1153,26 +1001,28 @@ namespace xblick
         m.check_jpeg(jpeg);
         const Header header{Time::from_ns(stamp_ns.value_or(now_ns())), m.o.frame_id};
         ++m.seq;
-        return m.publish_host_frame(base_, image, header, m.attachment(), jpeg);
+        return m.publish_host_frame(image, header, m.attachment(), jpeg);
     }
 
     std::vector<std::string> CameraPublisher::publish(const HostImage& image, const Origin& origin)
     {
         Impl& m = *impl_;
         m.seq = origin.seq;
-        return m.publish_host_frame(base_, image, origin.header, detail::frame_attachment(origin.seq, origin.source),
-                                    {});
+        return m.publish_host_frame(image, origin.header, detail::frame_attachment(origin.seq, origin.source), {});
     }
 
-    std::vector<std::string> CameraPublisher::Impl::publish_host_frame(const std::string& base_,
-                                                                       const HostImage& image, const Header& header,
+    std::vector<std::string> CameraPublisher::Impl::publish_host_frame(const HostImage& image, const Header& header,
                                                                        const detail::FrameAttachment& attachment,
                                                                        std::span<const std::uint8_t> jpeg)
     {
         Impl& m = *this;
         std::vector<std::string> sent;
-        std::optional<LinkFrame> link;
-        if (matching(m.cuda))
+        std::optional<ros::Publisher::Message> message;
+        if (m.raw)
+        {
+            message.emplace(m.raw->message());  // one sequence number for the notes and the bytes (rule 5.1.7)
+        }
+        if (m.matched(ros::Address::Cuda))
         {
             const std::uint32_t row = image.width * static_cast<std::uint32_t>(m.enc.pixel_bytes());
             if (image.step != 0 and image.step != row)
@@ -1181,12 +1031,12 @@ namespace xblick
             }
             const std::uint64_t nbytes = static_cast<std::uint64_t>(row) * image.height;
             const Written w = m.cuda_ring(nbytes).write_host(image.data, nbytes);
-            m.publish_cuda_descriptor(w, image.height, image.width, header, attachment, sent);
+            m.publish_cuda_note(w, image.height, image.width, header, attachment, *message, sent);
             // in the CUDA ring anyway: the GPU link's readers get it from there (as Python's publisher)
-            link = m.to_gpu_readers(w, image.height, image.width, header, sent);
+            m.to_gpu_readers(w, image.height, image.width, header, *message, attachment.tail(), sent);
         }
-        m.publish_host(base_, image, header, attachment, sent, jpeg, nullptr, link ? &*link : nullptr);
-        m.publish_camera_info(base_, header, attachment, sent);
+        m.publish_host(image, header, attachment, message ? &*message : nullptr, sent, jpeg);
+        m.publish_camera_info(header, attachment, sent);
         return sent;
     }
 
@@ -1206,7 +1056,7 @@ namespace xblick
         }
         const Header header{Time::from_ns(stamp_ns.value_or(now_ns())), m.o.frame_id};
         ++m.seq;
-        return m.publish_device_frame(base_, image, header, m.attachment(), jpeg);
+        return m.publish_device_frame(image, header, m.attachment(), jpeg);
     }
 
     std::vector<std::string> CameraPublisher::publish(const DeviceImage& image, const Origin& origin)
@@ -1217,12 +1067,10 @@ namespace xblick
             throw std::invalid_argument("a device image needs a publisher with cuda_device");
         }
         m.seq = origin.seq;
-        return m.publish_device_frame(base_, image, origin.header,
-                                      detail::frame_attachment(origin.seq, origin.source), {});
+        return m.publish_device_frame(image, origin.header, detail::frame_attachment(origin.seq, origin.source), {});
     }
 
-    std::vector<std::string> CameraPublisher::Impl::publish_device_frame(const std::string& base_,
-                                                                         const DeviceImage& image,
+    std::vector<std::string> CameraPublisher::Impl::publish_device_frame(const DeviceImage& image,
                                                                          const Header& header,
                                                                          const detail::FrameAttachment& attachment,
                                                                          std::span<const std::uint8_t> jpeg)
@@ -1233,17 +1081,25 @@ namespace xblick
             static_cast<std::uint64_t>(image.width) * image.height * static_cast<std::uint64_t>(m.enc.pixel_bytes());
         CudaRingWriter& ring = m.cuda_ring(nbytes);
         const Written w = ring.write_device(image.ptr, nbytes, image.stream);
-        if (matching(m.cuda))
+        std::optional<ros::Publisher::Message> message;
+        if (m.raw)
         {
-            m.publish_cuda_descriptor(w, image.height, image.width, header, attachment, sent);
+            message.emplace(m.raw->message());
         }
-        // the GPU link (ros.hpp GpuLink): ROS readers that accept CUDA buffers get the frame as one, its message then
-        // on the buffer keys only; the CPU form only if another ROS reader needs it
-        const std::optional<LinkFrame> link = m.to_gpu_readers(w, image.height, image.width, header, sent);
-        const LinkFrame* way = link ? &*link : nullptr;
-        if (matching(m.shm))
+        if (m.matched(ros::Address::Cuda))
         {
-            // one download, straight into the host ring's next slot; the other CPU representations read it there
+            m.publish_cuda_note(w, image.height, image.width, header, attachment, *message, sent);
+        }
+        // the GPU link (ros.hpp GpuLink): stock readers that accept CUDA buffers get the frame as one; their bytes
+        // then not
+        if (message)
+        {
+            m.to_gpu_readers(w, image.height, image.width, header, *message, attachment.tail(), sent);
+        }
+        ros::Publisher::Message* msg = message ? &*message : nullptr;
+        if (m.matched(ros::Address::Shm))
+        {
+            // one download, straight into the host ring's next slot; the other CPU forms read it there
             HostRingWriter& host_ring = m.rings.pinned_host_ring(m.o.slots, nbytes);
             std::uint8_t* slot = host_ring.loan();
             try
@@ -1256,29 +1112,27 @@ namespace xblick
                 throw;
             }
             const Written in_shm = host_ring.commit(nbytes);
-            m.publish_host(base_, HostImage{slot, image.height, image.width, 0}, header, attachment, sent, jpeg,
-                           &in_shm, way);
+            m.publish_host(HostImage{slot, image.height, image.width, 0}, header, attachment, msg, sent, jpeg,
+                           &in_shm);
         }
-        else if (matching(m.raw) or m.ros_raw_bytes(way) or (m.wants_compressed() and jpeg.empty()))
+        else if ((msg != nullptr and msg->wants_bytes()) or (m.wants_compressed() and jpeg.empty()))
         {
-            std::vector<std::uint8_t> host(nbytes);  // one download for every CPU representation
+            std::vector<std::uint8_t> host(nbytes);  // one download for every CPU form
             ring.read_host(w.slot, host.data(), nbytes);
-            m.publish_host(base_, HostImage{host.data(), image.height, image.width, 0}, header, attachment, sent,
-                           jpeg, nullptr, way);
+            m.publish_host(HostImage{host.data(), image.height, image.width, 0}, header, attachment, msg, sent, jpeg);
         }
         else if (m.wants_compressed())
         {
-            m.send(m.compressed, m.ros_compressed, jpeg_message(jpeg, m.o.encoding, header).serialize(), attachment,
-                   key(base_, p::kCompressed), sent);
+            m.send_compressed(jpeg_message(jpeg, m.o.encoding, header).serialize(), attachment, sent);
         }
-        m.publish_camera_info(base_, header, attachment, sent);
+        m.publish_camera_info(header, attachment, sent);
         return sent;
     }
 
     bool CameraPublisher::needs_pixels() const
     {
         const Impl& m = *impl_;
-        return m.wants_raw() or matching(m.shm) or matching(m.cuda);
+        return m.wants_raw() or m.matched(ros::Address::Shm) or m.matched(ros::Address::Cuda);
     }
 
     std::vector<std::string> CameraPublisher::publish_jpeg(std::span<const std::uint8_t> jpeg,
@@ -1296,10 +1150,9 @@ namespace xblick
         std::vector<std::string> sent;
         if (m.wants_compressed())
         {
-            m.send(m.compressed, m.ros_compressed, jpeg_message(jpeg, m.o.encoding, header).serialize(), attachment,
-                   key(base_, p::kCompressed), sent);
+            m.send_compressed(jpeg_message(jpeg, m.o.encoding, header).serialize(), attachment, sent);
         }
-        m.publish_camera_info(base_, header, attachment, sent);
+        m.publish_camera_info(header, attachment, sent);
         return sent;
     }
 
@@ -1314,47 +1167,10 @@ namespace xblick
             case Transport::Raw: return "raw";
             case Transport::Shm: return "shm";
             case Transport::Cuda: return "cuda";
-            case Transport::Ros: return "ros";
-            case Transport::RosCompressed: return "ros_compressed";
-            case Transport::RosCompressedDepth: return "ros_compressed_depth";
+            case Transport::CompressedDepth: return "compressed_depth";
         }
         return "?";
     }
-
-    namespace
-    {
-        const p::MessageType& type_of(Transport t)
-        {
-            switch (t)
-            {
-                case Transport::Compressed: return p::kCompressedImageType;
-                case Transport::Raw: return p::kImageType;
-                case Transport::Ros: return p::kImageType;
-                case Transport::RosCompressed: return p::kCompressedImageType;
-                case Transport::RosCompressedDepth: return p::kCompressedImageType;
-                case Transport::Shm: return p::kShmImageType;
-                case Transport::Cuda: return p::kCudaImageType;
-                case Transport::Auto: break;
-            }
-            throw std::logic_error("no message type for auto");
-        }
-
-        std::string_view suffix_of(Transport t)
-        {
-            switch (t)
-            {
-                case Transport::Compressed: return p::kCompressed;
-                case Transport::Raw: return p::kImageRaw;
-                case Transport::Ros: return p::kImageRaw;
-                case Transport::RosCompressed: return p::kCompressed;
-                case Transport::Shm: return p::kShm;
-                case Transport::Cuda: return p::kCuda;
-                case Transport::RosCompressedDepth: break;  // a ROS form only: the subscription takes its topic
-                case Transport::Auto: break;
-            }
-            throw std::logic_error(std::string("no key of ours for transport ") + to_string(t));
-        }
-    }  // namespace
 
     namespace
     {
@@ -1374,7 +1190,7 @@ namespace xblick
         std::vector<zenoh::Reply> replies_with(const zenoh::Session& session, const std::string& selector,
                                                std::chrono::milliseconds timeout,
                                                const std::optional<std::vector<std::uint8_t>>& payload,
-                                               const std::optional<std::string>& attachment);
+                                               const std::optional<std::vector<std::uint8_t>>& attachment);
     }
 
     std::vector<zenoh::Reply> replies(const zenoh::Session& session, const std::string& selector,
@@ -1389,7 +1205,7 @@ namespace xblick
     std::vector<zenoh::Reply> replies_with(const zenoh::Session& session, const std::string& selector,
                                            std::chrono::milliseconds timeout,
                                            const std::optional<std::vector<std::uint8_t>>& payload,
-                                           const std::optional<std::string>& attachment)
+                                           const std::optional<std::vector<std::uint8_t>>& attachment)
     {
         struct State
         {
@@ -1411,6 +1227,7 @@ namespace xblick
         if (attachment)
         {
             options.attachment = zenoh::Bytes(*attachment);
+            options.target = Z_QUERY_TARGET_ALL_COMPLETE;  // a ROS service call (rule 9.5): every complete queryable
         }
         session.get(
             zenoh::KeyExpr(selector), "",
@@ -1446,13 +1263,21 @@ namespace xblick
                                   std::chrono::milliseconds timeout,
                                   const std::optional<std::vector<std::uint8_t>>& payload)
     {
+        return ask(session, selector, timeout, payload, Attach{});
+    }
+
+    std::vector<zenoh::Reply> ask(const zenoh::Session& session, const std::string& selector,
+                                  std::chrono::milliseconds timeout,
+                                  const std::optional<std::vector<std::uint8_t>>& payload, const Attach& attach)
+    {
         using clock = std::chrono::steady_clock;
         const auto end = clock::now() + timeout;
         while (true)
         {
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - clock::now());
             std::vector<zenoh::Reply> answers =
-                replies(session, selector, std::max(left, std::chrono::milliseconds(10)), payload);
+                replies_with(session, selector, std::max(left, std::chrono::milliseconds(10)), payload,
+                             attach ? std::optional<std::vector<std::uint8_t>>(attach("")) : std::nullopt);
             if (not answers.empty() or clock::now() >= end)
             {
                 return answers;
@@ -1466,17 +1291,18 @@ namespace xblick
         return not reply.is_ok() and reply.get_err().get_payload().as_string() == "Timeout";
     }
 
-    std::vector<zenoh::Reply> ask_once(const zenoh::Session& session, const std::string& selector,
-                                       std::chrono::milliseconds timeout,
-                                       const std::optional<std::vector<std::uint8_t>>& payload)
+    namespace
     {
-        using clock = std::chrono::steady_clock;
-        const auto end = clock::now() + timeout;
+        // Waits at most `timeout` until the session knows a queryable of `selector` (NotReached: nothing sent).
+        void wait_reached(const zenoh::Session& session, const std::string& selector,
+                          std::chrono::steady_clock::time_point end, std::chrono::milliseconds timeout)
         {
-            zenoh::Querier querier = session.declare_querier(zenoh::KeyExpr(selector));
+            zenoh::Session::QuerierOptions options;
+            options.target = Z_QUERY_TARGET_ALL_COMPLETE;
+            zenoh::Querier querier = session.declare_querier(zenoh::KeyExpr(selector), std::move(options));
             while (not querier.get_matching_status().matching)
             {
-                if (clock::now() >= end)
+                if (std::chrono::steady_clock::now() >= end)
                 {
                     throw NotReached("not sent: no node serves " + selector + " (none became known within " +
                                      std::to_string(timeout.count()) + " ms)");
@@ -1484,20 +1310,44 @@ namespace xblick
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }
-        return replies(session, selector, timeout, payload);
+    }  // namespace
+
+    std::vector<zenoh::Reply> ask_once(const zenoh::Session& session, const std::string& selector,
+                                       std::chrono::milliseconds timeout,
+                                       const std::optional<std::vector<std::uint8_t>>& payload)
+    {
+        return ask_once(session, selector, timeout, payload, std::nullopt, Attach{});
     }
 
     // ------------------------------------------------------------------- a command's node and deadline (0.5.13)
 
     namespace
     {
+        // The command object in an attachment: the rest after ROS's 33 bytes (rule 5.2). An attachment that is no
+        // ROS attachment but names the command field cannot be read (invalid); any other is none.
         CommandAttachment attachment_of(const std::optional<std::reference_wrapper<const zenoh::Bytes>>& a)
         {
             if (not a)
             {
                 return CommandAttachment{};
             }
-            return parse_command_attachment(a->get().as_string());
+            const std::vector<std::uint8_t> bytes = a->get().as_vector();
+            try
+            {
+                return parse_command_attachment(ros::decode_attachment(bytes).tail);
+            }
+            catch (const ros::RosError& error)
+            {
+                const std::string text(bytes.begin(), bytes.end());
+                if (text.find(std::string("\"") + std::string(p::kCommandField) + "\"") == std::string::npos)
+                {
+                    return CommandAttachment{};
+                }
+                CommandAttachment invalid;
+                invalid.kind = CommandAttachment::Kind::invalid;
+                invalid.problem = std::string("its attachment is no ROS attachment: ") + error.what();
+                return invalid;
+            }
         }
 
         std::string error_schema(const zenoh::Reply& reply)
@@ -1566,30 +1416,34 @@ namespace xblick
                                        const std::optional<std::vector<std::uint8_t>>& payload,
                                        const std::optional<CommandTarget>& to)
     {
-        if (not to)
+        return ask_once(session, selector, timeout, payload, to, Attach{});
+    }
+
+    std::vector<zenoh::Reply> ask_once(const zenoh::Session& session, const std::string& selector,
+                                       std::chrono::milliseconds timeout,
+                                       const std::optional<std::vector<std::uint8_t>>& payload,
+                                       const std::optional<CommandTarget>& to, const Attach& attach)
+    {
+        // as replies(): the attachment taken last, so that the deadline is never later than the time Zenoh ends the
+        // query
+        const auto end = std::chrono::steady_clock::now() + timeout;
+        wait_reached(session, selector, end, timeout);
+        std::string tail;
+        if (to)
         {
-            return ask_once(session, selector, timeout, payload);
+            tail = json::write({{std::string(p::kCommandField), static_cast<std::int64_t>(p::kCommandVersion)},
+                                {"node", to->node},
+                                {"deadline_ns", to->deadline_ns(timeout)}});
         }
-        // as the overload without a target (replies), the attachment taken last: the deadline is never later than
-        // the time Zenoh ends the query
-        using clock = std::chrono::steady_clock;
-        const auto end = clock::now() + timeout;
+        std::optional<std::vector<std::uint8_t>> attachment;
+        if (attach)
         {
-            zenoh::Querier querier = session.declare_querier(zenoh::KeyExpr(selector));
-            while (not querier.get_matching_status().matching)
-            {
-                if (clock::now() >= end)
-                {
-                    throw NotReached("not sent: no node serves " + selector + " (none became known within " +
-                                     std::to_string(timeout.count()) + " ms)");
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
+            attachment = attach(tail);
         }
-        const std::string attachment = json::write({{std::string(p::kCommandField),
-                                                     static_cast<std::int64_t>(p::kCommandVersion)},
-                                                    {"node", to->node},
-                                                    {"deadline_ns", to->deadline_ns(timeout)}});
+        else if (not tail.empty())
+        {
+            attachment = std::vector<std::uint8_t>(tail.begin(), tail.end());
+        }
         return replies_with(session, selector, timeout, payload, attachment);
     }
 
@@ -1676,7 +1530,7 @@ namespace xblick
                                         std::chrono::milliseconds timeout)
     {
         std::vector<std::string> records;
-        for (const auto& reply : replies(session, key(check_name(base), p::kInfo), timeout))
+        for (const auto& reply : replies(session, detail::own(session, check_name(base), p::kInfo), timeout))
         {
             if (reply.is_ok())
             {
@@ -1721,90 +1575,68 @@ namespace xblick
     FrameMeta parse_frame_attachment(const std::string& attachment)
     {
         detail::Item item;
-        item.attachment = attachment;
-        item.key = "attachment";
+        if (ros::tail_is_ours(attachment))
+        {
+            item.tail = attachment;
+        }
         const detail::Meta meta = detail::parse_attachment(item);
         return FrameMeta{meta.seq, meta.publish_ns, meta.source};
     }
+
+    namespace detail
+    {
+        // A sample that does not decode (rule 12.5): with another type hash the subscription stops with a
+        // ProtocolError naming both hashes; with the same hash the error as it is (one sample).
+        [[noreturn]] void undecodable(Subscription& subscription, const Item& item, const std::exception& error)
+        {
+            if (not item.other_hash)
+            {
+                throw;
+            }
+            const ProtocolError stopped(subscription.base() + ": a sample of type hash " + item.hash +
+                                        " does not decode as this reader's type (" + item.reader_hash + "): " +
+                                        error.what());
+            subscription.fail(std::make_exception_ptr(stopped));
+            throw stopped;
+        }
+    }  // namespace detail
 
     struct ImageSubscriber::Impl
     {
         SubscriberOptions o;
         zenoh::Session& session;
         std::shared_ptr<detail::Latest> info_latest;
-        // a ROS form's camera_info, while one is read (used); before `subscription`, which is destroyed first (its
-        // chooser thread makes and drops it)
-        mutable std::mutex info_mutex;
-        std::unique_ptr<ros::Subscriber> ros_info;
+        std::string info_topic;
+        std::unique_ptr<ros::Subscriber> info_subscriber;
         mutable std::atomic<bool> info_hinted{false};
-        std::optional<zenoh::Subscriber<void>> info_subscriber;  // our key's
         detail::Subscription subscription;
         detail::RingReaders rings;
         std::atomic<std::uint64_t> stale{0};
         std::atomic<std::uint64_t> decoded{0};
 
-        Impl(zenoh::Session& session_, detail::RosSetup setup, SubscriberOptions options)
+        Impl(zenoh::Session& session_, detail::Setup setup, SubscriberOptions options)
             : o(std::move(options)),
               session(session_),
               info_latest(o.camera_info ? std::make_shared<detail::Latest>() : nullptr),
-              subscription(session_, setup.base, "image", setup.transport, o.local, o.remote, suffix_of, o.cuda_device,
-                           std::nullopt, std::move(setup.forms), setup.ros_topic,
-                           [this](Transport t) { used(t); })
+              subscription(session_, "image", std::move(setup), o.local, o.remote, o.cuda_device, std::nullopt,
+                           o.strict_hash)
         {
         }
 
-        // The ROS topic of the camera_info read with a ROS form: the one named, else image_transport's beside the
-        // image topic; empty without camera_info or a ROS form.
-        std::string info_topic() const
-        {
-            if (not info_latest or subscription.ros_forms().empty())
-            {
-                return "";
-            }
-            return o.camera_info_topic.empty() ? ros::camera_info_topic(subscription.ros_forms().front().topic)
-                                               : o.camera_info_topic;
-        }
-
-        // A ROS form taken: its camera_info read from ROS too; our form taken: no longer.
-        void used(Transport t)
-        {
-            if (not info_latest)
-            {
-                return;
-            }
-            std::lock_guard lock(info_mutex);
-            if (detail::is_ros_form(t) and not ros_info)
-            {
-                ros_info = detail::ros_subscriber(session, info_topic(), p::kCameraInfoType, info_latest, 0);
-            }
-            else if (not detail::is_ros_form(t) and ros_info)
-            {
-                ros_info.reset();
-            }
-        }
-
-        // Once, while a ROS form is read and frames came for kWaitHint but no camera_info: one line naming the
-        // CameraInfo topics in ROS's graph (none is taken in its place).
+        // Once, while a stock publisher's form is read and frames came for kWaitHint but no camera_info: one line
+        // naming the CameraInfo topics in ROS's graph (none is taken in its place).
         void hint_info() const
         {
-            {
-                std::lock_guard lock(info_mutex);
-                if (not ros_info)
-                {
-                    return;
-                }
-            }
-            if (info_hinted.load() or subscription.received() == 0 or
+            if (info_hinted.load() or subscription.received() == 0 or not subscription.ros_topic() or
                 std::chrono::steady_clock::now() - subscription.started() < detail::kWaitHint)
             {
                 return;
             }
             info_hinted.store(true);
-            const std::string topic = info_topic();
             std::set<std::string> others;
             for (const ros::Token& t : subscription.ros_publishers())
             {
-                if (t.type_name == std::string(p::kCameraInfoType.name) and t.topic and *t.topic != topic)
+                if (t.type_name == std::string(p::kCameraInfoType.name) and t.topic and *t.topic != info_topic)
                 {
                     others.insert(*t.topic);
                 }
@@ -1815,7 +1647,7 @@ namespace xblick
                 list += (list.empty() ? "" : ", ") + other;
             }
             const std::string line =
-                subscription.base() + ": frames, but no CameraInfo on " + topic +
+                subscription.base() + ": frames, but no CameraInfo on " + info_topic +
                 (o.camera_info_topic.empty() ? " (ROS's convention: camera_info beside the image topic)" : "") +
                 (others.empty() ? "; ROS's graph has no other CameraInfo topic"
                                 : "; CameraInfo topics in ROS's graph: " + list +
@@ -1838,28 +1670,22 @@ namespace xblick
         if (not options.camera_info_topic.empty())
         {
             ros::check_ros_name(options.camera_info_topic, "camera_info topic");
-            if (not(ros::is_topic(base) or options.transport == Transport::Ros or
-                    options.transport == Transport::Auto))
-            {
-                throw std::invalid_argument("camera_info " + options.camera_info_topic +
-                                            ": a ROS topic, for a ROS form (a base with a leading /, transport ros or "
-                                            "auto), not transport " + to_string(options.transport));
-            }
             options.camera_info = true;
         }
-        detail::RosSetup setup = detail::ros_setup(session, base, options.transport, options.copy, p::kImageRaw,
-                                                   p::kImageType, &p::kCompressedImageType);
-        const bool ours = options.camera_info and not setup.ros_topic and options.transport != Transport::Ros;
+        detail::Setup setup = detail::setup_of(base, options.transport, options.copy, true);
+        const bool ros_topic = setup.ros_topic;
         impl_ = std::make_unique<Impl>(session, std::move(setup), std::move(options));
         Impl& m = *impl_;
         m.subscription.limit_rate(m.o.max_hz);
         m.subscription.keep_recent(m.o.keep_recent);
-        if (ours)  // our key's camera_info (a ROS form's comes with it: Impl::used)
+        if (m.info_latest)
         {
-            auto target = m.info_latest;
-            m.info_subscriber.emplace(session.declare_subscriber(
-                zenoh::KeyExpr(key(m.subscription.base(), p::kCameraInfo)),
-                [target](const zenoh::Sample& s) { target->put(s, Transport::Auto, 0); }, zenoh::closures::none));
+            // the stream's /<base>/camera_info, image_transport's beside a ROS name's image topic, or the one named
+            m.info_topic = not m.o.camera_info_topic.empty() ? m.o.camera_info_topic
+                           : ros_topic ? ros::camera_info_topic(m.subscription.base())
+                                       : detail::topic(m.subscription.base(), p::kCameraInfo);
+            m.info_subscriber = detail::stream_reader(session, m.info_topic, p::kCameraInfoType, ros::Reads::Bytes,
+                                                      m.info_latest, 0, Transport::Auto, m.o.strict_hash);
         }
     }
 
@@ -1904,14 +1730,31 @@ namespace xblick
         {
             throw std::logic_error("this subscriber was created without camera_info = true");
         }
+        if (const std::exception_ptr error = impl_->info_subscriber->error())
+        {
+            std::rethrow_exception(error);
+        }
         auto item = impl_->info_latest->take(false, std::nullopt);
         if (not item)
         {
             impl_->hint_info();
             return std::nullopt;
         }
-        detail::check_encoding(*item, p::kCameraInfoType);
-        return CameraInfo::deserialize(item->payload);
+        try
+        {
+            return CameraInfo::deserialize(item->payload);
+        }
+        catch (const std::exception& error)
+        {
+            if (item->other_hash)
+            {
+                impl_->info_subscriber->fail(std::make_exception_ptr(
+                    ProtocolError(impl_->info_topic + ": a sample of type hash " + item->hash +
+                                  " does not decode as this reader's (" + item->reader_hash + "): " + error.what())));
+                std::rethrow_exception(impl_->info_subscriber->error());
+            }
+            throw;
+        }
     }
 
     std::optional<Frame> ImageSubscriber::latest(bool consume, std::optional<std::chrono::milliseconds> timeout)
@@ -1982,7 +1825,8 @@ namespace xblick
     {
         Impl& m = *impl_;
         const detail::Item& item = *held;
-        detail::check_encoding(item, type_of(t));
+        try
+        {
 
         Frame f;
         f.key = item.key;
@@ -1992,7 +1836,7 @@ namespace xblick
         f.publish_ns = meta.publish_ns;
         f.source = meta.source;
 
-        if (t == Transport::Compressed or t == Transport::RosCompressed or t == Transport::RosCompressedDepth)
+        if (t == Transport::Compressed or t == Transport::CompressedDepth)
         {
             const CompressedImage message = CompressedImage::deserialize(item.payload);
             DecodedImage d = decompress(message);
@@ -2005,9 +1849,9 @@ namespace xblick
             ++m.decoded;
             return f;
         }
-        if (t == Transport::Ros and item.receiver)
+        if (t == Transport::Raw and item.receiver)
         {
-            // a ROS publisher's CUDA buffer (ros_cuda.hpp Receiver): copied onto this subscriber's GPU
+            // a stock publisher's CUDA buffer (ros_cuda.hpp Receiver): copied onto this subscriber's GPU
             if (const auto buffer_form = ros_cuda::parse_image_payload(item.payload.data(), item.payload.size()))
             {
                 const ros_cuda::ImageHeader& h = buffer_form->header;
@@ -2053,7 +1897,7 @@ namespace xblick
                 return f;
             }
         }
-        if (t == Transport::Raw or t == Transport::Ros)
+        if (t == Transport::Raw)
         {
             const Image message = Image::deserialize(item.payload);
             if (message.is_bigendian)
@@ -2093,8 +1937,7 @@ namespace xblick
         }
         if (d->host != m.subscription.host())
         {
-            m.subscription.moved(d->host, t);
-            return std::nullopt;
+            return std::nullopt;  // a note of another PC is dropped (rule 6.2.7)
         }
         const EncodingInfo enc = encoding_info(d->encoding);
         const std::uint32_t row = d->width * static_cast<std::uint32_t>(enc.pixel_bytes());
@@ -2124,5 +1967,10 @@ namespace xblick
         f.valid = std::move(data->valid);
         ++m.decoded;
         return f;
+        }
+        catch (const std::exception& error)
+        {
+            detail::undecodable(m.subscription, item, error);
+        }
     }
 }  // namespace xblick

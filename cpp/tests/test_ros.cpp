@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -235,9 +236,150 @@ namespace
         check(not foreign, "never as a foreign one: held until the declarations are known");
     }
 
+    // The publisher and reader rules of 0.6 on one session: addresses, one sequence number per message, the
+    // private address of a reader with another backends part, a different hash (warned, strict), a command without
+    // our object (refused).
+    void wire_rules(zenoh::Session& session, ros::Ros& part)
+    {
+        const std::string image = "sensor_msgs/msg/Image";
+        struct Seen
+        {
+            std::mutex mutex;
+            std::vector<std::pair<std::string, std::int64_t>> samples;  // key, seq
+            std::vector<std::string> tails;
+        };
+        auto seen = std::make_shared<Seen>();
+        ros::Publisher pub(session, part, part.node(), "/wire/image_raw", image, ros::kStreamQos,
+                           ros::Addresses{.cpu = true, .shm = true, .cuda = false});
+        const std::string k = pub.key();
+        auto all = session.declare_subscriber(
+            zenoh::KeyExpr(k + "/**"),
+            [seen](const zenoh::Sample& s) {
+                const auto a = ros::decode_attachment(s.get_attachment()->get().as_vector());
+                std::lock_guard lock(seen->mutex);
+                seen->samples.emplace_back(std::string(s.get_keyexpr().as_string_view()), a.seq);
+                seen->tails.push_back(a.tail);
+            },
+            zenoh::closures::none);
+        auto key_itself = session.declare_subscriber(
+            zenoh::KeyExpr(k),
+            [seen](const zenoh::Sample&) {
+                std::lock_guard lock(seen->mutex);
+                seen->samples.emplace_back("K", 0);
+            },
+            zenoh::closures::none);
+        check(soon([&] { return pub.matched(ros::Address::Cpu) and pub.matched(ros::Address::Shm); }),
+              "a ** subscriber below K matches both addresses");
+        check(not pub.matched(ros::Address::Cuda), "an address it did not declare is never matched");
+        for (int i = 0; i < 2; ++i)
+        {
+            auto m = pub.message();
+            m.put(ros::Address::Shm, std::vector<std::uint8_t>{1}, [](std::int64_t ns) {
+                return "{\"v\":1,\"seq\":9,\"publish_ns\":" + std::to_string(ns) + "}";
+            });
+            m.put(ros::Address::Cpu, std::vector<std::uint8_t>{2});
+        }
+        check(soon([&] {
+                  std::lock_guard lock(seen->mutex);
+                  return seen->samples.size() >= 4;
+              }),
+              "four puts arrive");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        {
+            std::lock_guard lock(seen->mutex);
+            check(seen->samples.size() == 4, "nothing on K itself (rule 6.1.1)");
+            check(seen->samples.size() == 4 and seen->samples[0].second == 1 and seen->samples[1].second == 1 and
+                      seen->samples[2].second == 2 and seen->samples[3].second == 2,
+                  "one sequence number per message on both addresses, from 1 (rule 5.1.7)");
+            check(seen->samples.size() == 4 and seen->samples[0].first == k + "/_buf_xblick_shm" and
+                      seen->samples[1].first == k + "/_buf_cpu",
+                  "the ring note's and the bytes' addresses");
+            check(seen->tails.size() == 4 and ros::tail_is_ours(seen->tails[0]) and seen->tails[1].empty(),
+                  "the tail where given");
+        }
+        // a stock reader with acceptable_buffer_backends (backends:cuda:) listens on K and K/_buf/<gid> only: the
+        // bytes go there too (probe of 2026-11-29)
+        {
+            ros::Token stock;
+            stock.domain = part.domain();
+            stock.zid = "0123456789abcdef0123456789abcdef";
+            stock.node_id = "0";
+            stock.entity_id = "10";
+            stock.kind = std::string(ros::kSubscription);
+            stock.enclave = "/";
+            stock.ns = "/";
+            stock.node = "stock_gpu_reader";
+            stock.topic = "/wire/image_raw";
+            stock.type_name = image;
+            stock.type_hash = ros::hash_of(image);
+            stock.qos = ros::kStreamQos;
+            stock.backends = std::string(ros::kCudaBackends);
+            const std::string token_key = stock.key();
+            auto got = std::make_shared<std::atomic<int>>(0);
+            auto private_reader = session.declare_subscriber(
+                zenoh::KeyExpr(ros::private_address(k, ros::gid(token_key))),
+                [got](const zenoh::Sample&) { ++*got; }, zenoh::closures::none);
+            auto token = session.liveliness_declare_token(zenoh::KeyExpr(token_key));
+            check(soon([&] { return pub.private_readers().size() == 1; }), "the private reader is known");
+            check(soon([&] {
+                      pub.put(std::vector<std::uint8_t>{3});
+                      return got->load() > 0;
+                  }),
+                  "its bytes on its private address");
+        }
+        check(soon([&] { return pub.private_readers().empty(); }), "gone with its token");
+
+        // a different hash: the reader warns and decodes (other_hash); a strict one stops; a callback that throws on
+        // a sample of another hash stops the reader (rule 12.5)
+        const std::string other = "RIHS01_" + std::string(64, 'a');
+        const std::string other_key = ros::data_key(part.domain(), "/wire/joints", "sensor_msgs/msg/JointState", other);
+        auto taken = std::make_shared<std::atomic<int>>(0);
+        auto marked = std::make_shared<std::atomic<bool>>(false);
+        ros::Subscriber relaxed(session, part, part.node(), "/wire/joints", "sensor_msgs/msg/JointState",
+                                [taken, marked](std::vector<std::uint8_t>&&, const ros::Received& r) {
+                                    ++*taken;
+                                    marked->store(r.other_hash);
+                                },
+                                ros::kStreamQos, ros::Reads::Bytes, false);
+        ros::Subscriber strict(session, part, part.node(), "/wire/joints", "sensor_msgs/msg/JointState",
+                               [](std::vector<std::uint8_t>&&, const ros::Received&) {}, ros::kStreamQos,
+                               ros::Reads::Bytes, true);
+        ros::Subscriber failing(session, part, part.node(), "/wire/joints", "sensor_msgs/msg/JointState",
+                                [](std::vector<std::uint8_t>&&, const ros::Received&) {
+                                    throw std::runtime_error("does not decode");
+                                },
+                                ros::kStreamQos, ros::Reads::Bytes, false);
+        {
+            auto foreign = session.declare_publisher(zenoh::KeyExpr(other_key));
+            check(soon([&] { return foreign.get_matching_status().matching; }), "the readers listen with *");
+            zenoh::Publisher::PutOptions options;
+            options.attachment = zenoh::Bytes(ros::encode_attachment(1, 0, ros::Gid{}));
+            foreign.put(zenoh::Bytes(std::vector<std::uint8_t>{0, 1, 0, 0}), std::move(options));
+        }
+        check(soon([&] { return taken->load() == 1; }) and marked->load(), "warned and taken, marked other_hash");
+        check(soon([&] { return strict.error() != nullptr; }), "the strict reader stopped");
+        check(soon([&] { return failing.error() != nullptr; }), "a sample of another hash that does not decode stops it");
+        check(relaxed.error() == nullptr, "the relaxed reader goes on");
+
+        // a command topic: always strict, and a sample without our object refused (issue #52)
+        auto commands = std::make_shared<std::atomic<int>>(0);
+        ros::Subscriber command(session, part, part.node(), "/wire/command/joints", "sensor_msgs/msg/JointState",
+                                [commands](std::vector<std::uint8_t>&&, const ros::Received&) { ++*commands; });
+        check(command.strict(), "a command reader is strict");
+        ros::Publisher commander(session, part, part.node(), "/wire/command/joints", "sensor_msgs/msg/JointState");
+        check(soon([&] { return commander.matched(); }), "the command reader is matched");
+        const xblick::JointState empty{};
+        commander.put(empty.serialize());
+        commander.put(empty.serialize(), [](std::int64_t ns) {
+            return "{\"v\":1,\"seq\":1,\"publish_ns\":" + std::to_string(ns) + ",\"source\":\"test\"}";
+        });
+        check(soon([&] { return commands->load() == 1; }), "one of two commands taken: the one with our object");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        check(commands->load() == 1, "the one without our object refused");
+    }
+
     void live()
     {
-        ::unsetenv(ros::kEnableEnv);
         zenoh::Session session = xblick::open_session(
             {.local_router = false,
              .ros = ros::Options{.domain = kDomain, .node = "test_ros", .follow_parameters = true}});
@@ -247,6 +389,7 @@ namespace
         {
             return;
         }
+        wire_rules(session, *part);
         const std::string tf = std::string(xblick::protocol::kTFMessageType.name);
         const std::string zid = session.get_zid().to_string();
         const std::string own = std::string(ros::kAdminSpace) + "/" + std::to_string(kDomain) + "/" + zid + "/*/*/";
@@ -259,20 +402,18 @@ namespace
         check(cached.matched(), "a transient-local publisher is matched without a subscriber");
         check(not plain.matched(), "a volatile publisher without a subscriber is not");
 
-        // a Zenoh subscriber on ** (a storage, z_sub, a traffic meter) switches no ROS form on; a ROS subscription of
-        // the topic and type does (this session's own here), and none once it has gone (Python's
-        // test_a_subscriber_on_everything_is_no_ros_subscriber)
+        // any Zenoh subscriber on the publisher's address counts (rule 6.1.2), also one on ** (a storage, z_sub, a
+        // traffic meter), and none once it has gone
         {
             auto everything = session.declare_subscriber(
                 zenoh::KeyExpr("**"), [](const zenoh::Sample&) {}, zenoh::closures::none);
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            check(not plain.matched(), "a Zenoh subscriber on ** is no ROS subscriber");
-            {
-                ros::Subscriber reader(session, *part, part->node(), "/plain_test", tf,
-                                       [](std::vector<std::uint8_t>&&, const ros::Attachment&) {});
-                check(soon([&] { return plain.matched(); }), "a ROS subscription of the topic and type matches");
-            }
-            check(soon([&] { return not plain.matched(); }), "no longer once that subscription has gone");
+            check(soon([&] { return plain.matched(); }), "a Zenoh subscriber on ** counts");
+        }
+        check(soon([&] { return not plain.matched(); }), "no longer once that subscriber has gone");
+        {
+            ros::Subscriber reader(session, *part, part->node(), "/plain_test", tf,
+                                   [](std::vector<std::uint8_t>&&, const ros::Received&) {});
+            check(soon([&] { return plain.matched(); }), "a reader of the topic (its pattern with *) matches");
         }
         for (std::uint8_t i = 1; i <= 4; ++i)
         {
@@ -288,7 +429,7 @@ namespace
         {
             ros::Subscriber late(
                 session, *part, part->node(), "/history_test", tf,
-                [got](std::vector<std::uint8_t>&& payload, const ros::Attachment&) {
+                [got](std::vector<std::uint8_t>&& payload, const ros::Received&) {
                     std::lock_guard lock(got->mutex);
                     got->payloads.insert(payload.size() == 1 ? payload[0] : -1);
                 },
@@ -307,8 +448,8 @@ namespace
         // one /tf_static reader per Ros, shared by the static publishers, gone with the last of them
         const std::string static_readers = own + "MS/%/%/test_ros/%tf_static/**";
         {
-            const auto a = ros::mirror_tf(session, true, "t/a/tf_static");
-            const auto b = ros::mirror_tf(session, true, "t/b/tf_static");
+            const auto a = ros::tf_publisher(session, true);
+            const auto b = ros::tf_publisher(session, true);
             check(a and b and a->companion_ and a->companion_ == b->companion_,
                   "two static publishers share one /tf_static reader");
             check(tokens(session, static_readers).size() == 1, "one /tf_static subscription in ROS's graph");
@@ -420,30 +561,98 @@ int main()
         refused([bad] { ros::Token::parse(bad); }, "token " + bad);
     }
 
-    // buffer types: a volatile subscription says backends:cpu:, nothing else does; an unknown message type refused
-    check(ros::backends_of(ros::kSubscription, "sensor_msgs/msg/Image", ros::kStreamQos) == "backends:cpu:",
-          "backends of an Image subscription");
-    check(ros::backends_of(ros::kSubscription, "sensor_msgs/msg/PointCloud2", ros::kStreamQos) == "backends:cpu:",
-          "backends of a PointCloud2 subscription");
-    check(not ros::backends_of(ros::kSubscription, "sensor_msgs/msg/Image",
-                               ros::Qos{.durability = ros::kTransientLocal, .depth = 1}),
-          "no backends when transient local");
-    check(not ros::backends_of(ros::kPublisher, "sensor_msgs/msg/Image", ros::kStreamQos),
-          "no backends of a publisher");
-    check(not ros::backends_of(ros::kSubscription, "sensor_msgs/msg/CameraInfo", ros::kStreamQos),
-          "no backends of CameraInfo");
-    check(not ros::backends_of(ros::kService, "rcl_interfaces/srv/GetParameters", ros::kParametersQos),
-          "no backends of a service");
-    refused([] { ros::backends_of(ros::kSubscription, "sensor_msgs/msg/Range", ros::kStreamQos); },
-            "a subscription of unknown buffer status");
+    // buffer types (section 6): a volatile endpoint of one is buffered; a transient-local one, another type and a
+    // service are not; an unknown message type refused
+    check(ros::buffered("sensor_msgs/msg/Image", ros::kStreamQos) and
+              ros::buffered("sensor_msgs/msg/PointCloud2", ros::kStreamQos) and
+              ros::buffered("xblick_msgs/msg/CompressedPointCloud2", ros::kStreamQos),
+          "buffered types");
+    check(not ros::buffered("sensor_msgs/msg/Image", ros::Qos{.durability = ros::kTransientLocal, .depth = 1}) and
+              not ros::buffered("xblick_msgs/msg/Rays", ros::kRaysQos),
+          "not buffered when transient local");
+    check(not ros::buffered("sensor_msgs/msg/CameraInfo", ros::kStreamQos) and
+              not ros::buffered("rcl_interfaces/srv/GetParameters", ros::kParametersQos),
+          "CameraInfo and services are not buffered");
+    refused([] { ros::buffered("sensor_msgs/msg/Range", ros::kStreamQos); }, "a type of unknown buffer status");
     for (const auto& [type, hash] : ros::type_hashes())
     {
         check(type.find("/msg/") == std::string::npos or ros::buffer_fields().contains(type),
               "buffer status of " + type);
     }
-    check(ros::cpu_group_key("77/x/sensor_msgs::msg::dds_::Image_/RIHS01_0") ==
-              "77/x/sensor_msgs::msg::dds_::Image_/RIHS01_0/_buf_cpu",
-          "cpu_group_key");
+    const std::string k = "77/x/sensor_msgs::msg::dds_::Image_/RIHS01_0";
+    check(ros::address_key(k, ros::Address::Cpu) == k + "/_buf_cpu" and
+              ros::address_key(k, ros::Address::Shm) == k + "/_buf_xblick_shm" and
+              ros::address_key(k, ros::Address::Cuda) == k + "/_buf_xblick_cuda" and
+              ros::address_key(k, ros::Address::Key) == k,
+          "the addresses (rule 6)");
+    ros::Gid g{};
+    g[0] = 0x3d;
+    g[15] = 0x81;
+    check(ros::private_address(k, g) == k + "/_buf/3d000000000000000000000000000081", "a private address");
+    check(ros::data_pattern(77, "/x", "sensor_msgs/msg/Image") == "77/x/sensor_msgs::msg::dds_::Image_/*",
+          "a reader's pattern (rule 3.6)");
+    check(ros::hash_in_key(k + "/_buf_cpu") == "RIHS01_0" and ros::hash_in_key(kChatterKey).starts_with("RIHS01_df66") and
+              ros::hash_in_key("xblick/0/a/info").empty(),
+          "the hash in a key (rule 12.2)");
+
+    // the attachment's rest (section 5): written after the 33 bytes, read back; ours only as one JSON object with v 1
+    // or the command field
+    const std::string tail = R"({"v":1,"seq":7,"publish_ns":5,"source":"test","publish_called_ns":4})";
+    const std::vector<std::uint8_t> with = ros::encode_attachment(3, 9, g, tail);
+    check(with.size() == 33 + tail.size() and std::equal(with.begin(), with.begin() + 33,
+                                                           ros::encode_attachment(3, 9, g).begin()),
+          "33 bytes, then the tail");
+    const ros::Attachment back = ros::decode_attachment(with);
+    check(back.seq == 3 and back.source_ns == 9 and back.gid == g and back.tail == tail, "the tail read back");
+    check(ros::tail_is_ours(tail) and ros::tail_is_ours(R"({"xblick_command":1,"node":"z","deadline_ns":1})"),
+          "our objects");
+    for (const char* bad : {"", "x", "{\"v\":2}", "{\"v\":1} trailing", "[1]", "{\"v\":1", "\x01\x02"})
+    {
+        check(not ros::tail_is_ours(bad), std::string("not ours: ") + bad);
+    }
+    check(ros::decode_attachment(bytes).tail.empty(), "a stock sample: no tail");
+
+    // tokens of ours (rules 4.2 and 4.8): a buffered publisher names its PC, every reader of a buffer type
+    // backends:cpu:, escaping
+    check(ros::escape_backend_field("a:b;c/d%e") == "a%3Ab%3Bc%2Fd%25e", "escape_backend_field");
+    check(ros::unescape_backend_field("a%3Ab%3Bc%2Fd%25e") == "a:b;c/d%e", "unescape_backend_field");
+    check(ros::publisher_backends("0123-ab:c/d") == "backends:cpu:;xblick:0123-ab%3Ac%2Fd", "publisher_backends");
+    {
+        ros::Options options;
+        options.domain = 77;
+        ros::Ros part("1b98790c445491809533e78cc3304fd5", options);
+        const ros::NodeName node{"cam", "/t", "0"};
+        const ros::Entity pub(part, node, ros::kPublisher, "/t/c/image_raw", "sensor_msgs/msg/Image", ros::kStreamQos,
+                              "3");
+        check(pub.token.backends == ros::publisher_backends(xblick::host_id()) and
+                  ros::xblick_pc_of(pub.token) == xblick::host_id(),
+              "a buffered publisher's token names this PC");
+        const ros::Token read = ros::Token::parse(pub.token_key);
+        check(read.key() == pub.token_key and read.backends_map().at("xblick") == xblick::host_id(),
+              "its token read back");
+        const ros::Entity sub(part, node, ros::kSubscription, "/t/c/image_raw", "sensor_msgs/msg/Image",
+                              ros::kStreamQos, "4");
+        check(sub.token.backends == ros::kCpuBackends, "a reader of a buffer type: backends:cpu:");
+        const ros::Entity info(part, node, ros::kPublisher, "/t/c/camera_info", "sensor_msgs/msg/CameraInfo",
+                               ros::kStreamQos, "5");
+        check(not info.token.backends, "no 14th part for another type");
+        const ros::Entity rays(part, node, ros::kPublisher, "/t/c/cloud/rays", "xblick_msgs/msg/Rays", ros::kRaysQos,
+                               "6");
+        check(not rays.token.backends and rays.token.qos->key() == ":1:,1:,:,:,,",
+              "the rays: transient local, no 14th part");
+    }
+
+    // names (rule 14.4), own keys (section 11), commands (rule 12.8)
+    check(xblick::topics::ros_topic("track", 16282, "mask") == "/track/t_3f9a/mask", "ros_topic's example");
+    check(xblick::topics::ros_part(std::string("rc-visard")) == "rc_visard" and
+              xblick::topics::ros_part(std::string("3d")) == "t_3d" and xblick::topics::ros_part(std::string("")) == "t_" and
+              xblick::topics::ros_part(std::uint64_t{0}) == "t_0",
+          "ros_part");
+    refused([] { xblick::topics::ros_topic(std::string(250, 'a')); }, "a topic longer than 247 characters");
+    check(ros::own_key(3, "sessions/z/program") == "xblick/3/sessions/z/program", "own_key");
+    check(ros::refuses_without_tail("/robot/controller/arms/command") and
+              not ros::refuses_without_tail("/robot/joint_states"),
+          "a command without our object is refused");
 
     // QoS
     check(ros::Qos{.depth = 7}.key() == "::,7:,:,:,,", "QoS depth 7");
@@ -464,45 +673,33 @@ int main()
     refused([] { ros::domain_from(std::nullopt); }, "ROS_DOMAIN_ID=abc");
     ::unsetenv(ros::kDomainEnv);
 
-    // the option family's rules (Python's session.ros_options_from_args): on by default, off with --no-ros or
-    // XBLICK_ROS=0, the ROS options refused then
-    ::unsetenv(ros::kEnableEnv);
+    // the option family's rules (Python's session.ros_options_from_args); XBLICK_ROS of 0.5 refused
+    ::unsetenv("XBLICK_ROS");
     const std::nullopt_t none = std::nullopt;
-    refused([] { ros::options_from(true, 3, std::nullopt, false, std::nullopt, "p"); }, "--ros-domain with --no-ros");
-    refused([] { ros::options_from(true, std::nullopt, "n", false, std::nullopt, "p"); }, "--ros-node with --no-ros");
-    refused([] { ros::options_from(true, std::nullopt, std::nullopt, true, std::nullopt, "p"); },
-            "--ros-params-writable with --no-ros");
-    refused([] { ros::options_from(true, std::nullopt, std::nullopt, false, "sim/clock", "p"); },
-            "--ros-clock with --no-ros");
-    check(not ros::options_from(true, none, none, false, none, "p"), "--no-ros: none");
-    const auto o = ros::options_from(false, none, none, false, none, "xblick-cpp-camera");
-    check(o and o->domain == 0 and o->node == "xblick_cpp_camera" and o->ns == "/" and o->follow_parameters and
-              not o->params_writable,
-          "the default: on, the program's name, renamed after its parameters");
-    const auto c = ros::options_from(false, none, none, false, "/sim/clock", "xblick-yolox", "test/cam-2");
-    check(c and c->ns == "/test/cam_2" and c->node == "xblick_yolox" and c->clock == "sim/clock",
-          "the camera's namespace, written as ROS takes it; the clock key");
-    const auto n = ros::options_from(false, none, "/lab/eye", false, none, "p");
-    check(n and n->ns == "/lab" and n->node == "eye" and not n->follow_parameters, "--ros-node /lab/eye");
-    refused([] { ros::options_from(false, std::nullopt, "bad-name", false, std::nullopt, "p"); }, "a node name with -");
-    ::setenv(ros::kEnableEnv, "0", 1);
-    check(not ros::options_from(false, none, none, false, none, "p") and not ros::from_environment(),
-          "XBLICK_ROS=0: none");
-    refused([] { ros::options_from(false, 3, std::nullopt, false, std::nullopt, "p"); }, "--ros-domain, XBLICK_ROS=0");
-    ::setenv(ros::kEnableEnv, "yes", 1);
-    refused([] { ros::from_environment(); }, "XBLICK_ROS=yes");
-    ::setenv(ros::kEnableEnv, "1", 1);
-    check(ros::from_environment().has_value(), "XBLICK_ROS=1");
-    ::unsetenv(ros::kEnableEnv);
+    const auto o = ros::options_from(none, none, false, none, false, "xblick-cpp-camera");
+    check(o.domain == 0 and o.node == "xblick_cpp_camera" and o.ns == "/" and o.follow_parameters and
+              not o.params_writable and not o.strict_hash,
+          "the default: the program's name, renamed after its parameters");
+    const auto c = ros::options_from(none, none, false, "/sim/clock", true, "xblick-yolox", "test/cam-2");
+    check(c.ns == "/test/cam_2" and c.node == "xblick_yolox" and c.clock == "sim/clock" and c.strict_hash,
+          "the camera's namespace, written as ROS takes it; the clock; strict");
+    const auto n = ros::options_from(none, "/lab/eye", false, none, false, "p");
+    check(n.ns == "/lab" and n.node == "eye" and not n.follow_parameters, "--ros-node /lab/eye");
+    refused([] { ros::options_from(std::nullopt, "bad-name", false, std::nullopt, false, "p"); }, "a node name with -");
+    ::setenv("XBLICK_ROS", "0", 1);
+    refused([] { ros::default_options("p"); }, "XBLICK_ROS is removed");
+    ::unsetenv("XBLICK_ROS");
     check(ros::namespace_of("test/cam-1") == "/test/cam_1" and ros::namespace_of("") == "/", "namespace_of");
     check(ros::node_of("test/cam-1/probe") == std::make_pair(std::string("/test/cam_1"), std::string("probe")) and
               ros::node_of("/probe") == std::make_pair(std::string("/"), std::string("probe")),
           "node_of");
 
-    // hashes
-    check(ros::type_hashes().size() == 24, "24 type hashes, as Python's table");
-    refused([] { ros::hash_of("xblick_msgs/msg/ShmImage"); }, "a type without a hash");
-
+    // hashes: ROS's, the controller's command and xblick_msgs' (the spec's section 8)
+    check(ros::type_hashes().size() == 35, "35 type hashes");
+    check(ros::hash_of("xblick_msgs/msg/Rays") ==
+              "RIHS01_fb27c0a96089442b3cf85289402b194a7a3bd300800eca6ba0be0c8dcf904ddb",
+          "the hash of xblick_msgs/msg/Rays");
+    refused([] { ros::hash_of("xblick_msgs/msg/Nothing"); }, "a type without a hash");
     live();
     graph_history();
 

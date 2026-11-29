@@ -147,11 +147,18 @@ namespace xblick::tools
         std::vector<std::string> args_;
     };
 
-    // --no-ros, --ros-domain ID, --ros-node NAME, --ros-params-writable, --ros-clock KEY of a tool (--ros does nothing;
-    // Options::add_session_options has them for programs on Options): the same rules (ros::options_from, the
-    // namespace of --camera), std::invalid_argument for a wrong one.
-    inline std::optional<ros::Options> ros_options(const Args& args, const std::string& program)
+    // --ros-domain ID, --ros-node NAME, --ros-params-writable, --ros-clock KEY, --strict-hash of a tool
+    // (Options::add_session_options has them for programs on Options): the same rules (ros::options_from, the
+    // namespace of --camera), std::invalid_argument for a wrong one and for --no-ros and --ros, which 0.6 removed.
+    inline ros::Options ros_options(const Args& args, const std::string& program)
     {
+        for (const char* removed : {"no-ros", "ros"})
+        {
+            if (args.flag(removed))
+            {
+                throw std::invalid_argument(ros::removed_option(removed));
+            }
+        }
         const auto value = [&](const std::string& name) -> std::optional<std::string> {
             if (not args.flag(name))
             {
@@ -174,7 +181,7 @@ namespace xblick::tools
                 throw std::invalid_argument("--ros-domain " + *d + ": an integer expected");
             }
         }
-        return ros::options_from(args.flag("no-ros"), domain, value("ros-node"), args.flag("ros-params-writable"),
-                                 value("ros-clock"), program, value("camera").value_or(""));
+        return ros::options_from(domain, value("ros-node"), args.flag("ros-params-writable"), value("ros-clock"),
+                                 args.flag("strict-hash"), program, value("camera").value_or(""));
     }
 }  // namespace xblick::tools

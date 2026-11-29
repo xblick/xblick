@@ -1,6 +1,7 @@
-// Publishing and receiving one point cloud stream in C++ (protocol.hpp: cloud, cloud/shm, cloud/cuda), as Python's
-// points.py, in the manner of camera.hpp's image streams: a cloud is written once into a ring, readers on the same
-// host get a descriptor (cloud/shm: host memory, cloud/cuda: device memory, no copy needed); sensor_msgs/PointCloud2
+// Publishing and receiving one point cloud stream in C++ (protocol.hpp: /<base>/cloud, its ring notes on
+// K/_buf_xblick_shm and K/_buf_xblick_cuda), as Python's points.py, in the manner of camera.hpp's image streams: a
+// cloud is written once into a ring, readers on the same PC get a note (host memory or device memory, no copy
+// needed); sensor_msgs/PointCloud2
 // over the network (cloud) works too, but costs the full size per cloud (a 640x576 cloud of 16-byte points: 5.9 MB).
 //
 // cloud/compressed is the network form of a cloud whose points lie on fixed rays (a camera's, a scanner's): a point is
@@ -146,6 +147,7 @@ namespace xblick
         std::optional<int> cuda_device{};
         bool copy = true;  // false: shm/cuda clouds are views into the ring (check is_valid)
         double max_hz = 0.0;  // at most so many clouds a second, the newest (SubscriberOptions::max_hz); 0: all
+        std::optional<bool> strict_hash{};  // as SubscriberOptions::strict_hash
     };
 
     struct Cloud

@@ -179,12 +179,8 @@ namespace xblick
         {
             options_[by_name_.at(name)].internal = true;
         }
-        // as Python's session.add_arguments; parameters as there (read-only: they apply at the start)
-        add_flag("ros", {.help = "accepted and does nothing: every program takes part in ROS 2 by default (rmw_zenoh, "
-                                 "ROS 2 Jazzy and Lyrical); --no-ros turns it off"});
-        add_flag("no-ros", {.help = "take no part in ROS 2: no ROS node, nothing on ROS's keys (default: a part, as a ROS "
-                                    "node, beside our own keys, which stay as they are; XBLICK_ROS=0 turns it off too, "
-                                    "XBLICK_ROS=1 or unset leaves it on; docs/integrations/ros2.md)"});
+        // as Python's session.add_arguments; parameters as there (read-only: they apply at the start). Every
+        // program is a ROS 2 node (docs/integrations/ros2.md)
         add_optional("ros-domain", parameter_type::kInteger,
                      {.help = "the ROS domain id (default: ROS_DOMAIN_ID, else 0)", .metavar = "ID"});
         add_optional("ros-node", parameter_type::kString,
@@ -197,14 +193,17 @@ namespace xblick
                           "are refused). A ROS set is unchecked and uncounted: no node check, no deadline, and two "
                           "nodes of one name both execute it while the ROS client shows one success"});
         add_optional("ros-clock", parameter_type::kString,
-                     {.help = "a clock key this program publishes (rosgraph_msgs/Clock, e.g. sim/clock) goes to ROS's "
-                              "global /clock instead of /KEY, for ROS nodes with use_sim_time (default: none)",
+                     {.help = "a clock this program publishes (rosgraph_msgs/Clock, e.g. sim/clock) goes to ROS's "
+                              "global /clock as well, for ROS nodes with use_sim_time (default: none)",
                       .metavar = "KEY"});
+        add_flag("strict-hash",
+                 {.help = "every reader of this program stops at a publisher of another type hash (default: one "
+                          "warning line, and the samples are decoded; a command reader always stops)"});
         session_options_ = true;
         return *this;
     }
 
-    std::optional<ros::Options> Options::ros_options() const
+    ros::Options Options::ros_options() const
     {
         if (not session_options_)
         {
@@ -219,12 +218,11 @@ namespace xblick
                                             ? options_[camera->second].value.string_value
                                             : std::string();
         return ros::options_from(
-            flag("no-ros"),
             domain.value.type == T::kNotSet ? std::nullopt : std::optional<std::int64_t>(domain.value.integer_value),
             node.value.type == T::kNotSet ? std::nullopt : std::optional<std::string>(node.value.string_value),
             flag("ros-params-writable"),
             clock.value.type == T::kNotSet ? std::nullopt : std::optional<std::string>(clock.value.string_value),
-            program_, camera_name);
+            flag("strict-hash"), program_, camera_name);
     }
 
     Options& Options::add_parameter_options()
@@ -354,6 +352,10 @@ namespace xblick
             const auto it = by_name_.find(name);
             if (it == by_name_.end())
             {
+                if (session_options_ and (name == "no-ros" or name == "ros"))
+                {
+                    throw OptionsError(ros::removed_option(name));
+                }
                 throw OptionsError("unknown option " + arg);
             }
             Option& o = options_[it->second];
@@ -419,7 +421,7 @@ namespace xblick
         {
             try
             {
-                ros_options();  // --ros-domain with --no-ros, a domain or node name ROS does not take: now
+                ros_options();  // a domain or node name ROS does not take: now
             }
             catch (const ros::RosError& error)
             {

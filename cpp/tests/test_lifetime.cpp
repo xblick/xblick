@@ -1,5 +1,6 @@
-// A publisher (camera or point cloud) destroyed while another thread queries its <base>/info without pause: Zenoh's thread answers the query
-// from the publisher's members, so the queryable must go before them. A CUDA ring's server takes up to 200 ms to stop,
+// A publisher (camera or point cloud) destroyed while another thread queries its info record (the own key
+// <base>/info) without pause: Zenoh's thread answers the query from the publisher's members, so the queryable must go
+// before them. A CUDA ring's server takes up to 200 ms to stop,
 // which left a query enough time to read freed members (xblick-relay 0.2.1 stopped with std::length_error). The
 // shared-memory case runs everywhere, the CUDA case only with a GPU. Built with -fsanitize=address, the use after free
 // shows as such; without it, a freed string can still throw or crash.
@@ -53,7 +54,7 @@ namespace
         std::thread asker([&] {
             while (not stop.load())
             {
-                for (const auto& reply : xblick::replies(session, base + "/info", 100ms))
+                for (const auto& reply : xblick::replies(session, xblick::ros::own_key(session, base + "/info"), 100ms))
                 {
                     if (reply.is_ok())
                     {

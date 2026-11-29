@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <map>
 #include <thread>
 #include <mutex>
 #include <set>
@@ -18,11 +20,7 @@
 namespace xblick
 {
     namespace p = protocol;
-    using detail::declare;
-    using detail::key;
-    using detail::matching;
     using detail::now_ns;
-    using detail::put;
 
     PointLayout xyz_layout()
     {
@@ -179,32 +177,37 @@ namespace xblick
     {
         CloudPublisherOptions o;
         std::string host;
-        std::optional<zenoh::Publisher> raw, shm, cuda, compressed;
-        // --ros: the plain cloud on ROS's /<base>/cloud, whatever forms our readers take (null: not offered)
-        std::unique_ptr<ros::Publisher> ros_raw;
+        // /<base>/cloud: its bytes, its host ring's notes, its GPU ring's notes (with cuda_device)
+        std::unique_ptr<ros::Publisher> raw;
+        std::unique_ptr<ros::Publisher> compressed;  // /<base>/cloud/compressed (with rays)
+        std::unique_ptr<ros::Publisher> rays_publisher;  // /<base>/cloud/rays, transient local (spec section 9.2)
 
-        bool wants_raw() const { return matching(raw) or (ros_raw and ros_raw->matched()); }
-        std::string shm_key, cuda_key;  // the rings' keys: with the host, the CUDA ring's with its GPU too
+        bool matched(ros::Address a) const { return raw->matched(a); }
+        bool wants_raw() const { return raw->matched(); }
+        bool wants_compressed() const { return compressed and compressed->matched(); }
         RaysLayout compressed_layout;
         std::shared_ptr<const RaysState> rays;  // cloud/compressed: null for a publisher without rays
-        mutable std::mutex rays_mutex;          // the rays queryable reads them from Zenoh's thread
+        mutable std::mutex rays_mutex;
         std::vector<std::uint16_t> steps;       // of the cloud being compressed
         std::vector<std::uint8_t> colours;
         detail::RingWriters rings;
         std::int64_t seq = 0;
         std::optional<std::pair<std::uint32_t, std::uint32_t>> loaned;  // height, width
         mutable std::mutex frame_mutex;  // frame_id: the info queryable reads it from Zenoh's thread
-        // Last, so destroyed first, also when the constructor throws: Zenoh's threads answer <base>/info (and rays)
-        // from the members above, and undeclaring waits for a callback that runs (zenoh-c 1.10). Declared before them,
-        // a query during the destruction read freed members (a CUDA ring's server takes up to 200 ms to stop;
-        // xblick-relay 0.2.1 stopped with std::length_error).
-        std::optional<zenoh::Queryable<void>> info_queryable, rays_queryable;
+        // Last, so destroyed first, also when the constructor throws: Zenoh's threads answer <base>/info from the
+        // members above, and undeclaring waits for a callback that runs (zenoh-c 1.10).
+        std::optional<zenoh::Queryable<void>> info_queryable;
         std::optional<zenoh::LivelinessToken> alive;  // as CameraPublisher's
 
         std::string frame_id() const
         {
             std::lock_guard lock(frame_mutex);
             return o.frame_id;
+        }
+
+        static void note(std::vector<std::string>& sent, const ros::Publisher& p, ros::Address a)
+        {
+            sent.push_back(ros::address_key(p.key(), a));
         }
 
         template <typename Descriptor>
@@ -298,11 +301,13 @@ namespace xblick
             m.range = range.data;
             m.color_format = colour.format;
             m.color = colour.data;
-            put(*compressed, m.serialize(), attachment);
-            sent.push_back(key(base, p::kCloudCompressed));
+            if (compressed->put(m.serialize(), attachment.tail()))
+            {
+                note(sent, *compressed, compressed->data_address());
+            }
         }
 
-        // A cloud written into CUDA ring slot w: its descriptor, and the host representations from one download.
+        // A cloud written into CUDA ring slot w: its note, and the host forms from one download.
         std::vector<std::string> publish_device(const std::string& base, const Written& w, std::uint32_t height,
                                                 std::uint32_t width, bool is_dense,
                                                 std::optional<std::int64_t> stamp_ns)
@@ -313,15 +318,18 @@ namespace xblick
             ++seq;
             const detail::FrameAttachment attachment = detail::frame_attachment(seq, o.source);
             std::vector<std::string> sent;
-            if (matching(cuda))
+            ros::Publisher::Message message = raw->message();
+            if (matched(ros::Address::Cuda))
             {
                 CudaPointCloud2 d = descriptor<CudaPointCloud2>(header, height, width, is_dense, w);
                 d.endpoint = ring.endpoint();
                 d.device_uuid = ring.device_uuid();
-                put(*cuda, d.serialize(), attachment);
-                sent.push_back(cuda_key);
+                if (message.put(ros::Address::Cuda, d.serialize(), attachment.tail()))
+                {
+                    note(sent, *raw, ros::Address::Cuda);
+                }
             }
-            if (matching(shm))
+            if (matched(ros::Address::Shm))
             {
                 // one download, straight into the host ring's next slot; raw reads it there
                 HostRingWriter& host_ring = rings.pinned_host_ring(o.slots, n);
@@ -336,33 +344,35 @@ namespace xblick
                     throw;
                 }
                 const Written in_shm = host_ring.commit(n);
-                publish_host(base, slot, height, width, is_dense, header, attachment, sent, &in_shm);
+                publish_host(base, slot, height, width, is_dense, header, attachment, message, sent, &in_shm);
             }
-            else if (wants_raw() or matching(compressed))
+            else if (message.wants_bytes() or wants_compressed())
             {
                 std::vector<std::uint8_t> host(n);
                 ring.read_host(w.slot, host.data(), n);
-                publish_host(base, host.data(), height, width, is_dense, header, attachment, sent);
+                publish_host(base, host.data(), height, width, is_dense, header, attachment, message, sent);
             }
             return sent;
         }
 
-        // The host representations (shm, raw) of a cloud in host memory; `in_shm`: it is in that host ring slot.
+        // The host forms (shm, raw, compressed) of a cloud in host memory; `in_shm`: it is in that host ring slot.
         void publish_host(const std::string& base, const std::uint8_t* points, std::uint32_t height,
                           std::uint32_t width, bool is_dense, const Header& header,
-                          const detail::FrameAttachment& attachment, std::vector<std::string>& sent,
-                          const Written* in_shm = nullptr)
+                          const detail::FrameAttachment& attachment, ros::Publisher::Message& message,
+                          std::vector<std::string>& sent, const Written* in_shm = nullptr)
         {
             const std::uint64_t n = nbytes(height, width);
-            if (in_shm or matching(shm))
+            if (in_shm or matched(ros::Address::Shm))
             {
                 const Written w = in_shm ? *in_shm : rings.host_ring(o.slots, n).write(points, n);
                 ShmPointCloud2 d = descriptor<ShmPointCloud2>(header, height, width, is_dense, w);
                 d.segment = rings.host->name();
-                put(*shm, d.serialize(), attachment);
-                sent.push_back(shm_key);
+                if (message.put(ros::Address::Shm, d.serialize(), attachment.tail()))
+                {
+                    note(sent, *raw, ros::Address::Shm);
+                }
             }
-            if (wants_raw())
+            if (message.wants_bytes())
             {
                 PointCloud2 m;
                 m.header = header;
@@ -373,19 +383,12 @@ namespace xblick
                 m.row_step = width * o.layout.point_step;
                 m.data = std::span<const std::uint8_t>(points, n);
                 m.is_dense = is_dense;
-                std::vector<std::uint8_t> payload = m.serialize();
-                if (ros_raw and ros_raw->matched())
+                if (message.put(ros::Address::Cpu, m.serialize(), attachment.tail()))
                 {
-                    ros_raw->put(payload);
-                    sent.push_back(ros_raw->key());
-                }
-                if (matching(raw))
-                {
-                    put(*raw, std::move(payload), attachment);
-                    sent.push_back(key(base, p::kCloud));
+                    note(sent, *raw, ros::Address::Cpu);
                 }
             }
-            if (matching(compressed))
+            if (wants_compressed())
             {
                 publish_compressed(base, points, height, width, is_dense, header, attachment, sent);
             }
@@ -401,15 +404,13 @@ namespace xblick
         m.o = std::move(options);
         check_layout(m.o.layout);
         m.host = host_id();
-        m.raw = declare(session, key(base_, p::kCloud), p::kPointCloud2Type);
-        m.ros_raw = ros::mirror(session, key(base_, p::kCloud), p::kPointCloud2Type);
-        m.shm_key = detail::ring_key(base_, p::kCloudShm, m.host);
-        m.shm = declare(session, m.shm_key, p::kShmPointCloud2Type);
         if (m.o.cuda_device)
         {
-            m.cuda_key = detail::ring_key(base_, p::kCloudCuda, m.host, detail::ring_gpu(base_, *m.o.cuda_device));
-            m.cuda = declare(session, m.cuda_key, p::kCudaPointCloud2Type);
+            detail::ring_gpu(base_, *m.o.cuda_device);  // the CUDA driver, now
         }
+        m.raw = ros::topic_publisher(session, detail::topic(base_, p::kCloud).substr(1), p::kPointCloud2Type,
+                                     ros::kStreamQos,
+                                     ros::Addresses{.cpu = true, .shm = true, .cuda = m.o.cuda_device.has_value()});
         if (m.o.rays)
         {
             if (not(m.o.range_step > 0))
@@ -419,24 +420,21 @@ namespace xblick
             m.compressed_layout = rays_layout(m.o.layout.fields, m.o.layout.point_step);
             m.rays = rays_state(std::move(*m.o.rays));
             m.o.rays.reset();
-            m.compressed = declare(session, key(base_, p::kCloudCompressed), p::kCompressedPointCloud2Type);
-            const std::string rays_key = key(base_, p::kCloudRays);
-            m.rays_queryable = session.declare_queryable(
-                zenoh::KeyExpr(rays_key),
-                [this, rays_key](const zenoh::Query& query) {
-                    zenoh::Query::ReplyOptions options;
-                    options.encoding = zenoh::Encoding(p::kRaysType.encoding());
-                    query.reply(zenoh::KeyExpr(rays_key), zenoh::Bytes(impl_->current_rays()->message),
-                                std::move(options));
-                },
-                zenoh::closures::none);
+            m.compressed = ros::topic_publisher(session, detail::topic(base_, p::kCloudCompressed).substr(1),
+                                                p::kCompressedPointCloud2Type);
+            // the rays: a transient-local topic with a cache of 1 (the spec's section 9.2): a reader gets the
+            // current table at its start and every new table later
+            m.rays_publisher = ros::topic_publisher(session, detail::topic(base_, p::kCloudRays).substr(1),
+                                                    p::kRaysType, ros::kRaysQos);
+            m.rays_publisher->put(std::span<const std::uint8_t>(m.rays->message));
         }
-        const std::string info_key = key(base_, p::kInfo);
+        const std::string info_key = detail::own(session, base_, p::kInfo);
         m.info_queryable = session.declare_queryable(
             zenoh::KeyExpr(info_key),
             [this, info_key](const zenoh::Query& query) { query.reply(zenoh::KeyExpr(info_key), info_record()); },
             zenoh::closures::none);
-        m.alive.emplace(session.liveliness_declare_token(zenoh::KeyExpr(detail::alive_key(base_, m.host))));
+        m.alive.emplace(
+            session.liveliness_declare_token(zenoh::KeyExpr(detail::alive_key(session, base_, m.host))));
     }
 
     PointCloudPublisher::~PointCloudPublisher() = default;  // Impl's queryables and token go first (its last members)
@@ -444,14 +442,15 @@ namespace xblick
     bool PointCloudPublisher::subscribed() const
     {
         const Impl& m = *impl_;
-        return m.wants_raw() or matching(m.shm) or matching(m.cuda) or matching(m.compressed);
+        return m.wants_raw() or m.matched(ros::Address::Shm) or m.matched(ros::Address::Cuda) or
+               m.wants_compressed();
     }
 
     std::string PointCloudPublisher::info_record() const
     {
         const Impl& m = *impl_;
         std::vector<std::string> transports = {"raw", "shm"};
-        if (m.cuda)
+        if (m.o.cuda_device)
         {
             transports.push_back("cuda");
         }
@@ -496,8 +495,11 @@ namespace xblick
             throw std::invalid_argument(base_ + ": a publisher made without rays offers no cloud/compressed");
         }
         std::shared_ptr<const RaysState> state = rays_state(std::move(rays));
-        std::lock_guard lock(m.rays_mutex);
-        m.rays = std::move(state);
+        {
+            std::lock_guard lock(m.rays_mutex);
+            m.rays = state;
+        }
+        m.rays_publisher->put(std::span<const std::uint8_t>(state->message));
     }
 
     std::vector<std::string> PointCloudPublisher::publish(const HostCloud& cloud, std::optional<std::int64_t> stamp_ns)
@@ -512,17 +514,20 @@ namespace xblick
         const detail::FrameAttachment attachment = detail::frame_attachment(m.seq, m.o.source);
         std::vector<std::string> sent;
         const auto* points = static_cast<const std::uint8_t*>(cloud.data);
-        if (matching(m.cuda))
+        ros::Publisher::Message message = m.raw->message();
+        if (m.matched(ros::Address::Cuda))
         {
             const std::uint64_t n = m.nbytes(cloud.height, cloud.width);
             const Written w = m.rings.cuda_ring(*m.o.cuda_device, m.o.slots, n).write_host(points, n);
             CudaPointCloud2 d = m.descriptor<CudaPointCloud2>(header, cloud.height, cloud.width, cloud.is_dense, w);
             d.endpoint = m.rings.cuda->endpoint();
             d.device_uuid = m.rings.cuda->device_uuid();
-            put(*m.cuda, d.serialize(), attachment);
-            sent.push_back(m.cuda_key);
+            if (message.put(ros::Address::Cuda, d.serialize(), attachment.tail()))
+            {
+                Impl::note(sent, *m.raw, ros::Address::Cuda);
+            }
         }
-        m.publish_host(base_, points, cloud.height, cloud.width, cloud.is_dense, header, attachment, sent);
+        m.publish_host(base_, points, cloud.height, cloud.width, cloud.is_dense, header, attachment, message, sent);
         return sent;
     }
 
@@ -574,38 +579,6 @@ namespace xblick
 
     namespace
     {
-        const p::MessageType& cloud_type_of(Transport t)
-        {
-            switch (t)
-            {
-                case Transport::Raw: return p::kPointCloud2Type;
-                case Transport::Ros: return p::kPointCloud2Type;
-                case Transport::Shm: return p::kShmPointCloud2Type;
-                case Transport::RosCompressed: break;
-                case Transport::RosCompressedDepth: break;
-                case Transport::Cuda: return p::kCudaPointCloud2Type;
-                case Transport::Compressed: return p::kCompressedPointCloud2Type;
-                case Transport::Auto: break;
-            }
-            throw std::logic_error("no point cloud type for " + std::string(to_string(t)));
-        }
-
-        std::string_view cloud_suffix_of(Transport t)
-        {
-            switch (t)
-            {
-                case Transport::Raw: return p::kCloud;
-                case Transport::Ros: return p::kCloud;
-                case Transport::Shm: return p::kCloudShm;
-                case Transport::RosCompressed: break;
-                case Transport::RosCompressedDepth: break;
-                case Transport::Cuda: return p::kCloudCuda;
-                case Transport::Compressed: return p::kCloudCompressed;
-                case Transport::Auto: break;
-            }
-            throw std::logic_error("no point cloud topic for " + std::string(to_string(t)));
-        }
-
         // The points of a cloud must be little endian, as long as the layout says and inside the points; rows of a
         // ring cloud have no padding.
         void check_cloud(const std::string& base, const RingPointCloud2& d)
@@ -631,61 +604,63 @@ namespace xblick
         detail::RingReaders rings;
         std::atomic<std::uint64_t> stale{0};
         zenoh::Session& session;
-        std::string rays_id;            // of the rays held: asked at the first compressed cloud that names them
+        std::string rays_id;            // of the rays held
         std::vector<float> directions;
         std::uint32_t rays_height = 0, rays_width = 0;
+        // /<base>/cloud/rays (transient local), read from the first compressed cloud on: the tables that came
+        std::mutex rays_mutex;
+        std::condition_variable rays_cv;
+        std::map<std::string, Rays> tables;
+        std::unique_ptr<ros::Subscriber> rays_reader;
 
-        // Auto from another host: compressed where every source offers it (has rays), else raw
-        Impl(zenoh::Session& session, detail::RosSetup setup, CloudSubscriberOptions options)
+        // Auto from another PC: compressed where every source offers it (has rays), else raw
+        Impl(zenoh::Session& session, detail::Setup setup, CloudSubscriberOptions options)
             : o(options),
-              subscription(session, setup.base, "points", setup.transport, o.local,
-                           o.remote == Transport::Raw ? Transport::Raw : Transport::Compressed, cloud_suffix_of,
-                           o.cuda_device,
+              subscription(session, "points", std::move(setup), o.local,
+                           o.remote == Transport::Raw ? Transport::Raw : Transport::Compressed, o.cuda_device,
                            o.remote == Transport::Auto ? std::optional<Transport>(Transport::Raw) : std::nullopt,
-                           std::move(setup.forms), setup.ros_topic),
+                           o.strict_hash),
               session(session)
         {
         }
 
-        // The rays of this name, asked from the publisher.
+        // The rays of this name, from the publisher's transient-local topic (its cache and every later table).
         void fetch_rays(const std::string& name)
         {
             const std::string& base = subscription.base();
-            const std::string rays_key = key(base, p::kCloudRays);
-            // asked again until these rays come (another publisher's, or older ones, may answer first) or 5 s passed
-            using clock = std::chrono::steady_clock;
-            const auto end = clock::now() + std::chrono::milliseconds(5000);
-            while (clock::now() < end)
+            if (not rays_reader)
             {
-                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - clock::now());
-                for (const zenoh::Reply& reply : ask(session, rays_key, std::max(left, std::chrono::milliseconds(10))))
-                {
-                    if (not reply.is_ok())
-                    {
-                        continue;
-                    }
-                    const std::vector<std::uint8_t> payload = reply.get_ok().get_payload().as_vector();
-                    const Rays rays = Rays::deserialize(payload);
-                    if (rays.id != name)
-                    {
-                        continue;  // another publisher of the stream, or rays that changed meanwhile
-                    }
-                    if (rays.directions.size() != static_cast<std::size_t>(rays.height) * rays.width * 12)
-                    {
-                        throw ProtocolError(base + ": the rays " + name + " do not have their size");
-                    }
-                    directions.resize(rays.directions.size() / 4);
-                    std::memcpy(directions.data(), rays.directions.data(), rays.directions.size());
-                    rays_height = rays.height;
-                    rays_width = rays.width;
-                    rays_id = name;
-                    return;
-                }
-                std::this_thread::sleep_for(
-                    std::min<clock::duration>(std::chrono::milliseconds(250), end - clock::now()));
+                const std::shared_ptr<ros::Ros> part = ros::of(session);
+                rays_reader = std::make_unique<ros::Subscriber>(
+                    session, *part, part->node(), detail::topic(base, p::kCloudRays), std::string(p::kRaysType.name),
+                    [this](std::vector<std::uint8_t>&& payload, const ros::Received&) {
+                        Rays rays = Rays::deserialize(payload);
+                        std::lock_guard lock(rays_mutex);
+                        tables.insert_or_assign(rays.id, std::move(rays));
+                        rays_cv.notify_all();
+                    },
+                    ros::kRaysQos, ros::Reads::Bytes, o.strict_hash);
             }
-            throw ProtocolError(base + ": no publisher answered the rays " + name + " of its compressed clouds within "
-                                "5 s (" + rays_key + ")");
+            std::unique_lock lock(rays_mutex);
+            if (not rays_cv.wait_for(lock, std::chrono::milliseconds(5000), [&] { return tables.contains(name); }))
+            {
+                if (const std::exception_ptr error = rays_reader->error())
+                {
+                    std::rethrow_exception(error);
+                }
+                throw ProtocolError(base + ": no publisher sent the rays " + name + " of its compressed clouds within "
+                                    "5 s (" + detail::topic(base, p::kCloudRays) + ")");
+            }
+            const Rays& rays = tables.at(name);
+            if (rays.directions.size() != static_cast<std::size_t>(rays.height) * rays.width * 12)
+            {
+                throw ProtocolError(base + ": the rays " + name + " do not have their size");
+            }
+            directions.resize(rays.directions.size() / 4);
+            std::memcpy(directions.data(), rays.directions.data(), rays.directions.size());
+            rays_height = rays.height;
+            rays_width = rays.width;
+            rays_id = name;
         }
     };
 
@@ -701,10 +676,7 @@ namespace xblick
         {
             throw std::invalid_argument("local: Auto, Shm or Cuda");
         }
-        impl_ = std::make_unique<Impl>(
-            session, detail::ros_setup(session, base, options.transport, options.copy, p::kCloud, p::kPointCloud2Type,
-                                       nullptr),
-            options);
+        impl_ = std::make_unique<Impl>(session, detail::setup_of(base, options.transport, options.copy, false), options);
         impl_->subscription.limit_rate(options.max_hz);
     }
 
@@ -750,7 +722,8 @@ namespace xblick
         }
         const detail::Item& item = *taken->item;
         const Transport t = taken->transport;
-        detail::check_encoding(item, cloud_type_of(t));
+        try
+        {
 
         Cloud c;
         c.key = item.key;
@@ -818,7 +791,7 @@ namespace xblick
             return c;
         }
 
-        if (t == Transport::Raw or t == Transport::Ros)
+        if (t == Transport::Raw)
         {
             const PointCloud2 message = PointCloud2::deserialize(item.payload);
             if (message.is_bigendian)
@@ -872,8 +845,7 @@ namespace xblick
         }
         if (d->host != m.subscription.host())
         {
-            m.subscription.moved(d->host, t);
-            return std::nullopt;
+            return std::nullopt;  // a note of another PC is dropped (rule 6.2.7)
         }
         check_cloud(base, *d);
         c.header = d->header;
@@ -899,5 +871,10 @@ namespace xblick
         c.owner = std::move(data->owner);
         c.valid = std::move(data->valid);
         return c;
+        }
+        catch (const std::exception& error)
+        {
+            detail::undecodable(m.subscription, item, error);
+        }
     }
 }  // namespace xblick

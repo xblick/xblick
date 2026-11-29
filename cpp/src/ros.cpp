@@ -14,6 +14,8 @@
 
 #include "xblick/camera.hpp"
 #include "xblick/msg.hpp"
+#include "xblick/ring.hpp"
+#include "json.hpp"
 
 namespace xblick::ros
 {
@@ -89,6 +91,11 @@ namespace xblick::ros
         if (name.empty() or name[0] != '/' or name == "/")
         {
             throw RosError(what + " " + repr(name) + " is no fully qualified ROS name (/a/b)");
+        }
+        if (name.size() > kMaxTopicLength)
+        {
+            throw RosError(what + " " + repr(name.substr(0, 40) + "...") + " has " + std::to_string(name.size()) +
+                           " characters, more than ROS's " + std::to_string(kMaxTopicLength));
         }
         for (const std::string& token : split(name.substr(1), '/'))
         {
@@ -173,21 +180,6 @@ namespace xblick::ros
         return {namespace_of(slash == std::string::npos ? "" : n.substr(0, slash)), node_name_of(last)};
     }
 
-    bool enabled_by_environment()
-    {
-        const char* value = std::getenv(kEnableEnv);
-        if (value == nullptr or std::string(value) == "1")
-        {
-            return true;
-        }
-        if (std::string(value) == "0")
-        {
-            return false;
-        }
-        throw RosError(std::string(kEnableEnv) + "=" + repr(value) +
-                       ": 0 (no part in ROS 2) or 1 (ROS 2 beside our own keys, the default)");
-    }
-
     std::string dds_type(const std::string& type_name)
     {
         std::smatch m;
@@ -216,6 +208,77 @@ namespace xblick::ros
         inner.erase(0, inner.find_first_not_of('/'));
         inner.erase(inner.find_last_not_of('/') + 1);
         return std::to_string(domain) + "/" + inner + "/" + dds_type(type_name) + "/" + type_hash;
+    }
+
+    std::string data_pattern(int domain, const std::string& name, const std::string& type_name)
+    {
+        return data_key(domain, name, type_name, "*");
+    }
+
+    std::string hash_in_key(std::string_view key)
+    {
+        std::size_t start = 0;
+        while (start <= key.size())
+        {
+            std::size_t end = key.find('/', start);
+            if (end == std::string_view::npos)
+            {
+                end = key.size();
+            }
+            if (key.substr(start, end - start).find("::") != std::string_view::npos)
+            {
+                if (end >= key.size())
+                {
+                    return "";
+                }
+                const std::size_t next = key.find('/', end + 1);
+                return std::string(key.substr(end + 1, next == std::string_view::npos ? std::string_view::npos
+                                                                                       : next - end - 1));
+            }
+            start = end + 1;
+        }
+        return "";
+    }
+
+    std::string own_key(int domain, std::string_view rest)
+    {
+        return std::string(protocol::kOwn) + "/" + std::to_string(domain) + "/" + std::string(rest);
+    }
+
+    const char* to_string(Address address)
+    {
+        switch (address)
+        {
+            case Address::Key: return "key";
+            case Address::Cpu: return "_buf_cpu";
+            case Address::Shm: return "_buf_xblick_shm";
+            case Address::Cuda: return "_buf_xblick_cuda";
+        }
+        return "?";
+    }
+
+    std::string address_key(const std::string& key, Address address)
+    {
+        switch (address)
+        {
+            case Address::Key: return key;
+            case Address::Cpu: return key + "/" + std::string(protocol::kBufCpu);
+            case Address::Shm: return key + "/" + std::string(protocol::kBufShm);
+            case Address::Cuda: return key + "/" + std::string(protocol::kBufCuda);
+        }
+        throw std::logic_error("no such address");
+    }
+
+    std::string private_address(const std::string& key, const Gid& gid)
+    {
+        static const char* digits = "0123456789abcdef";
+        std::string out = key + "/" + std::string(protocol::kBuf) + "/";
+        for (const std::uint8_t b : gid)
+        {
+            out += digits[b >> 4];
+            out += digits[b & 15];
+        }
+        return out;
     }
 
     std::string mangle(std::string name)
@@ -252,20 +315,29 @@ namespace xblick::ros
         return static_cast<int>(*domain);
     }
 
-    bool commanding(const std::string& key)
+    bool commanding(const std::string& name)
     {
-        std::string k = key;
+        std::string k = name;
         k.erase(0, k.find_first_not_of('/'));
         k.erase(k.find_last_not_of('/') + 1);
         const std::vector<std::string> parts = split(k, '/');
         return std::find(parts.begin(), parts.end(), std::string(protocol::kCommand)) != parts.end();
     }
 
+    bool refuses_without_tail(const std::string& topic)
+    {
+        // the rule of 0.6: a command sample of a stock ROS node (no object of ours after the 33 bytes) is refused; an
+        // option to accept such commands is GitHub issue #52 of xblick/xblick. This is the one place to change.
+        return commanding(topic);
+    }
+
     // ---------------------------------------------------------------------------------------------- attachment
 
-    std::vector<std::uint8_t> encode_attachment(std::int64_t seq, std::int64_t source_ns, const Gid& gid)
+    std::vector<std::uint8_t> encode_attachment(std::int64_t seq, std::int64_t source_ns, const Gid& gid,
+                                                std::string_view tail)
     {
-        std::vector<std::uint8_t> out(kAttachmentSize);
+        std::vector<std::uint8_t> out(kAttachmentSize + tail.size());
+        std::memcpy(out.data() + kAttachmentSize, tail.data(), tail.size());
         for (std::size_t i = 0; i < 8; ++i)  // little endian, as zenoh-ext serializes
         {
             out[i] = static_cast<std::uint8_t>(static_cast<std::uint64_t>(seq) >> (8 * i));
@@ -278,9 +350,9 @@ namespace xblick::ros
 
     Attachment decode_attachment(std::span<const std::uint8_t> data)
     {
-        if (data.size() != kAttachmentSize or data[16] != kGidSize)
+        if (data.size() < kAttachmentSize or data[16] != kGidSize)
         {
-            throw RosError("no rmw_zenoh attachment (" + std::to_string(data.size()) + " bytes; " +
+            throw RosError("no rmw_zenoh attachment (" + std::to_string(data.size()) + " bytes; at least " +
                            std::to_string(kAttachmentSize) + " expected, length byte 16)");
         }
         std::uint64_t seq = 0, stamp = 0;
@@ -292,8 +364,30 @@ namespace xblick::ros
         Attachment a;
         a.seq = static_cast<std::int64_t>(seq);
         a.source_ns = static_cast<std::int64_t>(stamp);
-        std::copy(data.begin() + 17, data.end(), a.gid.begin());
+        std::copy(data.begin() + 17, data.begin() + kAttachmentSize, a.gid.begin());
+        a.tail.assign(reinterpret_cast<const char*>(data.data()) + kAttachmentSize, data.size() - kAttachmentSize);
         return a;
+    }
+
+    bool tail_is_ours(std::string_view tail)
+    {
+        // rule 5.2: one compact JSON object, nothing after it, with "v" 1 (a sample's) or the command field (a
+        // request's or reply's, rule 5.2.4 and 5.2.5)
+        const std::size_t last = tail.find_last_not_of(" \t\r\n");
+        if (tail.empty() or tail.front() != '{' or last == std::string_view::npos or tail[last] != '}')
+        {
+            return false;
+        }
+        try
+        {
+            const json::Object o = json::parse(std::string(tail));
+            return json::get<std::int64_t>(o, "v") == static_cast<std::int64_t>(protocol::kAttachmentVersion) or
+                   o.contains(std::string(protocol::kCommandField));
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
     }
 
     // ---------------------------------------------------------------------------------------------------- QoS
@@ -347,6 +441,25 @@ namespace xblick::ros
         q.lifespan = {lifespan[0], lifespan[1]};
         q.liveliness = liveliness[0];
         q.lease = {liveliness[1], liveliness[2]};
+        return q;
+    }
+
+    Qos Qos::with_depth(int d) const
+    {
+        if (d < 1)
+        {
+            throw RosError("a queue depth of " + std::to_string(d) + ": 1 or more");
+        }
+        Qos q = *this;
+        q.depth = d;
+        return q;
+    }
+
+    Qos Qos::blocking() const
+    {
+        Qos q = *this;
+        q.reliability = kReliable;
+        q.history = kKeepAll;
         return q;
     }
 
@@ -433,6 +546,74 @@ namespace xblick::ros
         return t;
     }
 
+    std::map<std::string, std::string> Token::backends_map() const
+    {
+        return backends ? ros_cuda::backends_of(*backends) : std::map<std::string, std::string>{};
+    }
+
+    std::string escape_backend_field(std::string_view field)
+    {
+        std::string out;
+        for (const char c : field)
+        {
+            switch (c)
+            {
+                case '%': out += "%25"; break;
+                case ';': out += "%3B"; break;
+                case ':': out += "%3A"; break;
+                case '/': out += "%2F"; break;
+                default: out += c;
+            }
+        }
+        return out;
+    }
+
+    std::string unescape_backend_field(std::string_view field)
+    {
+        std::string out;
+        for (std::size_t i = 0; i < field.size(); ++i)
+        {
+            if (field[i] == '%')
+            {
+                const std::string_view code = field.substr(i + 1, 2);
+                const char c = code == "25" ? '%' : code == "3B" ? ';' : code == "3A" ? ':' : code == "2F" ? '/' : 0;
+                if (c != 0)
+                {
+                    out += c;
+                    i += 2;
+                    continue;
+                }
+            }
+            out += field[i];
+        }
+        return out;
+    }
+
+    std::string backends_part(const std::map<std::string, std::string>& backends)
+    {
+        std::string out = "backends:";
+        bool first = true;
+        for (const auto& [name, meta] : backends)  // a std::map: sorted by name
+        {
+            out += (first ? "" : ";") + escape_backend_field(name) + ":" + escape_backend_field(meta);
+            first = false;
+        }
+        return out;
+    }
+
+    std::string publisher_backends(const std::string& pc_id)
+    {
+        // The one place of our publishers' 14th part (rule 6.1.5): may change after the probe of 2026-11-29.
+        return backends_part({{"cpu", ""}, {"xblick", pc_id}});
+    }
+
+    std::string xblick_pc_of(const Token& token)
+    {
+        const auto backends = token.backends_map();
+        const auto found = backends.find("xblick");
+        return found == backends.end() ? std::string() : found->second;
+    }
+
     // ---------------------------------------------------------------------------------------------- hashes
 
     const std::map<std::string, std::string>& type_hashes()
@@ -477,6 +658,29 @@ namespace xblick::ros
              "RIHS01_214274120007f4a683866481336b70310268cfa107aebe9d594a6acf75bda968"},
             {"vision_msgs/msg/Detection3DArray",
              "RIHS01_793f5eab9595ac1c0da07873cc859db42eae51f0ee76056db8562515d830e018"},
+            // a controller's command: Python's ros.message_hash of its text in msgdefs.py (moveit_msgs' branch ros2;
+            // the spec's section 8, David's decision 2)
+            {"moveit_msgs/msg/RobotState", "RIHS01_7c516dc15713e545cb2836c5ca745fbdcfcc10de4855a41c83e6b4bf1afc3f83"},
+            // xblick_msgs: the spec's section 8 (rule 8.5: constants, compared with Python's computation by a test)
+            {"xblick_msgs/msg/ShmImage", "RIHS01_1bb0d18e6867c519bba51bbdcb6c37aa98b4b73d8040e2cf95e30fa315796b1e"},
+            {"xblick_msgs/msg/CudaImage", "RIHS01_f3bb3377002180bbe17396199728a4cf519b140ce721067c35b0f8b1c69563f6"},
+            {"xblick_msgs/msg/ShmPointCloud2",
+             "RIHS01_7416bea9a82942ee441c5bd24374104387c2ba9e85ac11cd69d567b934677ba2"},
+            {"xblick_msgs/msg/CudaPointCloud2",
+             "RIHS01_93413df7997edec69a7b4c292ca88af30e38381f9fb30cfb5e887e59c2b78654"},
+            {"xblick_msgs/msg/CompressedPointCloud2",
+             "RIHS01_4bf028eda97b77d5ecfa61321c5552fb02a6eb3bcf1845998d9227c5748007b1"},
+            {"xblick_msgs/msg/Rays", "RIHS01_fb27c0a96089442b3cf85289402b194a7a3bd300800eca6ba0be0c8dcf904ddb"},
+            {"xblick_msgs/srv/TorqueStep", "RIHS01_bec2df1879558c3293f3c801ee3a4b743a51e70f408a9daa9045092616248908"},
+            {"xblick_msgs/srv/CreateController",
+             "RIHS01_a35cb2f8fc1e2892a653c74e83be36d9995ff9cc54adba79c87271f518cfbd27"},
+            {"xblick_msgs/srv/GetControllerConfig",
+             "RIHS01_5e93a401067be8f1b67f6bffaba5189d62a727933f619978e2973ea3e3bbf8f1"},
+            {"xblick_msgs/srv/GetConfigFile",
+             "RIHS01_f72d342dc0d297c924ad249fc0dee0315aab43b39c09ef0fd91cf626e9a8eb7e"},
+            // TODO: controller_manager_msgs/srv/ListControllers, SwitchController, UnloadController: their hashes are
+            // computed from our definitions (David's decision 2), which the repository does not hold yet (C++ has no
+            // controller manager; Python's table will have them).
         };
         return table;
     }
@@ -513,37 +717,56 @@ namespace xblick::ros
             {"vision_msgs/msg/Classification", false},
             {"vision_msgs/msg/Detection2DArray", false},
             {"vision_msgs/msg/Detection3DArray", false},
+            {"moveit_msgs/msg/RobotState", false},
+            // xblick_msgs by the same rule (rule 6.1.1): a uint8[] of its own or of a used type
+            {"xblick_msgs/msg/ShmImage", false},
+            {"xblick_msgs/msg/CudaImage", false},
+            {"xblick_msgs/msg/ShmPointCloud2", false},
+            {"xblick_msgs/msg/CudaPointCloud2", false},
+            {"xblick_msgs/msg/CompressedPointCloud2", true},
+            {"xblick_msgs/msg/Rays", true},
         };
         return table;
     }
 
-    std::optional<std::string> backends_of(std::string_view kind, const std::string& type_name, const Qos& qos)
+    bool buffered(const std::string& type_name, const Qos& qos)
     {
-        if (kind != kSubscription)
+        if (type_name.find("/srv/") != std::string::npos)
         {
-            return std::nullopt;
+            return false;  // a service: its key only
         }
         const auto it = buffer_fields().find(type_name);
         if (it == buffer_fields().end())
         {
-            throw RosError(type_name + ": not known whether ROS 2 Lyrical sends it on buffer keys (ros.BUFFER_FIELDS)");
+            throw RosError(type_name + ": not known whether it is a buffer type (ros.BUFFER_FIELDS)");
         }
-        if (it->second and qos.durability != kTransientLocal)  // rmw_zenoh: no buffer keys when transient local
-        {
-            return std::string(kCpuBackends);
-        }
-        return std::nullopt;
-    }
-
-    std::string cpu_group_key(const std::string& key)
-    {
-        return key + "/" + std::string(kCpuGroup);
+        return it->second and qos.durability != kTransientLocal;  // rmw_zenoh: the key only when transient local
     }
 
     // ------------------------------------------------------------------------------------------ taking part
 
+    std::string removed_option(const std::string& name)
+    {
+        const std::string what = name == "XBLICK_ROS" ? "the setting XBLICK_ROS" : "--" + name;
+        return what + " is gone since xblick 0.6: every program is a ROS 2 node on rmw_zenoh's keys, and there is no "
+                      "other wire format (docs/integrations/ros2.md); " +
+               (name == "XBLICK_ROS" ? std::string("unset it") : std::string("leave the option out"));
+    }
+
+    namespace
+    {
+        void refuse_removed()
+        {
+            if (std::getenv("XBLICK_ROS") != nullptr)
+            {
+                throw RosError(removed_option("XBLICK_ROS"));
+            }
+        }
+    }  // namespace
+
     Options default_options(const std::string& program, const std::string& camera)
     {
+        refuse_removed();
         Options o;
         o.domain = domain_from(std::nullopt);
         o.node = program.empty() ? std::string() : node_name_of(program);
@@ -552,31 +775,12 @@ namespace xblick::ros
         return o;
     }
 
-    std::optional<Options> from_environment()
+    Options options_from(std::optional<std::int64_t> domain, const std::optional<std::string>& node,
+                         bool params_writable, const std::optional<std::string>& clock, bool strict_hash,
+                         const std::string& program, const std::string& camera)
     {
-        if (not enabled_by_environment())
-        {
-            return std::nullopt;
-        }
-        return default_options("");
-    }
-
-    std::optional<Options> options_from(bool no_ros, std::optional<std::int64_t> domain,
-                                        const std::optional<std::string>& node, bool params_writable,
-                                        const std::optional<std::string>& clock, const std::string& program,
-                                        const std::string& camera)
-    {
-        if (no_ros or not enabled_by_environment())
-        {
-            if (domain or node or params_writable or clock)
-            {
-                throw RosError(std::string("--ros-domain, --ros-node, --ros-params-writable and --ros-clock need ROS "
-                                           "2, which ") +
-                               (no_ros ? "--no-ros" : std::string(kEnableEnv) + "=0") + " turns off");
-            }
-            return std::nullopt;
-        }
         Options o;
+        refuse_removed();
         if (node)
         {
             if (not node->empty() and node->front() == '/')
@@ -594,6 +798,7 @@ namespace xblick::ros
         }
         o.domain = domain_from(domain);
         o.params_writable = params_writable;
+        o.strict_hash = strict_hash;
         if (clock)
         {
             std::string c = *clock;
@@ -615,7 +820,7 @@ namespace xblick::ros
         return n + "/" + name;
     }
 
-    Ros::Ros(std::string zid, const Options& options) : zid_(std::move(zid)), options_(options)
+    Ros::Ros(std::string zid, const Options& options) : zid_(std::move(zid)), options_(options), pc_id_(host_id())
     {
         node_ = add_node(options_.node.empty() ? std::string("xblick") : options_.node, options_.ns);
     }
@@ -993,11 +1198,28 @@ namespace xblick::ros
         }
     }
 
-    std::shared_ptr<Ros> of(const zenoh::Session& session)
+    std::shared_ptr<Ros> find(const zenoh::Session& session)
     {
         std::lock_guard lock(registry_mutex);
         const auto found = registry.find(session.get_zid().to_string());
         return found == registry.end() ? nullptr : found->second.lock();
+    }
+
+    std::shared_ptr<Ros> of(const zenoh::Session& session)
+    {
+        std::shared_ptr<Ros> ros = find(session);
+        if (not ros)
+        {
+            throw std::logic_error("session " + session.get_zid().to_string() +
+                                   " is no ROS node: open it with xblick::open_session (camera.hpp), which makes every "
+                                   "session the program's node");
+        }
+        return ros;
+    }
+
+    std::string own_key(const zenoh::Session& session, std::string_view rest)
+    {
+        return own_key(of(session)->domain(), rest);
     }
 
     namespace detail
@@ -1056,10 +1278,17 @@ namespace xblick::ros
         token.type_name = type_name;
         token.type_hash = hash_of(type_name);
         token.qos = qos;
-        token.backends = backends_of(kind, type_name, qos);
         if (backends)
         {
-            token.backends = std::move(backends);
+            if (not backends->empty())
+            {
+                token.backends = std::move(backends);
+            }
+        }
+        else if ((kind == kPublisher or kind == kSubscription) and buffered(type_name, qos))
+        {
+            // rule 6.1.5 and 6.2.5: a publisher of ours offers rings, every other reader takes bytes
+            token.backends = kind == kPublisher ? publisher_backends(ros.pc_id()) : std::string(kCpuBackends);
         }
         token_key = token.key();
         key = data_key(ros.domain(), name, type_name, *token.type_hash);
@@ -1107,15 +1336,17 @@ namespace xblick::ros
                 ros->leave(id);
             }
         }
-    }  // namespace
 
-    namespace
-    {
-        // rmw_zenoh: blocking congestion control only for reliable keep-all
+        // rmw_zenoh: blocking congestion control only for reliable keep-all (rule 13.4.2)
         zenoh::CongestionControl congestion(const Qos& qos)
         {
             return qos.reliability != kBestEffort and qos.history == kKeepAll ? Z_CONGESTION_CONTROL_BLOCK
                                                                                : Z_CONGESTION_CONTROL_DROP;
+        }
+
+        bool matching(const zenoh::Publisher& publisher)
+        {
+            return publisher.get_matching_status().matching;
         }
     }  // namespace
 
@@ -1127,15 +1358,41 @@ namespace xblick::ros
         std::atomic<bool> said{false};  // a failed reply said once
     };
 
-    Publisher::Publisher(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
-                         const std::string& type_name, const Qos& qos)
-        : entity_(ros, node, kPublisher, topic, type_name, qos, ros.next_id()),
-          session_(session),
-          part_(ros.weak_from_this())
+    // The private readers of a buffered publisher (the class's note): token key -> (gid, its address's publisher).
+    struct Publisher::Private
     {
-        zenoh::Session::PublisherOptions options;
-        options.congestion_control = congestion(qos);
-        publisher_.emplace(session.declare_publisher(zenoh::KeyExpr(entity_.key), std::move(options)));
+        mutable std::mutex mutex;
+        std::map<std::string, std::pair<Gid, std::shared_ptr<zenoh::Publisher>>> readers;
+    };
+
+    Publisher::Publisher(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
+                         const std::string& type_name, const Qos& qos, Addresses addresses)
+        : entity_(ros, node, kPublisher, topic, type_name, qos, ros.next_id()), buffered_(ros::buffered(type_name, qos))
+    {
+        const auto declare = [&](const std::string& key) {
+            zenoh::Session::PublisherOptions options;
+            options.congestion_control = congestion(qos);
+            return session.declare_publisher(zenoh::KeyExpr(key), std::move(options));
+        };
+        if (not buffered_)
+        {
+            key_.emplace(declare(entity_.key));
+        }
+        else
+        {
+            if (addresses.cpu)
+            {
+                cpu_.emplace(declare(address_key(entity_.key, Address::Cpu)));
+            }
+            if (addresses.shm)
+            {
+                shm_.emplace(declare(address_key(entity_.key, Address::Shm)));
+            }
+            if (addresses.cuda)
+            {
+                cuda_.emplace(declare(address_key(entity_.key, Address::Cuda)));
+            }
+        }
         if (qos.durability == kTransientLocal)
         {
             // the parts of zenoh-ext's AdvancedPublisher (cache, publisher detection) that a late subscriber uses
@@ -1179,6 +1436,57 @@ namespace xblick::ros
                 zenoh::closures::none));
             cache_token_.emplace(session.liveliness_declare_token(zenoh::KeyExpr(cache_key)));
         }
+        if (buffered_ and cpu_)
+        {
+            // the topic's readers of this type and hash whose backends are not exactly {cpu}: their private address
+            private_ = std::make_shared<Private>();
+            const Token& t = entity_.token;
+            const std::string pattern = std::string(kAdminSpace) + "/" + std::to_string(t.domain) + "/*/*/*/" +
+                                        std::string(kSubscription) + "/*/*/*/" + mangle(topic) + "/" +
+                                        dds_type(type_name) + "/" + *t.type_hash + "/**";
+            zenoh::Session::LivelinessSubscriberOptions options;
+            options.history = true;
+            const std::string key = entity_.key;
+            const Qos q = qos;
+            readers_.emplace(session.liveliness_declare_subscriber(
+                zenoh::KeyExpr(pattern),
+                [state = private_, key, q, session = &session](const zenoh::Sample& sample) {
+                    const std::string token_key(sample.get_keyexpr().as_string_view());
+                    if (sample.get_kind() != Z_SAMPLE_KIND_PUT)
+                    {
+                        std::shared_ptr<zenoh::Publisher> gone;  // undeclared outside the lock
+                        std::lock_guard lock(state->mutex);
+                        if (const auto found = state->readers.find(token_key); found != state->readers.end())
+                        {
+                            gone = std::move(found->second.second);
+                            state->readers.erase(found);
+                        }
+                        return;
+                    }
+                    try
+                    {
+                        const Token reader = Token::parse(token_key);
+                        const auto backends = reader.backends_map();
+                        if (not reader.backends or
+                            (backends.size() == 1 and backends.contains("cpu")))  // 13 parts, or bytes on _buf_cpu
+                        {
+                            return;
+                        }
+                        const Gid g = gid(token_key);
+                        zenoh::Session::PublisherOptions options;
+                        options.congestion_control = congestion(q);
+                        auto out = std::make_shared<zenoh::Publisher>(
+                            session->declare_publisher(zenoh::KeyExpr(private_address(key, g)), std::move(options)));
+                        std::lock_guard lock(state->mutex);
+                        state->readers.insert_or_assign(token_key, std::make_pair(g, std::move(out)));
+                    }
+                    catch (const std::exception& e)  // not a token rmw_zenoh would take, or the session closing
+                    {
+                        say(key + ": a reader's token not taken: " + e.what());
+                    }
+                },
+                zenoh::closures::none, std::move(options)));
+        }
         token_.emplace(session.liveliness_declare_token(zenoh::KeyExpr(entity_.token_key)));
         enrolled_ = enroll_if_program_node(ros, ros_, node, entity_.gid, [this, &session, &ros](const NodeName& n) {
             renamed(session, n);
@@ -1198,146 +1506,225 @@ namespace xblick::ros
     {
         leave(ros_, enrolled_);
         token_.reset();
+        readers_.reset();
+        if (private_)
+        {
+            std::lock_guard lock(private_->mutex);
+            private_->readers.clear();
+        }
         cache_token_.reset();
         cache_queryable_.reset();
-        publisher_.reset();
-        std::lock_guard lock(readers_mutex_);
-        readers_.reset();
+        key_.reset();
+        cpu_.reset();
+        shm_.reset();
+        cuda_.reset();
+    }
+
+    zenoh::Publisher* Publisher::out(Address address) const
+    {
+        const std::optional<zenoh::Publisher>* p = nullptr;
+        switch (address)
+        {
+            case Address::Key: p = &key_; break;
+            case Address::Cpu: p = &cpu_; break;
+            case Address::Shm: p = &shm_; break;
+            case Address::Cuda: p = &cuda_; break;
+        }
+        return p != nullptr and p->has_value() ? const_cast<zenoh::Publisher*>(&**p) : nullptr;
+    }
+
+    bool Publisher::matched(Address address) const
+    {
+        const zenoh::Publisher* p = out(address);
+        if (p == nullptr)
+        {
+            return false;
+        }
+        // transient local: always, as Python's RosPublisher.matched; its samples go into the cache for subscribers
+        // that come later, whoever reads now
+        return (cache_ != nullptr and address == Address::Key) or matching(*p);
+    }
+
+    Address Publisher::data_address() const
+    {
+        return buffered_ ? Address::Cpu : Address::Key;
     }
 
     bool Publisher::matched() const
     {
-        // transient local: always, as Python's RosPublisher.matched; its samples go into the cache for subscribers
-        // that come later, whoever reads now
-        if (cache_ != nullptr)
+        if (matched(data_address()))
         {
             return true;
         }
-        if (not publisher_->get_matching_status().matching)
+        if (private_)
+        {
+            std::lock_guard lock(private_->mutex);
+            return not private_->readers.empty();
+        }
+        return false;
+    }
+
+    std::vector<Gid> Publisher::private_readers() const
+    {
+        std::vector<Gid> out;
+        if (private_)
+        {
+            std::lock_guard lock(private_->mutex);
+            for (const auto& [key, reader] : private_->readers)
+            {
+                out.push_back(reader.first);
+            }
+        }
+        return out;
+    }
+
+    void Publisher::send(zenoh::Publisher& to, zenoh::Bytes&& payload, std::int64_t seq, const Tail& tail)
+    {
+        const std::int64_t now = now_ns();  // right before the put (rule 5.1.8)
+        Gid gid;
+        {
+            std::lock_guard lock(mutex_);
+            gid = entity_.gid;
+        }
+        std::vector<std::uint8_t> attachment = encode_attachment(seq, now, gid, tail ? tail(now) : std::string());
+        zenoh::Publisher::PutOptions options;
+        options.attachment = zenoh::Bytes(std::move(attachment));
+        to.put(std::move(payload), std::move(options));
+    }
+
+    void Publisher::send_private(const zenoh::Bytes& payload, std::int64_t seq, const Tail& tail,
+                                 const std::set<Gid>& served)
+    {
+        std::vector<std::shared_ptr<zenoh::Publisher>> outs;
+        {
+            std::lock_guard lock(private_->mutex);
+            for (const auto& [key, reader] : private_->readers)
+            {
+                if (not served.contains(reader.first))
+                {
+                    outs.push_back(reader.second);
+                }
+            }
+        }
+        for (const auto& o : outs)
+        {
+            send(*o, payload.clone(), seq, tail);
+        }
+    }
+
+    std::int64_t Publisher::Message::seq()
+    {
+        if (not seq_)
+        {
+            std::lock_guard lock(publisher_.mutex_);
+            seq_ = ++publisher_.seq_;
+        }
+        return *seq_;
+    }
+
+    bool Publisher::Message::wants_bytes() const
+    {
+        if (publisher_.matched(publisher_.data_address()))
+        {
+            return true;
+        }
+        if (publisher_.private_)
+        {
+            std::lock_guard lock(publisher_.private_->mutex);
+            for (const auto& [key, reader] : publisher_.private_->readers)
+            {
+                if (not served_.contains(reader.first))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool Publisher::Message::put(Address address, std::vector<std::uint8_t>&& payload, const Tail& tail)
+    {
+        Publisher& p = publisher_;
+        zenoh::Publisher* to = p.out(address);
+        const bool here = to != nullptr and p.matched(address);
+        const bool privately = address == Address::Cpu and p.private_ and wants_bytes();
+        if (not here and not privately)
         {
             return false;
         }
-        std::shared_ptr<Readers> readers;
+        if (p.check and (address == Address::Key or address == Address::Cpu))
         {
-            std::lock_guard lock(readers_mutex_);
-            if (not readers_)
+            p.check(payload);
+        }
+        const std::int64_t n = seq();
+        if (p.cache_ and address == Address::Key)
+        {
+            // the cache keeps what a late subscriber gets: the payload and the attachment of this put
+            const std::int64_t now = now_ns();
+            Gid gid;
             {
-                const std::shared_ptr<Ros> part = part_.lock();
-                if (not part)
-                {
-                    return false;  // the session's part in ROS has gone: nobody of ROS reads through it
-                }
-                readers_ = part->readers(session_);
+                std::lock_guard lock(p.mutex_);
+                gid = p.entity_.gid;
             }
-            readers = readers_;
-        }
-        return readers->reads(topic(), type_name());
-    }
-
-    // ------------------------------------------------------------------------------------------- Readers
-
-    struct Readers::State
-    {
-        mutable std::mutex mutex;
-        std::map<std::string, std::pair<std::string, std::string>> tokens;  // key -> (topic, type)
-        std::map<std::pair<std::string, std::string>, std::size_t> count;    // (topic, type) -> its tokens
-    };
-
-    Readers::Readers(zenoh::Session& session, int domain) : state_(std::make_shared<State>())
-    {
-        const std::string pattern = std::string(kAdminSpace) + "/" + std::to_string(domain) + "/*/*/*/" +
-                                    std::string(kSubscription) + "/**";
-        zenoh::Session::LivelinessSubscriberOptions options;
-        options.history = true;
-        subscriber_.emplace(session.liveliness_declare_subscriber(
-            zenoh::KeyExpr(pattern),
-            [state = state_](const zenoh::Sample& sample) {
-                const std::string key(sample.get_keyexpr().as_string_view());
-                if (sample.get_kind() != Z_SAMPLE_KIND_PUT)
-                {
-                    std::lock_guard lock(state->mutex);
-                    const auto found = state->tokens.find(key);
-                    if (found != state->tokens.end())
-                    {
-                        if (--state->count[found->second] == 0)
-                        {
-                            state->count.erase(found->second);
-                        }
-                        state->tokens.erase(found);
-                    }
-                    return;
-                }
-                std::pair<std::string, std::string> read;
-                try
-                {
-                    const Token token = Token::parse(key);
-                    if (not token.topic or not token.type_name)
-                    {
-                        return;
-                    }
-                    read = {*token.topic, *token.type_name};
-                }
-                catch (const RosError&)
-                {
-                    return;  // not a token rmw_zenoh would take
-                }
-                std::lock_guard lock(state->mutex);
-                if (state->tokens.emplace(key, read).second)
-                {
-                    ++state->count[read];
-                }
-            },
-            zenoh::closures::none, std::move(options)));
-    }
-
-    Readers::~Readers()
-    {
-        subscriber_.reset();
-    }
-
-    bool Readers::reads(const std::string& topic, const std::string& type_name) const
-    {
-        std::lock_guard lock(state_->mutex);
-        return state_->count.count({topic, type_name}) != 0;
-    }
-
-    std::shared_ptr<Readers> Ros::readers(zenoh::Session& session)
-    {
-        std::lock_guard lock(readers_mutex_);
-        if (std::shared_ptr<Readers> readers = readers_.lock())
-        {
-            return readers;
-        }
-        auto readers = std::make_shared<Readers>(session, domain());
-        readers_ = readers;
-        return readers;
-    }
-
-    void Publisher::put(std::span<const std::uint8_t> payload)
-    {
-        if (check)
-        {
-            check(payload);
-        }
-        std::vector<std::uint8_t> attachment = this->attachment();
-        if (cache_)
-        {
-            std::lock_guard lock(cache_->mutex);
-            cache_->samples.emplace_back(std::vector<std::uint8_t>(payload.begin(), payload.end()), attachment);
-            while (cache_->samples.size() > cache_->depth)
+            std::vector<std::uint8_t> attachment = encode_attachment(n, now, gid, tail ? tail(now) : std::string());
             {
-                cache_->samples.pop_front();
+                std::lock_guard lock(p.cache_->mutex);
+                p.cache_->samples.emplace_back(payload, attachment);
+                while (p.cache_->samples.size() > p.cache_->depth)
+                {
+                    p.cache_->samples.pop_front();
+                }
             }
+            zenoh::Publisher::PutOptions options;
+            options.attachment = zenoh::Bytes(std::move(attachment));
+            to->put(zenoh::Bytes(std::move(payload)), std::move(options));
+            return true;
         }
-        zenoh::Publisher::PutOptions options;
-        options.attachment = zenoh::Bytes(std::move(attachment));
-        publisher_->put(zenoh::Bytes(std::vector<std::uint8_t>(payload.begin(), payload.end())), std::move(options));
+        if (privately)
+        {
+            zenoh::Bytes bytes(std::move(payload));
+            p.send_private(bytes, n, tail, served_);
+            if (here)
+            {
+                p.send(*to, std::move(bytes), n, tail);
+            }
+            return true;
+        }
+        p.send(*to, zenoh::Bytes(std::move(payload)), n, tail);
+        return true;
     }
 
-    std::vector<std::uint8_t> Publisher::attachment()
+    bool Publisher::Message::put(Address address, std::span<const std::uint8_t> payload, const Tail& tail)
     {
-        std::lock_guard lock(mutex_);
-        return encode_attachment(++seq_, now_ns(), entity_.gid);
+        if (not publisher_.matched(address) and not(address == Address::Cpu and publisher_.private_ and wants_bytes()))
+        {
+            return false;  // no copy for nobody
+        }
+        return put(address, std::vector<std::uint8_t>(payload.begin(), payload.end()), tail);
+    }
+
+    std::vector<std::uint8_t> Publisher::Message::attachment(const Tail& tail)
+    {
+        const std::int64_t n = seq();
+        const std::int64_t now = now_ns();
+        Gid gid;
+        {
+            std::lock_guard lock(publisher_.mutex_);
+            gid = publisher_.entity_.gid;
+        }
+        return encode_attachment(n, now, gid, tail ? tail(now) : std::string());
+    }
+
+    bool Publisher::put(std::span<const std::uint8_t> payload, const Tail& tail)
+    {
+        Message m = message();
+        return m.put(data_address(), payload, tail);
+    }
+
+    bool Publisher::put(std::vector<std::uint8_t>&& payload, const Tail& tail)
+    {
+        Message m = message();
+        return m.put(data_address(), std::move(payload), tail);
     }
 
     // ------------------------------------------------------------------------- ROS cameras as ROS names them
@@ -1428,7 +1815,7 @@ namespace xblick::ros
         state_->own_zid = session.get_zid().to_string();
         // the declarations first (the class's comment in ros.hpp): Zenoh calls the callbacks of one link's samples
         // one after the other, and a program's declaration comes before its ROS tokens
-        const std::string all = declaration_key("*");
+        const std::string all = declaration_key(domain, "*");
         state_->before = all.find('*');
         state_->after = all.size() - state_->before - 1;
         zenoh::Session::LivelinessSubscriberOptions declared;
@@ -1687,7 +2074,7 @@ namespace xblick::ros
 
     std::vector<std::string> GpuLink::send_gpu(const ros_cuda::Plan& plan, CudaRingWriter& ring, std::uint32_t slot,
                                                std::uint64_t nbytes, const ros_cuda::ImageHeader& header,
-                                               const std::vector<std::uint8_t>& attachment)
+                                               Publisher::Message& message, const Publisher::Tail& tail)
     {
         auto messages = state_->link.gpu_messages(plan, ring, slot, nbytes, header);
         say_notes();
@@ -1696,32 +2083,12 @@ namespace xblick::ros
         {
             const std::string key = buf_key(gid);
             zenoh::Publisher::PutOptions options;
-            options.attachment = zenoh::Bytes(attachment);
+            options.attachment = zenoh::Bytes(message.attachment(tail));
             out(key)->put(zenoh::Bytes(std::move(payload)), std::move(options));
+            message.served(gid);
             sent.push_back(key);
         }
         return sent;
-    }
-
-    std::vector<std::string> GpuLink::send_cpu(const ros_cuda::Plan& plan, std::span<const std::uint8_t> payload,
-                                               const std::vector<std::uint8_t>& attachment)
-    {
-        std::vector<std::string> keys;
-        if (plan.cpu_group)
-        {
-            keys.push_back(cpu_group_key(state_->key));
-        }
-        for (const auto& gid : plan.cpu)
-        {
-            keys.push_back(buf_key(gid));
-        }
-        for (const std::string& key : keys)
-        {
-            zenoh::Publisher::PutOptions options;
-            options.attachment = zenoh::Bytes(attachment);
-            out(key)->put(zenoh::Bytes(std::vector<std::uint8_t>(payload.begin(), payload.end())), std::move(options));
-        }
-        return keys;
     }
 
     ros_cuda::LinkStats GpuLink::stats() const
@@ -1737,12 +2104,20 @@ namespace xblick::ros
         GpuCallback gpu_callback;
         std::shared_ptr<ros_cuda::Receiver> receiver;  // with a cuda_device
         std::string topic;
+        std::string hash;  // this reader's type hash
+        std::string type_name;
+        int domain = 0;
+        bool strict = false;
         std::atomic<bool> warned{false};
         std::atomic<bool> closed{false};
+        std::atomic<bool> failed{false};
         zenoh::Session* session = nullptr;
         std::mutex token_mutex;  // token, token_key
         std::optional<zenoh::LivelinessToken> token;
         std::string token_key;
+        mutable std::mutex mutex;  // error, said
+        std::exception_ptr error;
+        std::set<Gid> said_hash, said_tail, said_refused;
 
         // The subscription's token declared (again: it goes and comes, and the publishers discover it anew).
         void announce()
@@ -1771,22 +2146,96 @@ namespace xblick::ros
             }
         }
 
-        // A sample of the topic or of a publisher's history: to the callback with ROS's attachment, else dropped
-        // with one line, as ROS drops it.
+        bool first(std::set<Gid>& said_of, const Gid& gid)
+        {
+            std::lock_guard lock(mutex);
+            return said_of.insert(gid).second;
+        }
+
+        void fail(std::exception_ptr e)
+        {
+            std::lock_guard lock(mutex);
+            if (not error)
+            {
+                error = std::move(e);
+            }
+            failed.store(true);
+        }
+
+        // One line about a publisher of another hash, naming its node when its token is known (rule 12.4): the
+        // publisher tokens of that hash asked once, the line said when the query ends.
+        void say_other_hash(const std::string& theirs, const Gid& gid, bool stopped)
+        {
+            const std::string line = topic + ": a publisher sends type hash " + theirs + ", this reader of " +
+                                     type_name + " has " + hash +
+                                     (stopped ? "; the reader stops (strict: --strict-hash, a command topic)"
+                                              : "; its samples are decoded as this reader's type");
+            if (session == nullptr)
+            {
+                say(line);
+                return;
+            }
+            struct Found
+            {
+                std::mutex mutex;
+                std::string node;
+            };
+            auto found = std::make_shared<Found>();
+            try
+            {
+                session->liveliness_get(
+                    zenoh::KeyExpr(std::string(kAdminSpace) + "/" + std::to_string(domain) + "/*/*/*/" +
+                                   std::string(kPublisher) + "/*/*/*/" + mangle(topic) + "/" + dds_type(type_name) +
+                                   "/" + theirs + "/**"),
+                    [found, gid](const zenoh::Reply& reply) {
+                        if (not reply.is_ok())
+                        {
+                            return;
+                        }
+                        const std::string key(reply.get_ok().get_keyexpr().as_string_view());
+                        if (ros::gid(key) == gid)
+                        {
+                            try
+                            {
+                                const Token t = Token::parse(key);
+                                std::lock_guard lock(found->mutex);
+                                found->node = t.fully_qualified_node();
+                            }
+                            catch (const RosError&)
+                            {
+                            }
+                        }
+                    },
+                    [found, line] {
+                        std::lock_guard lock(found->mutex);
+                        say(found->node.empty() ? line : line + " (publisher node " + found->node + ")");
+                    });
+            }
+            catch (const std::exception&)  // the session closing
+            {
+                say(line);
+            }
+        }
+
+        // A sample of the topic or of a publisher's history (rules 5.3 and 12): to the callback, else dropped with
+        // one line.
         void take(const zenoh::Sample& sample)
         {
-            if (closed.load())
+            if (closed.load() or failed.load())
             {
                 return;
             }
             try
             {
                 const auto a = sample.get_attachment();
-                const std::vector<std::uint8_t> bytes = a ? a->get().as_vector() : std::vector<std::uint8_t>{};
-                Attachment attachment;
+                Received r;
                 try
                 {
-                    attachment = decode_attachment(bytes);
+                    if (not a)
+                    {
+                        throw RosError("no attachment");
+                    }
+                    r.attachment = decode_attachment(a->get().as_vector());
                 }
                 catch (const RosError& error)
                 {
@@ -1796,13 +2245,67 @@ namespace xblick::ros
                     }
                     return;
                 }
-                if (receiver)
+                r.key = std::string(sample.get_keyexpr().as_string_view());
+                r.hash = hash_in_key(r.key);
+                r.other_hash = not r.hash.empty() and r.hash != hash;
+                const Gid& gid = r.attachment.gid;
+                if (r.other_hash)
                 {
-                    refresh();  // cheap once every publisher is decided
-                    gpu_callback(sample.get_payload().as_vector(), attachment, receiver);
+                    if (strict)
+                    {
+                        fail(std::make_exception_ptr(ProtocolError(
+                            topic + ": a publisher sends type hash " + r.hash + ", this reader of " + type_name +
+                            " has " + hash + " and is strict (--strict-hash, a command topic): it stopped")));
+                        say_other_hash(r.hash, gid, true);
+                        return;
+                    }
+                    if (first(said_hash, gid))
+                    {
+                        say_other_hash(r.hash, gid, false);
+                    }
+                }
+                if (not r.attachment.tail.empty() and not tail_is_ours(r.attachment.tail))
+                {
+                    if (first(said_tail, gid))
+                    {
+                        say(topic + ": a publisher's attachment has " + std::to_string(r.attachment.tail.size()) +
+                            " bytes after ROS's 33 that are not ours; its samples are taken without them");
+                    }
+                    r.attachment.tail.clear();
+                }
+                if (r.attachment.tail.empty() and refuses_without_tail(topic))
+                {
+                    if (first(said_refused, gid))
+                    {
+                        say(topic + ": a command without xblick's part of the attachment (a stock ROS node's, "
+                                    "ros2 topic pub's) refused; its later ones are refused without a line");
+                    }
                     return;
                 }
-                callback(sample.get_payload().as_vector(), attachment);
+                try
+                {
+                    if (receiver)
+                    {
+                        refresh();  // cheap once every publisher is decided
+                        gpu_callback(sample.get_payload().as_vector(), r, receiver);
+                    }
+                    else
+                    {
+                        callback(sample.get_payload().as_vector(), r);
+                    }
+                }
+                catch (const std::exception& e)
+                {
+                    if (not r.other_hash)
+                    {
+                        throw;  // the same hash: one line, and it goes on (rule 12.5)
+                    }
+                    fail(std::make_exception_ptr(
+                        ProtocolError(topic + ": a sample of type hash " + r.hash + " does not decode as this "
+                                      "reader's " + type_name + " (" + hash + "): " + e.what())));
+                    say(topic + ": a sample of type hash " + r.hash + " does not decode as " + type_name + " (" +
+                        hash + "), the reader stops: " + e.what());
+                }
             }
             catch (const std::exception& e)  // a bad sample must not end the subscription
             {
@@ -1811,18 +2314,35 @@ namespace xblick::ros
         }
     };
 
+    namespace
+    {
+        bool strict_of(const Ros& ros, const std::string& topic, std::optional<bool> strict)
+        {
+            return commanding(topic) or strict.value_or(ros.strict_hash());  // rule 12.8: commands always
+        }
+    }
+
     Subscriber::Subscriber(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
-                           const std::string& type_name, Callback callback, const Qos& qos)
+                           const std::string& type_name, Callback callback, const Qos& qos, Reads reads,
+                           std::optional<bool> strict)
         : entity_(ros, node, kSubscription, topic, type_name, qos, ros.next_id()), state_(std::make_shared<State>())
     {
         state_->callback = std::move(callback);
         state_->topic = topic;
-        declare(session, ros, node);
+        state_->type_name = type_name;
+        state_->hash = *entity_.token.type_hash;
+        state_->domain = ros.domain();
+        state_->strict = strict_of(ros, topic, strict);
+        if (reads != Reads::Bytes and not entity_.token.backends)
+        {
+            throw RosError(topic + ": " + type_name + " has no ring notes (no buffer type, or transient local)");
+        }
+        declare(session, ros, node, reads);
     }
 
     Subscriber::Subscriber(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
                            const std::string& type_name, GpuCallback gpu_callback, int cuda_device,
-                           const std::vector<Token>& publishers, const Qos& qos)
+                           const std::vector<Token>& publishers, const Qos& qos, std::optional<bool> strict)
         : entity_(ros, node, kSubscription, topic, type_name, qos, ros.next_id(), std::string(kCudaBackends)),
           state_(std::make_shared<State>())
     {
@@ -1836,6 +2356,10 @@ namespace xblick::ros
         }
         state_->gpu_callback = std::move(gpu_callback);
         state_->topic = topic;
+        state_->type_name = type_name;
+        state_->hash = *entity_.token.type_hash;
+        state_->domain = ros.domain();
+        state_->strict = strict_of(ros, topic, strict);
         try
         {
             state_->receiver = std::make_shared<ros_cuda::Receiver>(topic, cuda_device,
@@ -1857,7 +2381,7 @@ namespace xblick::ros
         }
         state_->receiver->enter();
         state_->say_notes();
-        declare(session, ros, node);
+        declare(session, ros, node, Reads::Bytes);
         // the topic's publishers (their tokens): decided by the receiver from the backend's registry
         const Token& t = entity_.token;
         const std::string pattern = std::string(kAdminSpace) + "/" + std::to_string(t.domain) + "/*/*/*/" +
@@ -1899,15 +2423,34 @@ namespace xblick::ros
         return state_->receiver;
     }
 
-    void Subscriber::declare(zenoh::Session& session, Ros& ros, const NodeName& node)
+    bool Subscriber::strict() const
+    {
+        return state_->strict;
+    }
+
+    std::exception_ptr Subscriber::error() const
+    {
+        std::lock_guard lock(state_->mutex);
+        return state_->error;
+    }
+
+    void Subscriber::fail(std::exception_ptr error)
+    {
+        state_->fail(std::move(error));
+    }
+
+    void Subscriber::declare(zenoh::Session& session, Ros& ros, const NodeName& node, Reads reads)
     {
         const Qos& qos = *entity_.token.qos;
         const std::shared_ptr<State> state = state_;
-        subscriber_.emplace(session.declare_subscriber(
-            zenoh::KeyExpr(entity_.key), [state](const zenoh::Sample& sample) { state->take(sample); },
-            zenoh::closures::none));
+        const auto subscribe = [&](const std::string& key) {
+            subscribers_.push_back(session.declare_subscriber(
+                zenoh::KeyExpr(key), [state](const zenoh::Sample& sample) { state->take(sample); },
+                zenoh::closures::none));
+        };
         if (qos.durability == kTransientLocal)
         {
+            subscribe(entity_.key);  // the exact key (rule 3.6)
             // the history of every publisher of the topic with zenoh-ext's publication cache (rmw_zenoh's
             // transient-local publishers, and ours): each one's liveliness token <key>/@adv/pub/<zid>/<id>/<meta>,
             // those there now and those that come later, and a query of that key for its last `depth` samples, as
@@ -1946,18 +2489,29 @@ namespace xblick::ros
                 },
                 zenoh::closures::none, std::move(options)));
         }
-        if (entity_.token.backends == kCpuBackends)
+        else
         {
-            cpu_group_.emplace(session.declare_subscriber(
-                zenoh::KeyExpr(cpu_group_key(entity_.key)),
-                [state](const zenoh::Sample& sample) { state->take(sample); }, zenoh::closures::none));
+            const std::string pattern = data_pattern(ros.domain(), *entity_.token.topic, *entity_.token.type_name);
+            switch (reads)
+            {
+                case Reads::Bytes:
+                    subscribe(pattern);  // a stock publisher puts on K while it has not discovered every reader
+                    if (buffered(*entity_.token.type_name, qos) and not state->receiver)
+                    {
+                        subscribe(address_key(pattern, Address::Cpu));
+                    }
+                    break;
+                case Reads::Shm: subscribe(address_key(pattern, Address::Shm)); break;
+                case Reads::Cuda: subscribe(address_key(pattern, Address::Cuda)); break;
+            }
         }
-        const auto declare_buffer = [this, &session, state] {
+        const auto declare_buffer = [this, &session, state, &ros] {
             if (state->receiver)  // where a Lyrical publisher sends to this subscription (by its gid)
             {
                 buffer_.reset();
                 buffer_.emplace(session.declare_subscriber(
-                    zenoh::KeyExpr(buffer_key(entity_.key, entity_.gid)),
+                    zenoh::KeyExpr(private_address(
+                        data_pattern(ros.domain(), *entity_.token.topic, *entity_.token.type_name), entity_.gid)),
                     [state](const zenoh::Sample& sample) { state->take(sample); }, zenoh::closures::none));
             }
         };
@@ -1994,10 +2548,9 @@ namespace xblick::ros
             state_->token.reset();
         }
         history_.reset();
-        cpu_group_.reset();
         buffer_.reset();
         publishers_.reset();
-        subscriber_.reset();
+        subscribers_.clear();
     }
 
     Service::Service(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& name,
@@ -2045,79 +2598,70 @@ namespace xblick::ros
         return decode_attachment(a ? a->get().as_vector() : std::vector<std::uint8_t>{});
     }
 
-    void Service::reply(const zenoh::Query& query, std::vector<std::uint8_t>&& payload, const Attachment& request) const
+    void Service::reply(const zenoh::Query& query, std::vector<std::uint8_t>&& payload, const Attachment& request,
+                        std::string_view tail) const
     {
-        ros::reply(query, entity_.key, std::move(payload), request);
+        ros::reply(query, entity_.key, std::move(payload), request, tail);
     }
 
     void reply(const zenoh::Query& query, const std::string& key, std::vector<std::uint8_t>&& payload,
-               const Attachment& request)
+               const Attachment& request, std::string_view tail)
     {
         zenoh::Query::ReplyOptions options;
-        options.attachment = zenoh::Bytes(encode_attachment(request.seq, now_ns(), request.gid));
+        options.attachment = zenoh::Bytes(encode_attachment(request.seq, now_ns(), request.gid, tail));
         query.reply(zenoh::KeyExpr(key), zenoh::Bytes(std::move(payload)), std::move(options));
     }
 
-    std::unique_ptr<Publisher> mirror(zenoh::Session& session, const std::string& key,
-                                      const protocol::MessageType& type, const Qos& qos)
+    Client::Client(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& name,
+                   const std::string& type_name, const Qos& qos)
+        : entity_(ros, node, kClient, name, type_name, qos, ros.next_id())
     {
-        const std::shared_ptr<Ros> ros = of(session);
-        if (not ros)
-        {
-            return nullptr;
-        }
-        if (commanding(key))
-        {
-            say(key + ": not offered to ROS (a command key: what a robot is told never goes to ROS)");
-            return nullptr;
-        }
-        const std::string type_name(type.name);
-        std::string topic;
-        std::string k = key;
-        k.erase(0, k.find_first_not_of('/'));
-        k.erase(k.find_last_not_of('/') + 1);
-        if (not ros->clock().empty() and k == ros->clock())
-        {
-            if (type.version != 0 or type_name != "rosgraph_msgs/msg/Clock")
-            {
-                throw RosError("--ros-clock " + key + ": its type is " + type.schema() +
-                               ", not rosgraph_msgs/msg/Clock");
-            }
-            topic = std::string(kClockTopic);
-            ros->clock_published();
-        }
-        if (type.version != 0 or not type_hashes().contains(type_name))
-        {
-            say(key + ": not offered to ROS (" + type.schema() + " has no ROS type hash here)");
-            return nullptr;
-        }
-        if (topic.empty())
-        {
-            try
-            {
-                topic = topic_of(key);
-            }
-            catch (const RosError& error)  // a key that is no ROS name: ours only, the program goes on
-            {
-                say(key + ": not offered to ROS (" + error.what() + ")");
-                return nullptr;
-            }
-        }
-        return std::make_unique<Publisher>(session, *ros, ros->node(), topic, type_name, qos);
+        token_.emplace(session.liveliness_declare_token(zenoh::KeyExpr(entity_.token_key)));
     }
 
-    std::unique_ptr<Publisher> mirror_tf(zenoh::Session& session, bool is_static, const std::string& key)
+    Client::~Client()
+    {
+        token_.reset();
+    }
+
+    std::vector<std::uint8_t> Client::attachment(std::string_view tail)
+    {
+        std::lock_guard lock(mutex_);
+        return encode_attachment(++seq_, now_ns(), entity_.gid, tail);
+    }
+
+    std::unique_ptr<Publisher> topic_publisher(zenoh::Session& session, const std::string& name,
+                                               const protocol::MessageType& type, const Qos& qos, Addresses addresses)
     {
         const std::shared_ptr<Ros> ros = of(session);
-        if (not ros)
+        return std::make_unique<Publisher>(session, *ros, ros->node(), topic_of(name), std::string(type.name), qos,
+                                           addresses);
+    }
+
+    std::unique_ptr<Publisher> clock_publisher(zenoh::Session& session, const std::string& name,
+                                               const protocol::MessageType& type)
+    {
+        const std::shared_ptr<Ros> ros = of(session);
+        std::string k = name;
+        k.erase(0, k.find_first_not_of('/'));
+        k.erase(k.find_last_not_of('/') + 1);
+        if (ros->clock().empty() or k != ros->clock())
         {
             return nullptr;
         }
-        if (commanding(key))
+        if (std::string(type.name) != std::string(protocol::kClockType.name))
         {
-            say(key + ": not offered to ROS (a command key: what a robot is told never goes to ROS)");
-            return nullptr;
+            throw RosError("--ros-clock " + name + ": its type is " + std::string(type.name) +
+                           ", not rosgraph_msgs/msg/Clock");
         }
+        ros->clock_published();
+        return std::make_unique<Publisher>(session, *ros, ros->node(), std::string(kClockTopic),
+                                           std::string(type.name), kStreamQos);
+    }
+
+    std::unique_ptr<Publisher> tf_publisher(zenoh::Session& session, bool is_static)
+    {
+        const std::shared_ptr<Ros> ros = of(session);
         auto publisher = std::make_unique<Publisher>(session, *ros, ros->node(), is_static ? "/tf_static" : "/tf",
                                                      std::string(protocol::kTFMessageType.name),
                                                      is_static ? kTfStaticQos : kTfQos);
@@ -2141,10 +2685,10 @@ namespace xblick::ros
         std::weak_ptr<Ros> weak = weak_from_this();
         auto reader = std::make_shared<Subscriber>(
             session, *this, node(), "/tf_static", std::string(protocol::kTFMessageType.name),
-            [weak](std::vector<std::uint8_t>&& payload, const Attachment& attachment) {
+            [weak](std::vector<std::uint8_t>&& payload, const Received& received) {
                 if (const std::shared_ptr<Ros> part = weak.lock())
                 {
-                    part->on_static_sample(payload, attachment);
+                    part->on_static_sample(payload, received.attachment);
                 }
             },
             kTfStaticReadQos);
@@ -2171,3 +2715,52 @@ namespace xblick::ros
         return parameterless_.size();
     }
 }  // namespace xblick::ros
+
+namespace xblick::topics
+{
+    std::string ros_part(std::uint64_t value)
+    {
+        static const char* digits = "0123456789abcdef";
+        std::string hex;
+        do
+        {
+            hex.insert(hex.begin(), digits[value & 15]);
+            value >>= 4;
+        } while (value != 0);
+        return "t_" + hex;
+    }
+
+    std::string ros_part(const std::string& value)
+    {
+        static const std::regex part("^[A-Za-z_][A-Za-z0-9_]*$");
+        if (std::regex_match(value, part))
+        {
+            return value;
+        }
+        std::string out;
+        for (const char c : value)
+        {
+            const auto u = static_cast<unsigned char>(c);
+            if ((u & 0xC0) == 0x80)
+            {
+                continue;  // a UTF-8 continuation byte: one character is one '_', as in Python
+            }
+            out += (u < 128 and (std::isalnum(u) or c == '_')) ? c : '_';
+        }
+        if (out.empty() or std::isdigit(static_cast<unsigned char>(out[0])))
+        {
+            out = "t_" + out;
+        }
+        return out;
+    }
+
+    std::string ros_topic_of(const std::vector<std::string>& parts)
+    {
+        std::string out;
+        for (const std::string& p : parts)
+        {
+            out += "/" + p;
+        }
+        return ros::check_ros_name(out.empty() ? "/" : out);
+    }
+}  // namespace xblick::topics

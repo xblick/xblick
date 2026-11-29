@@ -170,10 +170,9 @@ namespace xblick::ros_cuda
     //     its depth + 1 + kSpareBlocks blocks, at most max_blocks (a depth of 59 at most by default);
     //   * its process has a GPU open (one that has not initialised CUDA yet is looked up again every kRecheckS).
     // A registry that cannot be read (another layout) gives every reader the CPU form, said once.
-    // While at least one reader gets descriptors, a message goes on the buffer keys only, as a Lyrical publisher sends
-    // it: <key>/_buf_cpu for "backends:cpu:" readers, <key>/_buf/<gid> in CPU form for the other buffer-aware ones.
-    // A reader without a backends part (ROS 2 Jazzy, an older xblick) reads the key only: while one is there, every
-    // reader gets the CPU form on the key (no plan).
+    // A message never goes on the key itself (spec rule 6.1.1): the bytes on <key>/_buf_cpu for "backends:cpu:"
+    // readers, on <key>/_buf/<gid> for every other reader with a backends part that gets no descriptor; a reader
+    // without a backends part (ROS 2 Jazzy) gets nothing.
 
     inline constexpr const char* kEnableEnv = "XBLICK_ROS_CUDA";           // 0: no link; 1 or unset: the link
     inline constexpr const char* kSocketsEnv = "XBLICK_ROS_CUDA_SOCKETS";  // where the sockets go
@@ -204,9 +203,10 @@ namespace xblick::ros_cuda
         int depth = 0;                        // its KEEP_LAST depth
         std::string node;                     // its node, fully qualified (for the lines said about it)
     };
-
     // Where one message goes while the link is on: descriptors to `gpu` (gid, the CUDA ordinal for the reader's
-    // descriptor), the CPU form on <key>/_buf_cpu (cpu_group) and on <key>/_buf/<gid> of `cpu`. depth: the deepest
+    // descriptor). depth: the deepest queue of the `gpu` readers. Since 0.6 the publisher sends the bytes itself (to
+    // K/_buf_cpu and to every other private reader: ros.hpp Publisher), so cpu_group is false and cpu empty; both stay
+    // for the Python module's API.
     // queue of the `gpu` readers.
     struct Plan
     {
