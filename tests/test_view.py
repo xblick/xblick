@@ -22,7 +22,7 @@ import pytest
 from PIL import Image
 from test_camera import free_port, pattern, sessions, wait_until  # noqa: F401 - sessions is a fixture
 
-from xblick import topics, view
+from xblick import ros, topics, view
 from xblick.camera import CameraPublisher
 from xblick.codecs import RVL, compress
 from xblick.msg import CompressedImage
@@ -73,7 +73,9 @@ def served(sessions):  # noqa: F811
     a, b = sessions
     publisher = CameraPublisher(a, "t/view/color", encoding="rgb8", frame_id="cam")
     sent = []  # the JPEGs on the compressed topic, as any subscriber gets them
-    tap = b.declare_subscriber(topics.compressed("t/view/color"),
+    # a plain Zenoh subscriber on the topic's bytes address (spec 6)
+    tap = b.declare_subscriber(ros.address_pattern(b, topics.compressed("t/view/color"), CompressedImage.TYPE,
+                                                   ros.CPU_GROUP),
                                lambda s: sent.append(bytes(CompressedImage.deserialize(s.payload.to_bytes()).data)))
     publishing = Publishing(publisher)
     v = view.View(b, ["t/view/color"], ("127.0.0.1", 0))

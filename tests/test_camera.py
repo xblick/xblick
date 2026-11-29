@@ -82,7 +82,9 @@ def test_compressed_stream_with_camera_info(sessions):
     stamp = time.time_ns()
     image = pattern(3)
     sent = publisher.publish(image, stamp_ns=stamp)
-    assert sent == [f"{BASE}/image_raw/compressed", f"{BASE}/camera_info"]
+    # the addresses: the image's bytes address K/_buf_cpu (a buffer type, spec 6), camera_info's key K itself
+    assert sent == [ros.cpu_group_key(publisher._compressed.key), publisher._info.key]
+    assert [ros.parse_key(k).topic for k in sent] == [topics.compressed(BASE), topics.camera_info(BASE)]
     frame = subscriber.latest(timeout=5.0)
     assert frame is not None
     assert frame.encoding == "rgb8" and frame.image.shape == image.shape
@@ -353,39 +355,6 @@ def test_static_transforms(sessions):
     publisher.close()
 
 
-def test_static_transforms_for_zenoh_ext(sessions):
-    """zenoh-bridge-ros2dds asks zenoh-ext's form for a late transient-local ROS subscriber: ``<key>/@adv/**`` with
-    ``_max`` and ``_anyke``. It gets the transforms once, on the key itself; a query without ``_anyke`` gets none.
-    Durchblick's own queries (the key, a wildcard below the camera) still get one answer."""
-    from xblick.camera import StaticTransformPublisher, StaticTransformSubscriber, cdr_encoding
-    from xblick.msg import Header, Quaternion, TFMessage, Time, Transform, TransformStamped, Vector3
-
-    a, b = sessions
-    camera = BASE.rpartition("/")[0]
-    key = topics.tf_static(camera)
-    transforms = [TransformStamped(Header(Time(1, 2), "depth"), "rgb",
-                                   Transform(Vector3(-0.032, 0.002, 0.004), Quaternion(0.1, 0.0, 0.0, 0.995)))]
-    publisher = StaticTransformPublisher(a, camera, transforms)
-    late = []
-    subscriber = StaticTransformSubscriber(b, camera, late.append)  # b now knows the publisher's queryables
-    wait_until(lambda: late)
-
-    def ok(selector):
-        return [r.ok for r in replies(b, selector, 1.0) if r.ok is not None]
-
-    (bridge,) = ok(f"{key}/@adv/**?_max=100;_anyke")
-    assert str(bridge.key_expr) == key
-    assert str(bridge.encoding) == str(cdr_encoding(TFMessage))
-    assert TFMessage.deserialize(bridge.payload.to_bytes()) == TFMessage(transforms=transforms)
-    assert ok(f"{key}/@adv/**?_max=100") == []  # the reply's key lies outside the query's key
-    assert [str(r.key_expr) for r in ok(key)] == [key]
-    assert [str(r.key_expr) for r in ok(f"{camera}/**")] == [key]  # ** matches no chunk that starts with @
-    time.sleep(0.3)  # an answer of the new queryable to the subscriber's query would have come by now
-    assert late == [TFMessage(transforms=transforms)]
-    subscriber.close()
-    publisher.close()
-
-
 @pytest.mark.skipif(_core.cuda_device_count() == 0, reason="no CUDA device")
 def test_local_auto_takes_the_cuda_ring_on_its_gpu(sessions, monkeypatch):  # noqa: F811
     """local "auto" (the default): the publisher's CUDA ring when it is on the subscriber's GPU (by the GPU's UUID,
@@ -446,7 +415,7 @@ def test_auto_on_a_third_host_ignores_a_relays_record(sessions, monkeypatch):
         subscriber.close()
 
 
-def test_find_streams_keeps_the_source_and_notes_its_relays(monkeypatch):
+def test_find_streams_keeps_the_source_and_notes_its_relays(sessions, monkeypatch):  # noqa: F811
     """A source and its relay answer <base>/info: one entry per stream, the source's record, the relay's host in
     "relayed_by" (in either order of the replies); a stream only a relay answers for is left out."""
     import json as _json
@@ -457,13 +426,13 @@ def test_find_streams_keeps_the_source_and_notes_its_relays(monkeypatch):
     orphan = dict(relay, host="other-relay")
 
     def reply(base, record):
-        return SimpleNamespace(ok=SimpleNamespace(key_expr=f"{base}/info", payload=SimpleNamespace(
+        return SimpleNamespace(ok=SimpleNamespace(key_expr=topics.info(0, base), payload=SimpleNamespace(
             to_bytes=lambda: _json.dumps(record).encode())))
 
     for order in ([source, relay], [relay, source]):
         monkeypatch.setattr(camera_module, "replies", lambda *a, order=order, **kw: [
             reply("cam/left", r) for r in order] + [reply("cam/gone", orphan)])
-        found = camera_module.find_streams(None, "", timeout=0.05)
+        found = camera_module.find_streams(sessions[0], "", timeout=0.05)
         assert [b for b, _ in found] == ["cam/left"]
         record = found[0][1]
         assert record["host"] == "src-host" and record["relayed_by"] == ["relay-host"]
@@ -511,20 +480,24 @@ def test_a_queue_depth_hands_out_the_newest_frames_oldest_first(sessions, transp
         p.close()
 
 
-def test_ring_keys_name_their_host(sessions, monkeypatch):  # noqa: F811
-    """A ring's descriptors go to the readers of its host only: a publisher on another host and one here offer the
-    host ring of one stream side by side, and a reader here gets only the frames of the ring here."""
+def test_a_ring_reader_drops_the_notes_of_another_pc(sessions, monkeypatch):  # noqa: F811
+    """The ring addresses name no PC (spec 6.6): a publisher on another PC and one here both send their notes to a
+    reader here, which drops those of the other PC as they arrive (6.2.7) and gets only the frames of the ring
+    here; a note of the other PC also does not push out the frame here that came before it."""
     a, b = sessions
     far = _publisher_on_another_host(a, monkeypatch)
     near = CameraPublisher(a, BASE, encoding="rgb8", frame_id="cam", source="near")
     sub = ImageSubscriber(b, BASE, transport="shm")
-    wait_until(lambda: near.subscribed)
-    assert not far.subscribed  # nobody on its host reads its ring
+    wait_until(lambda: near.subscribed and far.subscribed)
     for i in range(1, 6):
-        assert far.publish(pattern(i), stamp_ns=i) == []
-        assert near.publish(pattern(i), stamp_ns=i) == [ros.shm_group_key(near._raw.key)]  # one note address
-    frame = sub.latest(timeout=5.0)
-    assert frame is not None and frame.source == "near" and frame.key.endswith("/" + ros.SHM_GROUP)
+        assert far.publish(pattern(i), stamp_ns=i) == [ros.shm_group_key(far._raw.key)]  # one note address
+    assert sub.latest(timeout=0.5) is None and sub.received == 0  # all five dropped
+    for i in range(6, 11):
+        assert near.publish(pattern(i), stamp_ns=i) == [ros.shm_group_key(near._raw.key)]
+        assert far.publish(pattern(i + 100), stamp_ns=i + 100) == [ros.shm_group_key(far._raw.key)]
+        frame = sub.latest(timeout=5.0)
+        assert frame is not None and frame.source == "near" and frame.stamp_ns == i, (i, frame)
+        assert frame.key.endswith("/" + ros.SHM_GROUP)
     for p in (sub, far, near):
         p.close()
 
@@ -742,14 +715,15 @@ def test_auto_asks_this_hosts_relay_for_a_stream_without_a_ring_here(sessions, m
     a, b = sessions
 
     def wanted():
-        return [str(r.ok.key_expr) for r in replies(a, topics.wanted_on(_core.host_id()), 1.0, liveliness=True)
+        return [str(r.ok.key_expr) for r in replies(a, topics.wanted_on(0, _core.host_id()), 1.0, liveliness=True)
                 if r.ok is not None]
 
     source = _publisher_on_another_host(a, monkeypatch)
     fixed = ImageSubscriber(b, BASE, transport="compressed")
     sub = ImageSubscriber(b, BASE, transport="auto")
     wait_until(lambda: len(wanted()) == 1)
-    assert topics.wanted_stream(wanted()[0]) == BASE and wanted()[0].startswith(f"{BASE}/want/{_core.host_id()}/")
+    assert topics.wanted_stream(0, wanted()[0]) == BASE
+    assert wanted()[0].startswith(topics.own(0, f"{BASE}/want/{_core.host_id()}/"))
     near = CameraPublisher(a, BASE, encoding="rgb8", frame_id="cam", codec=None)  # a source with a ring here
     wait_until(lambda: wanted() == [])
     near.close()

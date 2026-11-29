@@ -29,9 +29,9 @@ def test_a_connection_is_shown_with_its_endpoints_as_zenoh_takes_them():
     assert c.connect == ["tcp/robot-pc:7447"] and c.describe() == "--zenoh-mode client --connect tcp/robot-pc:7447"
 
 
-HOST = "0c9a1f6e-5b0d-4a52-9d3e-7f1b2c3d4e5f"  # a host id, as the rings' keys carry it
+# the names survey.key_name gives: a ring note's is its topic's with /shm after it (no PC in it since 0.6)
 KEYS = ["robot/camera/color/camera_info", "robot/camera/color/image_raw/compressed",
-        f"robot/camera/color/image_raw/shm/{HOST}", f"robot/camera/depth/image_raw/shm/{HOST}",
+        "robot/camera/color/image_raw/shm", "robot/camera/depth/image_raw/shm",
         "robot/camera/diagnostics", "robot/camera/sam3/instances", "robot/joint_states",
         "robot/camera/color/image_raw", "sim/clock"]
 
@@ -43,9 +43,9 @@ def test_the_keys_as_a_tree():
     rows = {r.path: r for r in tui.topic_tree(KEYS, cells=cells)}
     labels = [r.label for r in rows.values()]
     assert labels[:3] == ["▾ robot/", "├─ ▾ camera/", "│  ├─ ▾ color/"]
-    # a chain of single children: one row; a ring's place (its host's id) by its first 8 characters
-    assert "│  ├─ depth/image_raw/shm/0c9a1f6e" in labels
-    assert rows["robot/camera/depth/image_raw/shm/0c9a1f6e"].key == KEYS[3]
+    # a chain of single children: one row
+    assert "│  ├─ depth/image_raw/shm" in labels
+    assert rows["robot/camera/depth/image_raw/shm"].key == KEYS[3]
     assert "sim/clock" in labels
     # a key that is also a prefix: one row, the key's
     assert rows["robot/camera/color/image_raw/"].key == "robot/camera/color/image_raw"
