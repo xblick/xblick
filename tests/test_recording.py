@@ -1214,6 +1214,40 @@ def test_a_controller_status_plays_only_when_asked_and_without_its_clock(session
         reader.close()
 
 
+def test_a_replayed_status_loses_every_value_of_the_recorded_command_reader():
+    """Spec 9.10.6, 15.1.2: the recorded reader's refusals per publisher (refused/<gid hex>) and commands_stopped are
+    that reader's state, like its clock: a replayed status carries none of them, and keeps the controller's own."""
+    from xblick.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+    values = [KeyValue(key="active", value="true"), KeyValue(key="zid", value="ab12"),
+              KeyValue(key="clock_ns", value="5"), KeyValue(key=ros.REFUSED_PREFIX + "0" * 32, value="3 count"),
+              KeyValue(key=ros.STOPPED_KEY, value="its callback raised ValueError: x"),
+              KeyValue(key="refused", value="kept: not the reader's")]
+    payload = bytes(DiagnosticArray(status=[DiagnosticStatus(name="arms", values=values)]).serialize())
+    played = DiagnosticArray.deserialize(recording.Player._without_clock(payload))
+    assert [kv.key for kv in played.status[0].values] == ["active", "refused"]
+
+
+def test_the_parts_of_a_foreign_schema_keep_their_names_or_refuse_the_channel():
+    """Spec 15.1.2: rosbag2's ros2msg schema names a used type pkg/Name (a message, pkg/msg/Name) or by its full
+    name, which stays as it is. A schema that is a service's or an action's definition (SRV:, ACTION:, what Lyrical
+    writes for a service event and an action's topics) or that has no field of its own before such parts gives no
+    hash: ValueError with the reason, so that the channel is not played."""
+    from types import SimpleNamespace
+    sep = "=" * 80
+
+    def schema(text):
+        return SimpleNamespace(encoding="ros2msg", data=text.encode())
+    found = recording.schema_definitions("a/msg/Outer", schema(
+        f"b/Inner inner\nc/msg/Other other\n{sep}\nMSG: b/Inner\nint8 x\n{sep}\nMSG: c/msg/Other\nint8 y\n"))
+    assert set(found) == {"a/msg/Outer", "b/msg/Inner", "c/msg/Other"}
+    for text, why in ((f"{sep}\nSRV: a/srv/Add\nint64 a\n---\nint64 sum\n", r"service or an action \(SRV: a/srv/Add"),
+                      (f"{sep}\nACTION: a/action/Fib\nint32 n\n---\n---\n", r"service or an action \(ACTION:"),
+                      (f"# only a comment\n{sep}\nMSG: b/Inner\nint8 x\n", "no field of its own"),
+                      (f"b/Inner inner\n{sep}\nMSG: b/x/y/Inner\nint8 x\n", "names no type")):
+        with pytest.raises(ValueError, match=why):
+            recording.schema_definitions("a/msg/Outer", schema(text))
+
+
 def test_the_command_test_also_takes_the_played_topic(sessions, tmp_path):  # noqa: F811
     """A prefix with a part command makes every channel below it a command channel: the test takes the recorded name
     and the topic it plays on."""

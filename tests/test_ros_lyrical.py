@@ -475,3 +475,76 @@ def test_schema_hashes_of_a_lyrical_bag_are_lyricals(lyrical, monkeypatch):
     assert len(checked) == 7, checked
     # a buffer type by a uint8[] of a type it uses (a Marker's texture, sensor_msgs/CompressedImage); int8[] is none
     assert {n for n, buffer in checked.items() if buffer} == {"visualization_msgs/msg/MarkerArray"}, checked
+
+
+SERVICE_AND_ACTION = """
+import sys, threading, time
+import rclpy
+from rclpy.action import ActionClient, ActionServer
+from rclpy.qos import qos_profile_system_default
+from rclpy.service_introspection import ServiceIntrospectionState
+from example_interfaces.action import Fibonacci
+from example_interfaces.srv import AddTwoInts
+rclpy.init()
+node = rclpy.create_node("lyrsrv")
+server = node.create_service(AddTwoInts, "/lyrsrv/add", lambda req, res: setattr(res, "sum", req.a + req.b) or res)
+client = node.create_client(AddTwoInts, "/lyrsrv/add")
+for end in (server, client):
+    end.configure_introspection(node.get_clock(), qos_profile_system_default, ServiceIntrospectionState.CONTENTS)
+def execute(goal):
+    goal.publish_feedback(Fibonacci.Feedback(sequence=[0]))
+    goal.succeed()
+    return Fibonacci.Result(sequence=[0, 1])
+action_server = ActionServer(node, Fibonacci, "/lyrsrv/fib", execute)
+action_client = ActionClient(node, Fibonacci, "/lyrsrv/fib")
+threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
+client.wait_for_service(5.0)
+action_client.wait_for_server(5.0)
+end = time.monotonic() + float(sys.argv[1])
+while time.monotonic() < end:
+    client.call_async(AddTwoInts.Request(a=2, b=3))
+    action_client.send_goal_async(Fibonacci.Goal(order=2))
+    time.sleep(0.3)
+"""
+
+
+def test_a_service_event_and_an_action_topic_of_a_lyrical_bag_are_refused_with_the_reason(lyrical, ours, tmp_path):
+    """Spec 15.1.2: Lyrical's ros2 bag record writes the schema of a service's event topic as the service's definition
+    (a part SRV:) and that of each of an action's topics as the action's (a part ACTION:), also for action_msgs'
+    GoalStatusArray. No message type's hash follows from such a schema: the playback does not play the channel and
+    says why; it never derives a hash of a misnamed type."""
+    import mcap.reader
+
+    from xblick import recording
+    box, _ = lyrical
+    (box.tmp / "lyrsrv.py").write_text(SERVICE_AND_ACTION)
+    box.start("timeout -s TERM 14 ros2 bag record -s mcap -o /cfg/lyrsrv_bag --services /lyrsrv/add "
+              "--actions /lyrsrv/fib")
+    time.sleep(4)
+    out = box.run("python3 /cfg/lyrsrv.py 4", 60)
+    end = time.monotonic() + 40
+    while not (box.tmp / "lyrsrv_bag" / "metadata.yaml").exists():
+        assert time.monotonic() < end, out[-2000:]
+        time.sleep(0.5)
+    box.run("chmod -R a+rwX /cfg/lyrsrv_bag", 20, check=True)
+    (path,) = list((box.tmp / "lyrsrv_bag").glob("*.mcap"))
+    with open(path, "rb") as stream:
+        summary = mcap.reader.make_reader(stream).get_summary()
+    kinds = {}
+    for channel in summary.channels.values():
+        schema = summary.schemas[channel.schema_id]
+        assert summary.statistics.channel_message_counts.get(channel.id), channel.topic
+        kinds[channel.topic] = schema.name
+        with pytest.raises(ValueError, match=r"definition of a service or an action \((SRV|ACTION): "):
+            recording.schema_definitions(schema.name, schema)
+    assert kinds.get("/lyrsrv/add/_service_event") == "example_interfaces/srv/AddTwoInts_Event", kinds
+    assert kinds.get("/lyrsrv/fib/_action/feedback") == "example_interfaces/action/Fibonacci_FeedbackMessage", kinds
+    assert kinds.get("/lyrsrv/fib/_action/status") == "action_msgs/msg/GoalStatusArray", kinds
+    keys = [topic.lstrip("/") for topic in kinds]
+    player = recording.Player(ours, [path], keys=keys)
+    try:
+        assert set(player._unplayable) == set(keys), player._unplayable
+        assert all("definition of a service or an action" in why for why in player._unplayable.values())
+        assert not any(player._wanted(k) for k in keys)
+    finally:
+        player.close()

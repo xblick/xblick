@@ -35,6 +35,7 @@ except ImportError:
 XBLICK = [sys.executable, "-m", "xblick.cli"]
 # every program is a ROS 2 node in 0.6 (XBLICK_ROS is removed: set, it ends the program)
 ENV = {k: v for k, v in os.environ.items() if k != "XBLICK_ROS"} | {"PYTHONUNBUFFERED": "1"}
+DOMAIN = os.environ.get("ROS_DOMAIN_ID", "0")  # the programs' domain (spec 2), stated in their first line
 
 
 def start(*args, env=ENV) -> subprocess.Popen:
@@ -125,7 +126,7 @@ def test_view_serves_frames_through_the_router(camera):
     view = start("view", "test/camera/color", "--http", f"127.0.0.1:{port}", "--connect", camera, env=env)
     try:
         lines = [view.stdout.readline() for _ in range(7)]
-        assert lines[0] == "xblick view: ROS 2 node /xblick_view on domain 0\n", "".join(lines)  # every program's
+        assert lines[0] == f"xblick view: ROS 2 node /xblick_view on domain {DOMAIN}\n", "".join(lines)
         assert lines[1].startswith(f"xblick view: serving 1 stream(s) on http://127.0.0.1:{port}/"), "".join(lines)
         assert lines[5].startswith("xblick view: this system has no display"), "".join(lines)
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as response:
@@ -673,7 +674,7 @@ def test_sigterm_ends_xblick_hz_by_sigterm(camera):
     """xblick hz measuring a stream (past its start: its first frame came) ends by SIGTERM, without a traceback."""
     hz = start("hz", "test/camera/color", "--seconds", "60", "--connect", camera)
     try:
-        assert hz.stdout.readline() == "xblick hz: ROS 2 node /xblick_hz on domain 0\n"  # every program's first line
+        assert hz.stdout.readline() == f"xblick hz: ROS 2 node /xblick_hz on domain {DOMAIN}\n"
         line = hz.stdout.readline()  # its first frame came
         assert line.startswith("transport: "), line + (hz.stdout.read() if hz.poll() is not None else "")
     finally:

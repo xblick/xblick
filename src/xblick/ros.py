@@ -676,7 +676,7 @@ TYPE_HASHES = {
 
 # Every message type of TYPE_HASHES: True when it has Buffer fields (rosidl has_buffer_fields_<pkg>__msg__<Name>(): an
 # unbounded uint8[] field of its own or of a type it uses). ROS's: asked of a Lyrical install (rmw_zenoh_cpp 0.10.6,
-# vision_msgs 4.2.0); ours by the same rule (spec 6.1). tests/test_ros.py checks every message type over msgdefs.py
+# vision_msgs 4.2.0); ours by the same rule (spec 6.4). tests/test_ros.py checks every message type over msgdefs.py
 BUFFER_FIELDS = {
     "moveit_msgs/msg/RobotState": False,
     "builtin_interfaces/msg/Time": False,
@@ -745,7 +745,7 @@ def hash_of(type_name: str) -> str:
 def add_message_type(type_name: str, lookup: Callable[[str], str]):
     """Makes a message type that TYPE_HASHES lacks known for this process (a channel of another program's recording
     that ``xblick play`` plays, from the definitions in its MCAP schema): its hash ``message_hash`` over ``lookup``
-    and its buffer status (an unbounded ``uint8[]`` field of its own or of a type it uses, spec 6.1) from the same
+    and its buffer status (an unbounded ``uint8[]`` field of its own or of a type it uses, spec 6.4) from the same
     definitions. RosError for a definition it cannot read, or for a type that is known with another hash."""
     dds_type(type_name)
     found = message_hash(type_name, lookup)
@@ -2155,6 +2155,13 @@ MAX_STATUS_PUBLISHERS = 16  # the publishers whose refusals a command reader put
 REFUSED_PREFIX = "refused/"  # a status value per publisher: refused/<gid hex> = "<count> <last case>" (spec 9.10.6)
 STOPPED_KEY = "commands_stopped"  # a status value once the reader stopped taking commands: why (spec 9.10.6)
 FORMS = ("bytes", "shm", "cuda")  # what a reader reads: the bytes, or our host or GPU ring notes (spec 6.2)
+
+
+def is_reader_value(key: str) -> bool:
+    """Whether a controller status value is the command reader's (spec 9.10.6, 9.10.7): its clock (CLOCK_KEYS), its
+    refusals per publisher (``refused/<gid hex>``) or ``commands_stopped``. Only the reader sets them, and a playback
+    leaves them out of a recorded status (spec 15.1.2)."""
+    return key in CLOCK_KEYS or key == STOPPED_KEY or str(key).startswith(REFUSED_PREFIX)
 
 
 class RosSubscriber(_Entity):

@@ -434,8 +434,7 @@ class ControllerPublisher:
         values (``refused/<gid hex>`` per publisher, ``commands_stopped``; Ros.command_status, spec 9.10.6). The
         status must come from the reader's own session: a status of another session makes every command
         ``not_target``."""
-        taken = [k for k in values if k in ros.CLOCK_KEYS or k == ros.STOPPED_KEY
-                 or str(k).startswith(ros.REFUSED_PREFIX)]
+        taken = [k for k in values if ros.is_reader_value(k)]
         if taken:
             raise ValueError(f"status: {', '.join(taken)} are the command clock's and command reader's values (spec "
                              "9.10.6, 9.10.7), set by status()")
