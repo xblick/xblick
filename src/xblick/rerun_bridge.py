@@ -108,6 +108,7 @@ from __future__ import annotations
 
 import collections
 import colorsys
+import dataclasses
 import json
 import os
 import shutil
@@ -341,6 +342,25 @@ class UnshownEncoding(ProtocolError):
     """A ROS camera's frame of an encoding the bridge does not show."""
 
 
+class _OwnSample:
+    """A sample on a key of ours (``xblick/<domain>/<name>``) with ``key_expr`` its name, as 0.5's key."""
+
+    __slots__ = ("attachment", "encoding", "key_expr", "payload")
+
+    def __init__(self, sample: zenoh.Sample):
+        self.key_expr = str(sample.key_expr).split("/", 2)[2]
+        self.encoding = sample.encoding
+        self.payload = sample.payload
+        self.attachment = sample.attachment
+
+
+def own_reader(session: zenoh.Session, name: str, callback):
+    """A subscriber on the key of ours of ``name`` (spec 11), a pattern with ``*`` too (``<camera>/*/bodies``), that
+    calls ``callback(_OwnSample)``: JSON without a message type, such as xblick-k4abt's and xblick-gem-x's bodies."""
+    return session.declare_subscriber(topics.own(topics.domain_of(session), name),
+                                      lambda sample: callback(_OwnSample(sample)))
+
+
 class RerunBridge:
     """Logs the frames and calibrations of camera streams, the point clouds of point cloud streams (``clouds``), and the
     results of nodes, to a Rerun recording. ``rr``: the rerun module, initialised and connected to a viewer or file by
@@ -497,7 +517,8 @@ class RerunBridge:
                     if camera is None or camera in known:
                         continue
                     extras = {"bodies": [f"{camera}/{BODIES}", f"{camera}/*/{BODIES}"],
-                              "imu": [topics.imu(camera)], "diagnostics": [topics.diagnostics(camera)]}
+                              # the camera's statuses on ROS's /diagnostics, named as in 0.5 (_subscribe)
+                              "imu": [f"{camera}/{topics.IMU}"], "diagnostics": [f"{camera}/{topics.DIAGNOSTICS}"]}
                     for kind, keys in extras.items():
                         new[kind] += [k for k in keys if k not in getattr(self, kind) and k not in new[kind]]
             for kind in KINDS:
@@ -605,9 +626,8 @@ class RerunBridge:
         elif kind == "segmentations":
             subs.append(sample_reader(session, topics.compressed(key), CompressedImage.TYPE,
                                       partial(self._on_segmentation, key)))
-        elif kind == "bodies":
-            subs.append(sample_reader(session, topics.topic(key) if key != topics.TF else ros.TF_TOPIC,
-                                      TFMessage.TYPE, partial(self._on_bodies, camera_of_entry(kind, key)), ros.TF_QOS))
+        elif kind == "bodies":  # JSON on a key of ours, as in 0.5 on its key
+            subs.append(own_reader(session, key, partial(self._on_bodies, camera_of_entry(kind, key))))
         elif kind == "imu":
             subs.append(sample_reader(session, topics.topic(key), Imu.TYPE, partial(self._on_imu, camera_of(key))))
         elif kind == "diagnostics":
@@ -1014,11 +1034,11 @@ class RerunBridge:
             self._log_age(key, stamps.age_at_send_ns(sample), message.header.stamp.to_ns(), _seq(sample))
             self.frames[key] += 1
 
-    def _guarded(self, handle, key: str, sample: zenoh.Sample):
+    def _guarded(self, handle, key: str, sample: zenoh.Sample, *more):
         if self._error is not None:
             return
         try:
-            handle(key, sample)
+            handle(key, sample, *more)
         except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check()
             self._error = error
 
@@ -1040,11 +1060,13 @@ class RerunBridge:
     def _on_diagnostics_of(self, camera: str, sample):
         """A sample of ROS's /diagnostics: logged for ``camera`` when its statuses name it (``hardware_id``)."""
         try:
-            statuses = DiagnosticArray.deserialize(sample.payload.to_bytes()).status
+            array = DiagnosticArray.deserialize(sample.payload.to_bytes())
         except Exception:  # noqa: BLE001 - _log_diagnostics says it
-            statuses = None
-        if statuses is None or any(status.hardware_id == camera for status in statuses):
             self._on_diagnostics(camera, sample)
+            return
+        mine = [status for status in array.status if status.hardware_id == camera]  # spec 9.3
+        if mine:
+            self._guarded(self._log_diagnostics, camera, sample, dataclasses.replace(array, status=mine))
 
     def _log_imu(self, camera: str, sample: zenoh.Sample):
         key = str(sample.key_expr)
@@ -1066,10 +1088,13 @@ class RerunBridge:
     _LEVELS = {DiagnosticStatus.OK: ("OK", "INFO"), DiagnosticStatus.WARN: ("WARN", "WARN"),
                DiagnosticStatus.ERROR: ("ERROR", "ERROR"), DiagnosticStatus.STALE: ("STALE", "DEBUG")}
 
-    def _log_diagnostics(self, camera: str, sample: zenoh.Sample):
-        key = str(sample.key_expr)
-        _check_encoding(key, str(sample.encoding), DiagnosticArray)
-        diagnostics = DiagnosticArray.deserialize(sample.payload.to_bytes())
+    def _log_diagnostics(self, camera: str, sample, diagnostics: DiagnosticArray | None = None):
+        """``diagnostics``: the camera's statuses of the sample (ROS's /diagnostics), at ``<camera>/diagnostics``
+        as in 0.5; None: decoded here, to raise what is wrong with the sample."""
+        key = f"{camera}/{topics.DIAGNOSTICS}"
+        if diagnostics is None:
+            _check_encoding(key, str(sample.encoding), DiagnosticArray)
+            diagnostics = DiagnosticArray.deserialize(sample.payload.to_bytes())
         rr = self.rr
         with self._lock:
             if camera not in self._with_diagnostics:

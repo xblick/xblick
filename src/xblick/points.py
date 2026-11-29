@@ -200,13 +200,14 @@ class PointCloudPublisher:
             self._rays_publisher = node.publisher(topics.cloud_rays(self.base), Rays.TYPE, RAYS_QOS)
             self.set_rays(rays)
         self._info_key = topics.info(taking_part.domain, self.base)
-        self._info_queryable = session.declare_queryable(self._info_key, self._answer_info)
-        self._alive = session.liveliness().declare_token(  # as CameraPublisher's
-            topics.alive(taking_part.domain, self.base, self._host, topics.new_publisher_id()))
         rings = (ros.SHM_GROUP,) + ((ros.CUDA_GROUP,) if cuda_device is not None else ())
         self._raw = node.publisher(topics.cloud(self.base), PointCloud2.TYPE, ros.STREAM_QOS, rings)
         if rays is not None:
             self._compressed = node.publisher(topics.cloud_compressed(self.base), CompressedPointCloud2.TYPE)
+        # the record and the token after the publishers, as CameraPublisher's
+        self._info_queryable = session.declare_queryable(self._info_key, self._answer_info)
+        self._alive = session.liveliness().declare_token(
+            topics.alive(taking_part.domain, self.base, self._host, topics.new_publisher_id()))
 
     def set_rays(self, rays):
         """Other rays for the clouds from now on (only for a publisher made with rays): sent once on the rays'
@@ -485,9 +486,7 @@ class PointCloudSubscriber(Subscription):
             data = np.frombuffer(message.data, np.uint8, message.row_step * message.height)
             data = data.reshape(message.height, message.row_step)[:, :row]
             points = np.ascontiguousarray(data).reshape(-1).view(dtype).reshape(message.height, message.width)
-        else:
-            if self._moved(message, transport):
-                return None
+        else:  # a note of another PC's ring never comes here (Subscription._use)
             if message.row_step != row:
                 raise RuntimeError(f"{self.base}: ring clouds have rows without padding (row_step "
                                    f"{message.row_step}, width * point_step {row})")

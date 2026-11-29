@@ -38,12 +38,16 @@ import zenoh
 from . import _core, declaration, ros, topics
 from .declaration import Program
 from .msg import Message
+from .parameters import SERVICES
 from .recording import message_types
 from .camera import ProtocolError, parse_attachment
 from .session import replies
 from .stamps import age_at_send, header_stamp
 
 ADMIN_KINDS = ("publisher", "subscriber", "queryable", "token")
+# the services of a node's parameters (``<node>/<service>``) and their events, as key_name names them
+PARAMETER_SERVICES = frozenset(SERVICES)
+PARAMETER_EVENTS = _core.protocol.PARAMETER_EVENTS  # ROS's /parameter_events
 # a stream's representations by their keys' ends (topics.py); the longer first: image_raw/compressed is not image_raw
 # a stream's forms by the ends of their names (``key_name``: a ring note's name is its topic's with shm or cuda after
 # it); the longer first: image_raw/compressed is not image_raw
@@ -94,7 +98,8 @@ class TrafficMeter:
     RECENT = 20  # samples per key in ``recent``
     WINDOW_MAX = 10_000  # ages per key between two take_ages (a fast topic and a slow reader)
 
-    def __init__(self, session: zenoh.Session, key_expr: str = "**"):
+    def __init__(self, session: zenoh.Session, key_expr: str | list[str] = "**"):
+        """``key_expr``: one Zenoh key expression or several (``prefix_exprs``, ``name_exprs``)."""
         self.key_expr = key_expr
         self.keep: set[str] = set()
         self._traffic: dict[str, Traffic] = {}
@@ -102,7 +107,8 @@ class TrafficMeter:
         self._ages: dict[str, tuple[list, list]] = {}
         self._recent: dict[str, collections.deque] = {}
         self._lock = threading.Lock()
-        self._subscriber = session.declare_subscriber(key_expr, self._on_sample)
+        exprs = [key_expr] if isinstance(key_expr, str) else list(key_expr)
+        self._subscribers = [session.declare_subscriber(e, self._on_sample) for e in exprs]
 
     def _on_sample(self, sample: zenoh.Sample):
         received = time.time_ns()
@@ -159,7 +165,30 @@ class TrafficMeter:
             return self._last.get(key)
 
     def close(self):
-        self._subscriber.undeclare()
+        for subscriber in self._subscribers:
+            subscriber.undeclare()
+
+
+# where key_name finds a ring note's or a private address's name: the address below the topic's key
+_NAME_SUFFIXES = {"/shm": ros.SHM_GROUP, "/cuda": ros.CUDA_GROUP, "/private": f"{ros.BUFFER_GROUP}/*"}
+
+
+def prefix_exprs(domain: int, prefix: str = "") -> list[str]:
+    """The key expressions of every name below ``prefix`` (``key_name``: topics, their addresses, keys of ours);
+    every key without a prefix."""
+    prefix = prefix.strip("/")
+    if not prefix:
+        return ["**"]
+    return [f"{domain}/{prefix}/**", topics.own(domain, f"{prefix}/**")]
+
+
+def name_exprs(domain: int, name: str) -> list[str]:
+    """The key expressions of the samples that ``key_name`` names ``name``: a topic's key and its bytes address
+    (any type and hash), a ring note's or private address's below them, or a key of ours."""
+    for suffix, group in _NAME_SUFFIXES.items():
+        if name.endswith(suffix):
+            return [f"{domain}/{name[:-len(suffix)]}/*/*/{group}"]
+    return [f"{domain}/{name}/*/*", f"{domain}/{name}/*/*/{ros.CPU_GROUP}", topics.own(domain, name)]
 
 
 def _stamp(key: str, encoding: str, payload: bytes) -> int | None:
@@ -254,7 +283,10 @@ class Node:
             return "router"
         own = {k for k in self.publishes | self.queryables | self.tokens
                if not declaration.zid_of(k) and not declaration.zid_of(topics.own(0, k))}
-        named = {k for k in own if not k.endswith("/" + topics.DIAGNOSTICS)} or own
+        # what every program has: its node's parameter services and events, and ROS's global /diagnostics
+        shared = {k for k in own if k in (topics.DIAGNOSTICS, PARAMETER_EVENTS) or k.endswith("/" + topics.DIAGNOSTICS)
+                  or k.rpartition("/")[2] in PARAMETER_SERVICES}
+        named = (own - shared) or own
         if named:
             return common_prefix(named) or f"{len(named)} keys"
         if self.subscribes:

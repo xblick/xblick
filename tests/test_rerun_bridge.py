@@ -22,7 +22,7 @@ from xblick.msg import (BoundingBox2D, BoundingBox3D, CameraInfo, Classification
                         ObjectHypothesis, ObjectHypothesisWithPose, Point, Point2D, PointField, Pose, Pose2D, Quaternion, Time,
                         TFMessage, Transform, TransformStamped, Vector3)
 from xblick.points import XYZRGB, PointCloudPublisher, pack_rgb, points_dtype
-from xblick import rerun_bridge
+from xblick import rerun_bridge, ros, topics
 from xblick.cli import _bridged
 from xblick.rerun_bridge import K4ABT_BODY_32, TIMELINE, RerunBridge, label_color
 from xblick.topics import WORLD
@@ -239,6 +239,17 @@ def test_sixteen_bit_images(sessions):  # noqa: F811
     ir.close()
 
 
+def put_message(session, topic: str, message):
+    """One message on a ROS topic, as a publisher of ours sends it (0.5's tests put it on the key): the publisher
+    waits for a reader first, since it sends only while one exists (spec 6.1.2)."""
+    publisher = CountedPublisher(session, topic, type(message))
+    try:
+        wait_until(lambda: publisher.matched)
+        publisher.put(bytes(message.serialize()))
+    finally:
+        publisher.close()
+
+
 def bodies_json(ids, stamp_ns, frame_id="depth_cam", version=1):
     """A result as xblick-k4abt publishes it: body k's joint j at (k, j, 1000 + j) mm."""
     return json.dumps({"v": version, "model": "K4ABT_BODY_32", "stamp_ns": stamp_ns, "frame_id": frame_id,
@@ -256,7 +267,7 @@ def test_bodies(sessions):  # noqa: F811
     depth = CameraPublisher(a, depth_base, encoding="16UC1", frame_id="depth_cam", camera_info=info, codec=PNG)
     color = CameraPublisher(a, color_base, encoding="rgb8", frame_id="color_cam",
                             camera_info=CameraInfo.pinhole(64, 48, 50.0, 50.0, 31.5, 23.5, frame_id="color_cam"))
-    bodies = a.declare_publisher(f"{CAMERA}/bodies")
+    bodies = a.declare_publisher(topics.own(0, f"{CAMERA}/bodies"))
     rr = FakeRerun()
     bridge = RerunBridge(b, rr, [color_base, depth_base])
     assert bridge.cameras == [CAMERA]
@@ -313,7 +324,7 @@ def test_results_of_a_topic_gone_quiet_are_cleared(sessions):  # noqa: F811
     color_base = f"{CAMERA}/color"
     color = CameraPublisher(a, color_base, encoding="rgb8", frame_id="color_cam",
                             camera_info=CameraInfo.pinhole(64, 48, 50.0, 50.0, 31.5, 23.5, frame_id="color_cam"))
-    bodies = a.declare_publisher(f"{CAMERA}/bodies")
+    bodies = a.declare_publisher(topics.own(0, f"{CAMERA}/bodies"))
     rr = FakeRerun()
     bridge = RerunBridge(b, rr, [color_base], stale_after=0.5)
     time.sleep(0.3)  # the bridge's bodies subscriber reaches the publisher
@@ -354,7 +365,7 @@ def test_a_nodes_bodies_below_the_camera(sessions):  # noqa: F811
                             camera_info=CameraInfo.pinhole(64, 48, 50.0, 50.0, 31.5, 23.5, frame_id="depth_cam"))
     color = CameraPublisher(a, color_base, encoding="rgb8", frame_id="color_cam",
                             camera_info=CameraInfo.pinhole(64, 48, 50.0, 50.0, 31.5, 23.5, frame_id="color_cam"))
-    kinect, gemx = a.declare_publisher(f"{CAMERA}/bodies"), a.declare_publisher(f"{CAMERA}/gem_x/bodies")
+    kinect, gemx = a.declare_publisher(topics.own(0, f"{CAMERA}/bodies")), a.declare_publisher(topics.own(0, f"{CAMERA}/gem_x/bodies"))
     rr = FakeRerun()
     bridge = RerunBridge(b, rr, [color_base, depth_base])
     wait_until(lambda: depth.subscribed and color.subscribed)
@@ -394,7 +405,7 @@ def test_static_transforms_place_the_streams(sessions):  # noqa: F811
     color = CameraPublisher(a, color_base, encoding="rgb8", frame_id="color_cam",
                             camera_info=CameraInfo.pinhole(64, 48, 50.0, 50.0, 31.5, 23.5, frame_id="color_cam"))
     transforms = StaticTransformPublisher(a, CAMERA, depth_to_color())  # before the bridge: it asks for them
-    bodies = a.declare_publisher(f"{CAMERA}/bodies")
+    bodies = a.declare_publisher(topics.own(0, f"{CAMERA}/bodies"))
     rr = FakeRerun()
     bridge = RerunBridge(b, rr, [color_base, depth_base])
     wait_until(lambda: depth.subscribed and color.subscribed)
@@ -454,15 +465,21 @@ def test_imu_and_diagnostics(sessions):  # noqa: F811
     depth_base = f"{CAMERA}/depth"
     rr = FakeRerun()
     bridge = RerunBridge(b, rr, [depth_base])
-    time.sleep(0.3)
+    imu_publisher = CountedPublisher(a, f"{CAMERA}/imu", Imu)
+    diagnostics_publisher = CountedPublisher(a, topics.diagnostics(), DiagnosticArray)  # ROS's /diagnostics
+    wait_until(lambda: imu_publisher.matched and diagnostics_publisher.matched)
     for k in range(3):
         imu = Imu(Header(Time(100, k), "AzureKinectImu"), angular_velocity=Vector3(0.1 * k, 0.0, -0.1),
                   linear_acceleration=Vector3(0.0, -9.81, 0.01 * k))
-        a.put(f"{CAMERA}/imu", bytes(imu.serialize()), encoding=cdr_encoding(Imu))
+        imu_publisher.put(bytes(imu.serialize()))
+    # the camera's statuses name it in hardware_id (spec 9.3); another camera's are left out
+    other = DiagnosticArray(Header(Time(101, 0)), [DiagnosticStatus(
+        DiagnosticStatus.ERROR, "azure_kinect", "gone", "robot/other", [])])
+    diagnostics_publisher.put(bytes(other.serialize()))
     diagnostics = DiagnosticArray(Header(Time(101, 0)), [DiagnosticStatus(
-        DiagnosticStatus.WARN, "azure_kinect", "2 dropped", "000123",
+        DiagnosticStatus.WARN, "azure_kinect", "2 dropped", CAMERA,
         [KeyValue("captures/s", "29.5"), KeyValue("firmware rgb", "1.6.110")])])
-    a.put(f"{CAMERA}/diagnostics", bytes(diagnostics.serialize()), encoding=cdr_encoding(DiagnosticArray))
+    diagnostics_publisher.put(bytes(diagnostics.serialize()))
     wait_until(lambda: (bridge.frames[f"{CAMERA}/imu"] == 3 and bridge.frames[f"{CAMERA}/diagnostics"] == 1)
                or bridge._error is not None)
     bridge.check()
@@ -483,6 +500,8 @@ def test_imu_and_diagnostics(sessions):  # noqa: F811
     assert without_ages(rr.blueprints[-1]) == {"3D": None, depth_base: ["$origin/**"], f"{CAMERA}/imu": "time series",
                                  f"{CAMERA}/diagnostics": "text log", f"{CAMERA}/diagnostics values": "time series"}
     bridge.close()
+    imu_publisher.close()
+    diagnostics_publisher.close()
 
 
 def small_cloud():
@@ -700,7 +719,7 @@ def test_real_rerun_takes_depth_and_bodies(sessions):  # noqa: F811
     info = CameraInfo.pinhole(64, 48, 50.0, 50.0, 31.5, 23.5, frame_id="depth_cam")
     depth = CameraPublisher(a, base, encoding="16UC1", frame_id="depth_cam", camera_info=info, codec=PNG)
     ir = CameraPublisher(a, f"{CAMERA}/ir", encoding="mono16", frame_id="depth_cam", codec=PNG)
-    bodies = a.declare_publisher(f"{CAMERA}/bodies")
+    bodies = a.declare_publisher(topics.own(0, f"{CAMERA}/bodies"))
     transforms = StaticTransformPublisher(a, CAMERA, depth_to_color())
     bridge = RerunBridge(b, rr, [base, f"{CAMERA}/ir"])
     wait_until(lambda: depth.subscribed and ir.subscribed)
@@ -714,10 +733,9 @@ def test_real_rerun_takes_depth_and_bodies(sessions):  # noqa: F811
     wait_until(lambda: bridge.frames[f"{CAMERA}/bodies"] == 2 or bridge._error is not None)
     wait_until(lambda: bridge.frames[base] == 1 and bridge.frames[f"{CAMERA}/ir"] == 1 or bridge._error is not None)
     wait_until(lambda: f"{CAMERA}/bodies" in bridge._placed or bridge._error is not None)
-    a.put(f"{CAMERA}/imu", bytes(Imu(Header(Time(100, 0), "imu")).serialize()), encoding=cdr_encoding(Imu))
-    status = DiagnosticStatus(DiagnosticStatus.STALE, "azure_kinect", "m", "", [KeyValue("captures/s", "30")])
-    a.put(f"{CAMERA}/diagnostics", bytes(DiagnosticArray(Header(Time(100, 1)), [status]).serialize()),
-          encoding=cdr_encoding(DiagnosticArray))
+    put_message(a, f"{CAMERA}/imu", Imu(Header(Time(100, 0), "imu")))
+    status = DiagnosticStatus(DiagnosticStatus.STALE, "azure_kinect", "m", CAMERA, [KeyValue("captures/s", "30")])
+    put_message(a, topics.diagnostics(), DiagnosticArray(Header(Time(100, 1)), [status]))
     wait_until(lambda: (bridge.frames[f"{CAMERA}/imu"] == 1 and bridge.frames[f"{CAMERA}/diagnostics"] == 1)
                or bridge._error is not None)
     bridge.check()
@@ -804,11 +822,14 @@ def test_detections(sessions):  # noqa: F811
     # nothing found: cleared
     boxes.publish(Detection3DArray(Header(Time.from_ns(stamp + 1), "color_cam"), []))
     wait_until(lambda: (boxes_key, "Clear") in [(e, kind) for e, kind, *_ in rr.logged])
-    # a key that carries another type
-    a.put(boxes_key, b"not cdr", encoding=cdr_encoding(Imu))
-    wait_until(lambda: bridge._error is not None or any(r._error for r in bridge._detection_readers))
-    with pytest.raises(ProtocolError, match="none of"):
-        bridge.check()
+    # another type on the topic's name: its key names the type (spec 3.1), so it reaches no reader of the boxes
+    # (0.5's keys carried any type, and the reader refused one of none of its types)
+    imu_key = ros.data_key(0, topics.topic(boxes_key), Imu.TYPE, ros.hash_of(Imu.TYPE))
+    a.put(imu_key, bytes(Imu(Header(Time(100, 0), "imu")).serialize()),
+          attachment=ros.encode_attachment(1, time.time_ns(), bytes(16)))
+    time.sleep(0.3)
+    bridge.check()
+    assert not any(r._error for r in bridge._detection_readers)
     for closable in (bridge, boxes, boxes2d, transforms, color, depth):
         closable.close()
 
@@ -1145,14 +1166,17 @@ def test_a_selection_shows_what_it_names(sessions):  # noqa: F811
     only when named; the camera's transforms with its streams, unless in no_transforms."""
     a, b = sessions
     color = CameraPublisher(a, f"{CAMERA}/color", encoding="rgb8", frame_id="color_cam")
-    kinect, gemx = a.declare_publisher(f"{CAMERA}/bodies"), a.declare_publisher(f"{CAMERA}/gem_x/bodies")
+    kinect = a.declare_publisher(topics.own(0, f"{CAMERA}/bodies"))
+    gemx = a.declare_publisher(topics.own(0, f"{CAMERA}/gem_x/bodies"))
+    imu = CountedPublisher(a, f"{CAMERA}/imu", Imu)
     rr = FakeRerun()
     bridge = RerunBridge(b, rr, [f"{CAMERA}/color"], bodies=[f"{CAMERA}/gem_x/bodies"], camera_extras=False)
     assert bridge.cameras == [CAMERA] and bridge.imu == [] and bridge.bodies == [f"{CAMERA}/gem_x/bodies"]
     time.sleep(0.3)
     kinect.put(bodies_json([1], 100))
     gemx.put(bodies_json([2], 100, frame_id="color_cam"))
-    a.put(f"{CAMERA}/imu", bytes(Imu(Header(Time(100, 0), "imu")).serialize()), encoding=cdr_encoding(Imu))
+    assert not imu.matched  # the bridge does not read the IMU (a publisher of ours sends nothing then)
+    imu.put(bytes(Imu(Header(Time(100, 0), "imu")).serialize()))
     wait_until(lambda: bridge.frames[f"{CAMERA}/gem_x/bodies"] == 1 or bridge._error is not None)
     time.sleep(0.3)
     bridge.check()
@@ -1164,6 +1188,7 @@ def test_a_selection_shows_what_it_names(sessions):  # noqa: F811
     bridge.close()
     for closable in (kinect, gemx):
         closable.undeclare()
+    imu.close()
     color.close()
 
 

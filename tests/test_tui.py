@@ -22,7 +22,7 @@ from rich.console import Console
 from test_camera import free_port, pattern, wait_until
 
 from xblick import cli, declaration, survey, topics, tui
-from xblick.camera import CameraPublisher
+from xblick.camera import CameraPublisher, ImageSubscriber
 from xblick.diagnostics import DiagnosticsPublisher
 from xblick.msg import CameraInfo
 from xblick.session import close as close_session
@@ -30,8 +30,6 @@ from xblick.session import Session, open_session
 
 CAMERA = "robot/fakecam"
 BASE = f"{CAMERA}/color"
-HOST = "0c9a1f6e-5b0d-4a52-9d3e-7f1b2c3d4e5f"  # a host id, as the rings' keys carry it
-GPU = "7" * 32  # a GPU's UUID
 
 
 def open_router(port: int, connect: list[int] = ()) -> zenoh.Session:
@@ -62,9 +60,10 @@ class FakeNetwork:
                                       camera_info=info, source="test")
         self.camera_diagnostics = DiagnosticsPublisher(self.camera_session, CAMERA, "fakecam")
         self.node_diagnostics = DiagnosticsPublisher(self.node_session, CAMERA, "tracker")
-        self.node_results = self.node_session.declare_publisher(f"{CAMERA}/tracker/tracks")
-        self.node_boxes = self.node_session.declare_publisher(f"{CAMERA}/tracker/boxes")  # declared, nothing sent
-        self.node_subscriber = self.node_session.declare_subscriber(f"{BASE}/image_raw/compressed", lambda s: None)
+        # JSON without a message type: on keys of ours (spec 11)
+        self.node_results = self.node_session.declare_publisher(topics.own(0, f"{CAMERA}/tracker/tracks"))
+        self.node_boxes = self.node_session.declare_publisher(topics.own(0, f"{CAMERA}/tracker/boxes"))  # none sent
+        self.node_subscriber = ImageSubscriber(self.node_session, BASE, transport="compressed")
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._publish, daemon=True)
         self._thread.start()
@@ -87,7 +86,7 @@ class FakeNetwork:
     def close(self):
         self._stop.set()
         self._thread.join()
-        self.node_subscriber.undeclare()
+        self.node_subscriber.close()
         self.node_results.undeclare()
         self.node_boxes.undeclare()
         self.node_diagnostics.close()
@@ -123,7 +122,7 @@ def test_admin_space_names_the_sessions_and_connects_them(fake):
         assert f"{BASE}/info" in network.nodes[camera_zid].queryables
         assert (camera_zid, f"{BASE}/image_raw/compressed", node_zid, f"{BASE}/image_raw/compressed") in \
             network.connections()
-        assert network.publishers()[f"{CAMERA}/diagnostics"] == {camera_zid, node_zid}
+        assert network.publishers()[topics.DIAGNOSTICS] == {camera_zid, node_zid}  # ROS's /diagnostics
 
 
 def test_without_a_router_nothing_of_the_admin_space_answers(fake):
@@ -135,7 +134,7 @@ def test_without_a_router_nothing_of_the_admin_space_answers(fake):
 
 def test_traffic_meter_counts_and_shows_content(fake):
     with open_session(connect=[fake.endpoint], listen=["127.0.0.1:0"]) as z:
-        meter = survey.TrafficMeter(z, f"{BASE}/camera_info")
+        meter = survey.TrafficMeter(z, survey.name_exprs(0, f"{BASE}/camera_info"))
         meter.keep.add(f"{BASE}/camera_info")
         wait_until(lambda: meter.snapshot().get(f"{BASE}/camera_info", survey.Traffic()).count >= 3, timeout=10)
         t = meter.snapshot()[f"{BASE}/camera_info"]
@@ -155,14 +154,15 @@ def test_content_of_json_unknown_types_and_raw_bytes():
 
 
 def test_uses_say_how_a_representation_is_taken():
-    """From the declarations and the routers' links: rings by their key, Zenoh by the session's link protocol; what
-    the admin space cannot show (links between peers, a session without a known link) is said, not guessed."""
+    """From the declarations and the routers' links: rings by their name (a ring note's address, named by key_name
+    with /shm or /cuda after its topic), Zenoh by the session's link protocol; what the admin space cannot show
+    (links between peers, a session without a known link) is said, not guessed."""
     net = survey.Network()
     router = net.node("r" * 32)
     router.whatami = "router"
     camera = survey.Node("c" * 32, "peer", {"tcp/127.0.0.1:5001"}, {router.zid}, {f"{BASE}/image_raw/compressed",
-                         f"{BASE}/image_raw/shm/{HOST}", f"{BASE}/image_raw", f"{BASE}/camera_info"})
-    local = survey.Node("a" * 32, "peer", {"tcp/127.0.0.1:5002"}, {router.zid}, subscribes={f"{BASE}/image_raw/shm/{HOST}"})
+                         f"{BASE}/image_raw/shm", f"{BASE}/image_raw", f"{BASE}/camera_info"})
+    local = survey.Node("a" * 32, "peer", {"tcp/127.0.0.1:5002"}, {router.zid}, subscribes={f"{BASE}/image_raw/shm"})
     laptop = survey.Node("b" * 32, "client", {"tcp/192.0.2.9:6000"}, {router.zid},
                          subscribes={f"{BASE}/image_raw/compressed"})
     peer = survey.Node("d" * 32, "peer", {"tcp/127.0.0.1:5003"}, {router.zid}, subscribes={f"{CAMERA}/**"})
@@ -171,11 +171,9 @@ def test_uses_say_how_a_representation_is_taken():
         net.nodes[n.zid] = n
     assert survey.representation(f"{BASE}/image_raw/compressed") == "compressed"
     assert survey.representation(f"{BASE}/image_raw") == "raw" and survey.representation(f"{BASE}/camera_info") is None
-    assert survey.representation(f"robot/x/points/cloud/cuda/{HOST}/{GPU}") == "cuda"
-    assert survey.representation(f"{BASE}/image_raw/shm/{HOST}") == "shm"
-    assert topics.ring_place(f"{BASE}/image_raw/cuda/{HOST}/{GPU}") == (f"{BASE}/image_raw/cuda", f"{HOST}/{GPU}")
-    assert topics.ring_place(f"{BASE}/image_raw/compressed") is None and topics.ring_place(f"{BASE}/shm") is None
-    shm = net.uses(f"{BASE}/image_raw/shm/{HOST}")
+    assert survey.representation("robot/x/points/cloud/cuda") == "cuda"
+    assert survey.representation(f"{BASE}/image_raw/shm") == "shm"
+    shm = net.uses(f"{BASE}/image_raw/shm")
     assert [(u.consumer, u.summary) for u in shm] == [(local.zid, "shm"), (peer.zid, "shm")]
     [client] = net.uses(f"{BASE}/image_raw/compressed", leave_out=[peer.zid])
     assert client.summary == "tcp-compressed" and "a client: through its router rrrrrrrr" in client.detail

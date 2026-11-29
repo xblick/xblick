@@ -440,7 +440,7 @@ def test_auto_on_a_third_host_ignores_a_relays_record(sessions, monkeypatch):
         end = time.monotonic() + 5
         while not subscriber.transport_reason and time.monotonic() < end:
             time.sleep(0.02)
-        assert subscriber.transport_reason == "compressed (publisher on another host)"
+        assert subscriber.transport_reason == "compressed (publisher on another PC)"
         assert subscriber.latest() is None  # no error raised by the choice
     finally:
         subscriber.close()
@@ -538,8 +538,9 @@ def test_auto_moves_to_a_ring_that_appears_and_back(sessions, monkeypatch, lag):
     # nothing lost from the first frame until the relay stopped (after that, the frames it never passed on are)
     first_ring = next(s for s, how in got if how == "ring")
     to_ring = [s for s in stamps if stamps[0] <= s <= first_ring + 10]
-    assert to_ring == list(range(stamps[0], first_ring + 11)), "a frame lost while moving to the ring"
-    assert sub.transport == "compressed" and sub.transport_reason == "compressed (publisher on another host)"
+    near = [(s, how) for s, how in got if first_ring - 15 <= s <= first_ring + 10]
+    assert to_ring == list(range(stamps[0], first_ring + 11)), f"a frame lost while moving to the ring: {near}"
+    assert sub.transport == "compressed" and sub.transport_reason == "compressed (publisher on another PC)"
     sub.close()
     source.close()
 

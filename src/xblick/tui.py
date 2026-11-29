@@ -1300,7 +1300,7 @@ class XblickApp(App):
         if self.detail is not None:
             self.detail.close()
         self.detail_key = key
-        self.detail = survey.TrafficMeter(self.session, key)
+        self.detail = survey.TrafficMeter(self.session, survey.name_exprs(topics.domain_of(self.session), key))
         self.detail.keep.add(key)
         self._show_detail()
 

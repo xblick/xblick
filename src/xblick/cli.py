@@ -54,7 +54,7 @@ def _list(args) -> int:
     if not args.traffic:
         return _list_streams(args)
     with zsession.open_from_args(args, prog=f"xblick {args.command}") as z:
-        meter = survey.TrafficMeter(z, args.prefix.rstrip("/") + "/**" if args.prefix else "**")
+        meter = survey.TrafficMeter(z, survey.prefix_exprs(topics.domain_of(z), args.prefix or ""))
         time.sleep(args.seconds)
         meter.close()
         traffic = meter.snapshot()

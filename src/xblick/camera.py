@@ -334,10 +334,6 @@ class CameraPublisher:
         self._gpu = ring_gpu(self.base, cuda_device)
         domain = taking_part.domain
         self._info_key = topics.info(domain, self.base)
-        self._info_queryable = session.declare_queryable(self._info_key, self._answer_info)
-        # tells the subscribers of the stream that a publisher came or went: they choose their form again
-        self._alive = session.liveliness().declare_token(
-            topics.alive(domain, self.base, self._host, topics.new_publisher_id()))
         self._host_ring: _core.HostRingWriter | None = None
         self._cuda_ring: _core.CudaRingWriter | None = None
         qos = blocking_qos() if blocking else ros.STREAM_QOS
@@ -356,6 +352,12 @@ class CameraPublisher:
         if cuda_device is not None and ros_cuda.enabled_by_environment():
             # frames on the GPU go to stock readers that accept CUDA buffers as such (ros_cuda.py)
             self._ros_gpu = ros_cuda.GpuLink(self._raw, cuda_device)
+        # the record and the token last: a query answered while the publishers were still being declared failed
+        # (info_record reads them), and a reader that found the token and asked then waited for its next round
+        self._info_queryable = session.declare_queryable(self._info_key, self._answer_info)
+        # tells the subscribers of the stream that a publisher came or went: they choose their form again
+        self._alive = session.liveliness().declare_token(
+            topics.alive(domain, self.base, self._host, topics.new_publisher_id()))
 
     def _ring_uuid(self) -> str | None:
         """The CUDA ring's GPU, also before a reader made the ring exist (local auto compares it with its own)."""
@@ -1114,9 +1116,17 @@ class Subscription:
             old = self._subscriber
             latest.move(route)
             topic, type_name, form = self.form_of(transport)
+            ring = transport in RING_FORMS
+
+            def offer(payload, sample):
+                # a note of another PC's ring is dropped before it is kept: kept, it replaced the note of the ring
+                # here (a relay's) of the same frame, and the frame was lost
+                if ring and self._other_pc_note(payload, transport):
+                    return
+                latest.offer((payload, sample, sample.key, time.time_ns(), transport), route)
+
             self._subscriber = self._ros.node.subscriber(
-                topic, type_name,
-                lambda payload, sample: latest.offer((payload, sample, sample.key, time.time_ns(), transport), route),
+                topic, type_name, offer,
                 cuda_device=self._ros_cuda_device(type_name, form), form=form, strict_hash=self.strict_hash)
             self.transport, self._using = transport, (transport, gpu)
             self._chosen.set()
@@ -1413,10 +1423,19 @@ class Subscription:
                     "frames by their stamps and hands out none of these: fix the publisher's stamps, or read every "
                     "frame (--max-hz none)")
 
+    def _other_pc_note(self, payload: bytes, transport: str) -> bool:
+        """True if the ring note ``payload`` is of another PC (``_moved``). A note that does not decode is kept: its
+        decoding when it is read raises what spec 12.5 says."""
+        try:
+            message = self.TYPES[transport].deserialize(payload)
+        except Exception:  # noqa: BLE001 - raised again where the frame is decoded (_decode)
+            return False
+        return self._moved(message, transport)
+
     def _moved(self, message, transport: str) -> bool:
-        """True if the ring note ``message`` is of another PC: the reader drops it (spec 6.2.7). The ring addresses
-        are shared by the readers of every PC, so a publisher on another PC whose ring a relay reads sends its notes
-        here too."""
+        """True if the ring note ``message`` is of another PC: the reader drops it as it arrives (spec 6.2.7). The
+        ring addresses are shared by the readers of every PC, so a publisher on another PC whose ring a relay reads
+        sends its notes here too."""
         if message.host == self._host:
             return False
         if not self._other_pc_said and self.requested != AUTO:
@@ -1606,9 +1625,7 @@ class ImageSubscriber(Subscription):
             image, encoding = image_to_numpy(message), message.encoding
         else:
             message = self.TYPES[transport].deserialize(payload)
-            encoding = message.encoding
-            if self._moved(message, transport):
-                return None
+            encoding = message.encoding  # a note of another PC's ring never comes here (_use)
             got = self._from_ring(message, transport)
             if got is None:
                 self.stale += 1
