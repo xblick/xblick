@@ -598,8 +598,8 @@ def read_target(session, node: str, ok_count: int = 1):
 def test_cpp_parameters_check_node_and_deadline(cpp_camera):
     """The C++ Parameters (the C++ camera's) as a receiver of commands on ROS's services (spec 9.5, 5.2.4): its read
     names its session and clock; a set to it is checked (last_checked); one past its deadline is refused (Expired) and
-    its writer never runs; one meant for another node is refused; one with our object but no target is applied
-    unchecked (as 0.5 without a target). Then the two-node case without timing: a Python node of the same name, the
+    its writer never runs; one meant for another node is refused; one with our object but no target is refused,
+    as a set of ROS's 33 bytes alone while ROS sets are off. Then the two-node case without timing: a Python node of the same name, the
     only one when the read before the set ran; the C++ node, which the session reaches afterwards, refuses the set
     meant for the Python node."""
     from xblick import session as zs

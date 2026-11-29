@@ -662,7 +662,7 @@ def test_cpp_reader_of_a_python_image_with_a_changed_hash():
     port = free_port()
     with open_session(listen=[f"127.0.0.1:{port}"]) as session:
         live, out, gid = changed_hash_samples(session, "/t/chg/color/image_raw", Image.TYPE, (), FOREIGN)
-        runs = {}
+        results = {}
         for strict in (False, True):
             proc = subprocess.Popen([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--base",
                                      "/t/chg/color/image_raw", "--transport", "raw", "--frames", "3", "--timeout", "8",
@@ -677,12 +677,12 @@ def test_cpp_reader_of_a_python_image_with_a_changed_hash():
                                                              {"v": 1, "seq": seq, "publish_ns": time.time_ns(),
                                                               "source": "py"}))
                 time.sleep(0.05)
-            runs[strict] = (proc.returncode, *proc.communicate())
+            results[strict] = (proc.returncode, *proc.communicate())
         live.undeclare()
-    code, out_text, err = runs[False]
+    code, out_text, err = results[False]
     assert code == 0 and len(out_text.splitlines()) == 3, err
     assert FOREIGN in err and ros.hash_of(Image.TYPE) in err, err
-    code, out_text, err = runs[True]
+    code, out_text, err = results[True]
     assert code != 0 and FOREIGN in err, (code, err)
 
 
