@@ -606,6 +606,13 @@ BUFFER_FIELDS = {
 }
 
 
+def only_cpu(token: Token) -> bool:
+    """A reader whose backend names are exactly {cpu} (spec 6.1.4, 6.2.5), as rmw_zenoh decides it
+    (buffer_endpoint_helpers.hpp): it takes the bytes on ``K/_buf_cpu``. RosError for a backends part that does not
+    parse."""
+    return token.backends is not None and set(parse_backends(token.backends, token.key())) == {"cpu"}
+
+
 def is_buffer(type_name: str, qos: Qos) -> bool:
     """True for a volatile entity of a buffer type: it has the addresses of spec 6. RosError for a message type of
     unknown buffer status (not in ``BUFFER_FIELDS``)."""
@@ -1588,7 +1595,7 @@ class RosPublisher(_Entity):
             token = parse_token(key)
         except RosError:
             return
-        if token.backends is None or token.backends == CPU_BACKENDS or token.zid == self.node.ros.zid:
+        if token.backends is None or only_cpu(token):  # a reader of this session too (spec 6.1.4)
             return
         gid_ = gid(key)
         out = self._raw.declare_publisher(buffer_key(self.key, gid_), reliability=_reliability(self.qos),

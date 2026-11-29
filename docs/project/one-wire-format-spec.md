@@ -193,12 +193,14 @@ With `K` the key of a topic:
    **Choice of the spec:** any Zenoh subscriber counts, also one on `**`, as on our keys of 0.5. The check of 0.5
    for a subscription token (`ros.Readers`) goes away.
 3. It puts bytes on `K/_buf_cpu`.
-4. A discovered reader whose token's 14th part is not exactly `backends:cpu:` listens only on `K` and on
+4. A discovered reader whose token's backend names are not exactly {cpu} listens only on `K` and on
    `K/_buf/<its gid>`, never on `K/_buf_cpu`. An example is a stock reader with `acceptable_buffer_backends` set,
    whose token says `backends:cuda:`. The publisher puts on `K/_buf/<gid>` for each such reader. It sends NVIDIA's
    CUDA descriptor when every condition of
    [GPU frames for ROS readers](../integrations/ros2.md#gpu-frames-for-ros-readers) holds (same PC, user and GPU),
-   else the bytes (probe of 2026-11-29).
+   else the bytes (probe of 2026-11-29). A publisher decides "exactly {cpu}" by the set of names in the part, as `rmw_zenoh`
+   does (`buffer_endpoint_helpers.hpp:114-118`), not by its text. A reader of the publisher's own session is no
+   exception (**choice of the spec**, as C++ does).
 5. Its token's 14th part is `backends:cpu:;xblick:<PC id>`, with the PC id escaped by rule 4.8. A probe of
    2026-11-29 confirmed that stock readers accept this part.
 6. It writes a ring and puts a ring note only while its ring address has a subscriber (rule 2). This is the rule of
@@ -216,7 +218,8 @@ With `K` the key of a topic:
 4. A reader that takes NVIDIA's CUDA descriptors from a stock publisher subscribes to `K*` and to
    `K*/_buf/<its own gid>`. Its token's 14th part is `backends:cuda:`. This is `ros.CUDA_BACKENDS` and
    `ros_cuda.GpuReceiver` of today.
-5. Every other reader of a buffer type has the 14th part exactly `backends:cpu:`, whatever form it selected. A ring
+5. Every other reader of a buffer type has the 14th part `backends:cpu:`, backend names exactly {cpu}, whatever
+   form it selected. A ring
    reader has no part of its own. A reader token of ours never names `xblick`: a stock publisher with NVIDIA's
    `cuda_buffer_backend` 0.1.2 sends a CUDA descriptor to every reader whose backends are not exactly `cpu` (probe of
    2026-11-29). A stock publisher sends a ring reader bytes on `K/_buf_cpu`

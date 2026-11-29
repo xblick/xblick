@@ -139,7 +139,7 @@ class GpuLink:
             return
         # only a reader on a private address (spec 6.1.4): one with exactly backends:cpu: reads the publisher's
         # K/_buf_cpu, one without a backends part gets nothing
-        if token.backends is None or token.backends == ros.CPU_BACKENDS:
+        if token.backends is None or ros.only_cpu(token):
             return
         qos = token.qos or ros.Qos()
         link.add(key, ros.gid(key), token.backends, qos.history == ros.KEEP_ALL, qos.depth,
