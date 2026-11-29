@@ -1,7 +1,8 @@
-"""ROS 2 without a ROS install: the options (ROS on by default, ``--no-ros``, ``XBLICK_ROS``), that nothing of ROS goes
-on the wire without it, and that with it the streams, transforms and parameters appear on rmw_zenoh's keys with its
-attachment and tokens, read back by our own ROS readers and clients; one node per program, its name, frames and
-/clock. tests/test_ros_live.py checks the same against ROS 2's own programs."""
+"""ROS 2 without a ROS install: the options (every session a ROS node; ``--ros``, ``--no-ros``, ``XBLICK_ROS`` removed
+in 0.6), that only rmw_zenoh's keys and our own keys go on the wire, and that the streams, transforms and parameters
+appear on rmw_zenoh's keys with its attachment and tokens, read back by our own ROS readers and clients; one node per
+program, its name, frames and /clock. tests/test_ros_live.py checks the same against ROS 2's own programs (Jazzy,
+skipped in 0.6)."""
 
 import argparse
 import socket
@@ -45,8 +46,8 @@ def test_the_default_node_name_is_the_parsers_program(monkeypatch):
     """Without prog the default ROS node name is the parser's prog (a node started from python -c or a test)."""
     parser = argparse.ArgumentParser(prog="xblick-my-node")
     session.add_arguments(parser)
-    assert session.ros_options_from_args(parser.parse_args(["--ros"])).node == "xblick_my_node"
-    assert session.ros_options_from_args(parser.parse_args(["--ros"]), prog="other").node == "other"
+    assert session.ros_options_from_args(parser.parse_args([])).node == "xblick_my_node"
+    assert session.ros_options_from_args(parser.parse_args([]), prog="other").node == "other"
 
 
 def test_ros_options(monkeypatch):
@@ -90,33 +91,31 @@ def test_the_default_node_is_in_the_cameras_namespace(monkeypatch):
 
 
 def test_open_session_takes_part_by_default(monkeypatch):
+    """Every session is a ROS node, named after its program (0.5's ros_options=False and XBLICK_ROS end it:
+    test_ros_options)."""
     monkeypatch.delenv("XBLICK_ROS", raising=False)
     with session.open_session(local_router=False, program="xblick probe") as s:
         assert s.ros is not None and s.ros.node.fully_qualified == "/xblick_probe" and s.ros.follow_parameters
-    with session.open_session(local_router=False, ros_options=False) as s:
-        assert s.ros is None
     monkeypatch.setenv("XBLICK_ROS", "0")
-    with session.open_session(local_router=False) as s:
-        assert s.ros is None
-    with session.open_session(local_router=False, ros_options=True) as s:  # asked for explicitly
-        assert s.ros is not None
-    monkeypatch.setenv("XBLICK_ROS", "on")
     with pytest.raises(ValueError, match="XBLICK_ROS"):
         session.open_session(local_router=False)
 
 
-class Network:
-    """Two sessions connected directly (one listens on a free port), both in ROS 2 or both not, and an observer
-    session (not in ROS 2) that sees every key and every ROS token."""
+def plain_session(endpoint: str) -> zenoh.Session:
+    """A Zenoh session that is no program of ours and no ROS node (z_sub, a storage): it declares nothing."""
+    return zenoh.open(session.make_config(connect=[endpoint]))
 
-    def __init__(self, with_ros: bool):
+
+class Network:
+    """Two sessions connected directly (one listens on a free port), both ROS nodes, and an observer, a plain Zenoh
+    session, that sees every key and every ROS token."""
+
+    def __init__(self):
         port = free_port()
         self.endpoint = f"tcp/127.0.0.1:{port}"
-        options = session.RosOptions(DOMAIN, "xblick_test") if with_ros else False
-        self.a = session.open_session(listen=[self.endpoint], ros_options=options)
-        self.b = session.open_session(connect=[self.endpoint], ros_options=options and session.RosOptions(
-            DOMAIN, "xblick_reader"))
-        self.observer = session.open_session(connect=[self.endpoint], declare=False, ros_options=False)
+        self.a = session.open_session(listen=[self.endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_test"))
+        self.b = session.open_session(connect=[self.endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_reader"))
+        self.observer = plain_session(self.endpoint)
         self.keys: dict[str, bytes | None] = {}
         self.tokens: set[str] = set()
         self._sub = self.observer.declare_subscriber(
@@ -155,25 +154,28 @@ def _publish_everything(net: Network):
             p.close()
 
 
-def test_without_ros_nothing_of_ros_goes_on_the_wire():
-    net = Network(with_ros=False)
+def test_only_rmw_zenohs_keys_and_our_own_go_on_the_wire():
+    """Spec 9, 11: every key on the wire is rmw_zenoh's (``<domain>/...``) or one of ours (``xblick/<domain>/...``);
+    no key of 0.5 (``rostest/cam/color/image_raw``) is left."""
+    net = Network()
     try:
         time.sleep(0.5)
         _publish_everything(net)
         time.sleep(0.3)
-        assert any(k.endswith("/image_raw") for k in net.keys)  # our keys were sent and seen
-        assert not [k for k in net.keys if "::dds_::" in k or k[:1].isdigit()]
-        assert net.tokens == set()
-        assert net.a.ros is None and net.b.ros is None
+        image = ros.data_key(DOMAIN, "/rostest/cam/color/image_raw", "sensor_msgs/msg/Image",
+                             ros.hash_of("sensor_msgs/msg/Image"))
+        assert ros.cpu_group_key(image) in net.keys  # the observer's ** subscriber counts (spec 6.1.2)
+        assert [k for k in net.keys if not (k.startswith(f"{DOMAIN}/") or k.startswith(f"xblick/{DOMAIN}/"))] == []
     finally:
         net.close()
 
 
 def test_with_ros_our_keys_and_rmw_zenohs_side_by_side():
-    """The ROS forms go out for ROS subscriptions (b's; the observer's ``**`` subscriber is none)."""
+    """Every topic on rmw_zenoh's key with ROS's attachment; an image only on its address ``K/_buf_cpu``, never on
+    ``K`` (spec 6.1.1); one node per program, the six parameter services on it."""
     from xblick.msg import TFMessage
 
-    net = Network(with_ros=True)
+    net = Network()
     readers = [net.b.ros.node.subscriber(topic, kind, lambda *_: None) for topic, kind in (
         ("/rostest/cam/color/image_raw", "sensor_msgs/msg/Image"),
         ("/rostest/cam/color/camera_info", "sensor_msgs/msg/CameraInfo"),
@@ -184,8 +186,8 @@ def test_with_ros_our_keys_and_rmw_zenohs_side_by_side():
         time.sleep(0.3)
         image = ros.data_key(DOMAIN, "/rostest/cam/color/image_raw", "sensor_msgs/msg/Image",
                              ros.hash_of("sensor_msgs/msg/Image"))
-        assert "rostest/cam/color/image_raw" in net.keys  # ours, unchanged
-        for key in (image, ros.data_key(DOMAIN, "/rostest/cam/color/camera_info", "sensor_msgs/msg/CameraInfo",
+        assert image not in net.keys  # a publisher of ours never puts on K
+        for key in (ros.cpu_group_key(image), ros.data_key(DOMAIN, "/rostest/cam/color/camera_info", "sensor_msgs/msg/CameraInfo",
                                         ros.hash_of("sensor_msgs/msg/CameraInfo")),
                     ros.data_key(DOMAIN, "/rostest/cam/boxer/boxes", "vision_msgs/msg/Detection2DArray",
                                  ros.hash_of("vision_msgs/msg/Detection2DArray")),
@@ -210,9 +212,9 @@ def test_with_ros_our_keys_and_rmw_zenohs_side_by_side():
 
 
 def test_a_reader_with_ros_reads_the_ros_topics():
-    """Our ROS readers against our ROS publishers: transport ros, detections by ROS type, tf_static of a publisher
+    """Our ROS readers against our ROS publishers: transport raw, detections by ROS type, tf_static of a publisher
     that published before the reader started (transient local, from its cache), /tf."""
-    net = Network(with_ros=True)
+    net = Network()
     camera = CameraPublisher(net.a, "rostest/cam/color", encoding="mono8", frame_id="rostest_cam",
                              camera_info=CameraInfo(height=4, width=6))
     pose = TransformStamped(Header(Time(1, 0), "world"), "rostest_cam_body", Transform(Vector3(1, 2, 3)))
@@ -221,9 +223,9 @@ def test_a_reader_with_ros_reads_the_ros_topics():
     moving = TransformPublisher(net.a, "rostest/cam")
     got_boxes = []
     time.sleep(1.0)  # tf_static was published before any reader
-    images = ImageSubscriber(net.b, "rostest/cam/color", transport="ros", camera_info=True)
+    images = ImageSubscriber(net.b, "rostest/cam/color", transport="raw", camera_info=True)
     reader = DetectionSubscriber(net.b, "rostest/cam/boxer/boxes", got_boxes.append, ros_type=Detection2DArray)
-    buffer = TransformBuffer(net.b, "rostest/cam", ros=True)
+    buffer = TransformBuffer(net.b, "rostest/cam")
     try:
         time.sleep(0.5)
         image = (np.arange(24, dtype=np.uint8).reshape(4, 6))
@@ -237,13 +239,14 @@ def test_a_reader_with_ros_reads_the_ros_topics():
             frame = frame or images.latest(timeout=0.05)
             if frame is not None and got_boxes:
                 break
-        assert frame is not None and (frame.image == image).all() and frame.seq is None
+        # our object after ROS's 33 bytes carries the frame number (spec 5.2.3)
+        assert frame is not None and (frame.image == image).all() and isinstance(frame.seq, int)
         assert images.camera_info.width == 6
         assert got_boxes and got_boxes[0].header.frame_id == "rostest_cam"
         world_from_moving = buffer.lookup("world", "rostest_cam_moving", stamp, timeout=2.0)
         assert np.allclose(world_from_moving[:3, 3], [1, 2, 4])
-        with pytest.raises(ValueError, match="takes part in ROS 2"):
-            ImageSubscriber(net.observer, "rostest/cam/color", transport="ros")
+        with pytest.raises(ValueError, match="a plain zenoh.open has no ROS node"):
+            ImageSubscriber(net.observer, "rostest/cam/color", transport="raw")
     finally:
         for p in (images, reader, buffer, camera, static, boxes, moving):
             p.close()
@@ -251,7 +254,7 @@ def test_a_reader_with_ros_reads_the_ros_topics():
 
 
 def test_a_tf_frame_with_two_parents_is_one_error_line(caplog):
-    net = Network(with_ros=True)
+    net = Network()
     try:
         a = StaticTransformPublisher(net.a, "rostest/cam1", [TransformStamped(Header(Time(1, 0), "world"), "same")])
         b = StaticTransformPublisher(net.a, "rostest/cam2", [TransformStamped(Header(Time(1, 0), "map"), "same")])
@@ -264,88 +267,84 @@ def test_a_tf_frame_with_two_parents_is_one_error_line(caplog):
         net.close()
 
 
-def test_command_keys_never_go_to_ros(caplog):
-    """What a robot is told (a part ``command``) is never offered to ROS, whatever its type: a simulated robot's
-    command/joints and command/tf, a controller's command; also through xblick play."""
-    from types import SimpleNamespace
-
+def test_command_topics_are_ros_topics_read_strictly():
+    """Spec 9.9: a robot's command/joints and command/tf and a controller's command are ROS topics as every other
+    (0.5's rule that a command never goes to ROS ended); their readers are always strict on the type hash (spec 12.8),
+    whatever the session's --strict-hash."""
     from xblick import topics
-    from xblick.camera import CountedPublisher, cdr_encoding
+    from xblick.camera import CountedPublisher
     from xblick.msg import JointState, RobotState, TFMessage
-    from xblick.recording import Player
 
-    net = Network(with_ros=True)
+    net = Network()
     keys = [(topics.command("robot", "joints"), JointState), (topics.command("robot", "tf"), TFMessage),
             (topics.controller_command("robot", "arms"), RobotState)]
     try:
         for key, kind in keys:
             assert ros.commanding(key)
-            assert ros.mirror(net.a, key, cdr_encoding(kind)) is None
-            assert ros.mirror_tf(net.a, key=key) is None
-            publisher = CountedPublisher(net.a, key, cdr_encoding(kind), ros_tf=kind is TFMessage)
-            assert publisher._ros is None and not publisher.ros_matched
-            publisher.close()
-            assert Player._ros_publisher(SimpleNamespace(session=net.a), key, str(cdr_encoding(kind))) is None
-        assert any("a command key" in r.getMessage() for r in caplog.records)
+            publisher = CountedPublisher(net.a, key, kind)
+            reader = net.b.ros.node.subscriber(key, kind.TYPE, lambda *_: None, strict_hash=False)
+            try:
+                assert publisher.topic == key and reader.strict and not net.b.ros.strict_hash
+                wait_until(lambda: publisher.matched)
+                wait_until(lambda: any(ros.parse_token(t).topic == key and ros.parse_token(t).kind == ros.PUBLISHER
+                                       for t in set(net.tokens)))
+            finally:
+                reader.close()
+                publisher.close()
         assert not ros.commanding("robot/joint_states") and not ros.commanding("rostest/cam/tf")
-        assert not [t for t in net.tokens if "command" in t]
     finally:
         net.close()
 
 
-def test_matched_is_our_key_and_ros_matched_ros():
-    """CountedPublisher.matched means a subscriber of our key, as before; a ROS subscriber shows in ros_matched."""
-    from xblick.camera import CountedPublisher, cdr_encoding
+def test_matched_is_a_reader_of_the_topic():
+    """CountedPublisher.matched: a reader of the topic is known (spec 6.1.2), another session's, one that comes later,
+    one of the publishing session itself; none once it is closed. 0.5's ros_matched is gone: one publisher per
+    topic."""
+    from xblick.camera import CountedPublisher
     from xblick.msg import JointState
 
     endpoint = f"tcp/127.0.0.1:{free_port()}"
     a = session.open_session(listen=[endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_a"))
     b = session.open_session(connect=[endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_b"))
-    publisher = CountedPublisher(a, "rostest/robot/joint_states", cdr_encoding(JointState))
+    publisher = CountedPublisher(a, "rostest/robot/joint_states", JointState)
     try:
-        ros_reader = b.ros.node.subscriber("/rostest/robot/joint_states", JointState.TYPE, lambda *_: None)
-        wait_until(lambda: publisher.ros_matched)
         time.sleep(0.3)
         assert not publisher.matched
-        ours = b.declare_subscriber("rostest/robot/joint_states", lambda s: None)
+        late = b.ros.node.subscriber("/rostest/robot/joint_states", JointState.TYPE, lambda *_: None)
         wait_until(lambda: publisher.matched)
-        ours.undeclare()
-        ros_reader.close()
+        late.close()
+        wait_until(lambda: not publisher.matched)
+        own = a.ros.node.subscriber("/rostest/robot/joint_states", JointState.TYPE, lambda *_: None)
+        wait_until(lambda: publisher.matched)
+        own.close()
+        wait_until(lambda: not publisher.matched)
     finally:
         publisher.close()
         b.close()
         a.close()
 
 
-def test_a_subscriber_on_everything_is_no_ros_subscriber():
-    """A Zenoh subscriber on ``**`` (a storage, z_sub, a traffic meter) switches no ROS form on; a ROS subscription
-    does, also one that comes later, one of the publishing session itself, and none once it is closed."""
-    from xblick.camera import CountedPublisher, cdr_encoding
+def test_a_subscriber_on_everything_matches_too():
+    """Spec 6.1.2 (choice of the spec): any Zenoh subscriber counts, also one on ``**`` (a storage, z_sub, a traffic
+    meter), as on our keys of 0.5; it gets the bytes of a buffer type on ``K/_buf_cpu``."""
+    from xblick.camera import CountedPublisher
     from xblick.msg import JointState
 
     endpoint = f"tcp/127.0.0.1:{free_port()}"
     a = session.open_session(listen=[endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_a"))
-    b = session.open_session(connect=[endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_b"))
-    observer = session.open_session(connect=[endpoint], declare=False, ros_options=False)
-    publisher = CountedPublisher(a, "rostest/everything/joint_states", cdr_encoding(JointState))
-    everything = observer.declare_subscriber("**", lambda s: None)
+    observer = plain_session(endpoint)
+    publisher = CountedPublisher(a, "rostest/everything/joint_states", JointState)
     try:
-        wait_until(lambda: publisher._ros._declared.matching_status.matching)  # Zenoh matches the ** subscriber
-        time.sleep(0.5)
-        assert not publisher.ros_matched
-        late = b.ros.node.subscriber("/rostest/everything/joint_states", JointState.TYPE, lambda *_: None)
-        wait_until(lambda: publisher.ros_matched)
-        late.close()
-        wait_until(lambda: not publisher.ros_matched)
-        own = a.ros.node.subscriber("/rostest/everything/joint_states", JointState.TYPE, lambda *_: None)
-        wait_until(lambda: publisher.ros_matched)
-        own.close()
-        wait_until(lambda: not publisher.ros_matched)
-    finally:
+        time.sleep(0.3)
+        assert not publisher.matched
+        everything = observer.declare_subscriber("**", lambda s: None)
+        wait_until(lambda: publisher.matched)
         everything.undeclare()
+        wait_until(lambda: not publisher.matched)
+    finally:
         publisher.close()
-        for s in (b, a, observer):
-            s.close()
+        a.close()
+        observer.close()
 
 
 def test_a_part_that_cannot_be_closed_keeps_no_other_open():
@@ -462,7 +461,7 @@ def test_one_node_per_program_named_after_its_parameters(capsys):
     endpoint = f"tcp/127.0.0.1:{free_port()}"
     a = session.open_session(listen=[endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_x",
                                                                               follow_parameters=True))
-    observer = session.open_session(connect=[endpoint], declare=False, ros_options=False)
+    observer = plain_session(endpoint)
     tokens: set[str] = set()
     live = observer.liveliness().declare_subscriber(
         "@ros2_lv/**", lambda s: tokens.add(str(s.key_expr)) if s.kind == zenoh.SampleKind.PUT
@@ -484,7 +483,7 @@ def test_one_node_per_program_named_after_its_parameters(capsys):
             assert (topic, "/rostest/one/boxer") in by_node, topic
         assert ("/rostest/one/other/get_parameters", "/rostest/one/other") in by_node
         assert not [t for t in parsed if t.node == "xblick_x"]  # the old name's tokens are gone
-        assert camera._ros_raw.gid == ros.gid(camera._ros_raw.token.key())
+        assert camera._raw.gid == ros.gid(camera._raw.token.key())
     finally:
         for p in (more, boxes, params, camera):
             p.close()
@@ -507,21 +506,22 @@ def test_a_second_node_of_one_name_is_one_warning_line(caplog):
         a.close()
 
 
-def test_keys_ros_does_not_take_are_left_out_with_a_warning(caplog):
-    """Our names are ROS names already (topics.check_name); a key that is not (a recording's, played) is not offered
-    to ROS: one warning line, no error, so that it does not stop a program that did not ask for ROS."""
-    from xblick.camera import cdr_encoding
+def test_a_name_ros_does_not_take_is_an_error():
+    """Spec 2.1: every topic is a ROS name; a publisher of a name that is none is refused with the name and the part
+    (0.5 left such a key out of ROS with a warning: there is no second publisher in 0.6; a recording's channel of such
+    a key is left out by xblick play, spec 15.1.1)."""
+    from xblick.camera import CountedPublisher
     from xblick.msg import JointState
 
     with session.open_session(local_router=False, ros_options=session.RosOptions(DOMAIN, "xblick_names")) as a:
-        assert ros.mirror(a, "rostest/robot-1/joint_states", cdr_encoding(JointState)) is None
-        assert any("rostest/robot-1/joint_states: not offered to ROS" in r.getMessage() for r in caplog.records)
+        with pytest.raises(ValueError, match=r"rostest/robot-1/joint_states.*'robot-1' is not a valid ROS name"):
+            CountedPublisher(a, "rostest/robot-1/joint_states", JointState)
 
 
 def test_a_static_frame_another_program_sends_otherwise_is_one_error_line(caplog):
     """Two programs (sessions) send one child frame on /tf_static with different parents: each says it once. The same
     transform from both is no clash."""
-    net = Network(with_ros=True)
+    net = Network()
     same = TransformStamped(Header(Time(1, 0), "world"), "rostest_shared", Transform(Vector3(1, 2, 3)))
     other = TransformStamped(Header(Time(1, 0), "map"), "rostest_clash", Transform(Vector3(1, 2, 3)))
     mine = TransformStamped(Header(Time(1, 0), "world"), "rostest_clash", Transform(Vector3(1, 2, 3)))
@@ -551,7 +551,9 @@ def test_the_clock_key_goes_to_ros_clock():
         clock = CountedPublisher(a, "rostest/world/clock", cdr_encoding(Clock))
         other = CountedPublisher(a, "rostest/other/clock", cdr_encoding(Clock))
         try:
-            assert clock._ros.topic == "/clock" and other._ros.topic == "/rostest/other/clock"
+            # spec 9.6: the clock stays on its topic and also goes to ROS's /clock, by a publisher of its own
+            assert clock._publisher.topic == "/rostest/world/clock" and clock._publisher.twin.topic == "/clock"
+            assert other._publisher.topic == "/rostest/other/clock" and other._publisher.twin is None
             with pytest.raises(ros.RosError, match="not rosgraph_msgs/msg/Clock"):
                 CountedPublisher(a, "rostest/world/clock", cdr_encoding(JointState))
         finally:
@@ -564,8 +566,8 @@ def test_a_program_without_parameters_answers_ros2_param_list():
     ``ros2 param list`` on it answers instead of waiting."""
     from xblick.parameters import ParameterClient
 
-    net = Network(with_ros=True)
-    client = ParameterClient(net.b, "xblick_test", timeout=3.0, ros=True)
+    net = Network()
+    client = ParameterClient(net.b, "xblick_test", timeout=3.0)
     try:
         assert client.list() == []
         (refused,) = client.set({"x": 1})
@@ -580,12 +582,12 @@ def test_after_its_parameters_close_the_node_answers_ros2_param_list_again():
     are closed (and the program's next Parameters take them over)."""
     from xblick.parameters import ParameterClient
 
-    net = Network(with_ros=True)
+    net = Network()
     a = session.open_session(connect=[net.endpoint], ros_options=session.RosOptions(
         DOMAIN, "xblick_probe", follow_parameters=True))
     params = Parameters(a, "probe", "rostest/cam")
     params.declare("threshold", 0.5)
-    client = ParameterClient(net.b, "rostest/cam/probe", timeout=3.0, ros=True)
+    client = ParameterClient(net.b, "rostest/cam/probe", timeout=3.0)
     try:
         assert client.list() == ["threshold"]
         params.close()
@@ -612,7 +614,7 @@ def test_a_clock_key_the_program_never_publishes_is_one_warning(monkeypatch, cap
     options = session.RosOptions(DOMAIN, "xblick_sim", clock="rostest/world/clock")
     with session.open_session(local_router=False, ros_options=options):
         time.sleep(0.4)
-    assert [r for r in caplog.records if "--ros-clock rostest/world/clock: this program has published no" in
+    assert [r for r in caplog.records if "--ros-clock /rostest/world/clock: this program has made no publisher" in
             r.getMessage()]
     caplog.clear()
     with session.open_session(local_router=False, ros_options=options) as a:
@@ -622,21 +624,18 @@ def test_a_clock_key_the_program_never_publishes_is_one_warning(monkeypatch, cap
     assert not [r for r in caplog.records if "--ros-clock" in r.getMessage()]
 
 
-@pytest.mark.parametrize("with_ros", [False, True])
-def test_a_session_dropped_without_close_is_released(with_ros):
-    """A Session a program drops without close() is released as without ROS: its tokens (declaration, ROS node) go,
-    and its threads (declaration, the ROS node's empty parameter services, duplicate watch, graph) end."""
+def test_a_session_dropped_without_close_is_released():
+    """A Session a program drops without close() is released: its tokens (declaration, ROS node) go, and its threads
+    (declaration, the ROS node's empty parameter services, duplicate watch, graph) end."""
     import gc
     import threading
 
     endpoint = f"tcp/127.0.0.1:{free_port()}"
-    observer = session.open_session(listen=[endpoint], declare=False, ros_options=False)
+    observer = zenoh.open(session.make_config(listen=[endpoint], local_router=False))
     before = set(threading.enumerate())
-    options = session.RosOptions(DOMAIN, "xblick_dropped") if with_ros else False
-    dropped = session.open_session(connect=[endpoint], ros_options=options)
+    dropped = session.open_session(connect=[endpoint], ros_options=session.RosOptions(DOMAIN, "xblick_dropped"))
     zid = str(dropped.info.zid())
-    if with_ros:
-        ImageSubscriber(dropped, "/dropped/image_raw", transport="ros").close()  # makes the graph too
+    ImageSubscriber(dropped, "/dropped/image_raw", transport="raw").close()  # makes the graph too
 
     def tokens():  # its declaration's and its ROS node's (** matches no @ chunk: asked apart)
         return [str(r.ok.key_expr) for selector in ("**", "@ros2_lv/**")
@@ -644,7 +643,7 @@ def test_a_session_dropped_without_close_is_released(with_ros):
                 if r.ok is not None and zid in str(r.ok.key_expr)]
 
     try:
-        wait_until(lambda: len(tokens()) >= (2 if with_ros else 1))
+        wait_until(lambda: len(tokens()) >= 2)
         del dropped
         gc.collect()
         wait_until(lambda: not tokens(), timeout=8.0)
