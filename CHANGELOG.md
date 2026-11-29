@@ -33,6 +33,19 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - `_core.ros_gid`: the gid of a ROS entity as `rmw_zenoh` makes it, used by both languages.
 - The guide [Durchblick and ROS 2](docs/integrations/ros2.md), the concept page [Addresses](docs/concepts/addresses.md) and the guide [Upgrade from 0.5 to 0.6](docs/guides/upgrade-to-0.6.md).
 
+- Commands on a topic carry a command object, as a command service's request does: the reader's session, a
+  deadline on its clock, a count per publisher and the sender's session (spec 9.10). A reader refuses a sample
+  without it, a malformed one, one meant for another reader, one whose gid no publisher token names, one past its
+  deadline or more than 1 s ahead, and one whose count does not advance, one line per publisher and case, counted;
+  it checks the deadline again right before the effect. Python `CommandPublisher(lead, node)`, `ready()`,
+  `status()`, `unsent`; `CommandSubscriber(max_ahead)`; `ros.CommandSender`; C++ `ros::CommandSender`,
+  `ros::command_late`, `Subscriber::on_refused`, `Subscriber::max_ahead_ns`, `Received::command`.
+- The controller's status carries `zid` and `clock_ns` (`ControllerPublisher.status`, `ros::clock_values`): the
+  clock that a command sender follows for the deadline.
+- A command sender sends nothing while no reader is matched or no reader's clock is known, counts those commands
+  and says it in one line every 5 s; it names the readers when more than one subscribes to its topic.
+- C++ `target_of` and `checked` with `ros_head = false`: a checked command on a key of ours, as Python sends it.
+
 ### Changed
 
 - **Not compatible with 0.5:** programs of 0.5 and 0.6 do not exchange data. Our own keys of 0.5 and the second publication on ROS's keys are gone.

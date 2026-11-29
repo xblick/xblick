@@ -1,7 +1,8 @@
 """A robot's controller over Durchblick (topics.py): what it is told on the command topic
 ``/<robot>/controller/<instance>/command`` and what it reports on the topics below ``/<robot>/controller/<instance>``
-(its diagnostics on ROS's ``/diagnostics``, ``hardware_id`` the controller). A command reader is strict on the type
-hash and refuses a command without xblick's part of the attachment (ros.RosSubscriber, spec 9.9).
+(its diagnostics on ROS's ``/diagnostics``, ``hardware_id`` the controller). A command reader refuses a publisher of
+another type hash and a command without xblick's part of the attachment and its command object (ros.RosSubscriber,
+spec 9.9, 9.10); a client follows the controller's clock in its status for each command's deadline.
 
 The sides, each usable on its own: a client sends commands (CommandPublisher) and reads the state
 (ControllerSubscriber); a controller, or a simulation in its place, takes the commands (CommandSubscriber) and
@@ -387,7 +388,8 @@ class ControllerPublisher:
         of this session's command reader, which senders follow for the deadline (spec 9.10.7)."""
         taken = [k for k in ros.CLOCK_KEYS if k in values]
         if taken:
-            raise ValueError(f"status: {', '.join(taken)} are the command clock's values (spec 9.10.7), set by status()")
+            raise ValueError(f"status: {', '.join(taken)} are the command clock's values (spec 9.10.7), set by "
+                             "status()")
         self._status.put(bytes(_status_array("status", self._instance,
                                              {**values, **ros.clock_values(self._zid)}).serialize()))
 

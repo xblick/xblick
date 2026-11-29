@@ -728,7 +728,7 @@ def refuse_at_effect(kind: str, fields: dict, now_ns: int) -> tuple[str, str] | 
 # table through both): plain, no_command, malformed, not_target here; unknown_publisher in the reader (ROS's graph);
 # expired and ahead (topic_command_late), count (the reader's last count of that publisher).
 
-TOPIC_MAX_AHEAD_NS = 10**9  # a topic command's deadline at most 1 s ahead of the reader's clock (kTopicCommandMaxAheadNs)
+TOPIC_MAX_AHEAD_NS = 10**9  # a topic command's deadline at most 1 s ahead (C++ kTopicCommandMaxAheadNs)
 PLAIN, NO_COMMAND, MALFORMED, NOT_TARGET_CASE = "plain", "no_command", "malformed", "not_target"
 UNKNOWN_PUBLISHER, EXPIRED_CASE, AHEAD, COUNT, OTHER_HASH = "unknown_publisher", "expired", "ahead", "count", "hash"
 

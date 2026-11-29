@@ -137,8 +137,8 @@ def test_parameters_tab_fits(fake, node, tmp_path, size):  # noqa: F811
 
 def test_a_late_echo_of_a_shown_value_sends_no_set(fake, node, tmp_path):  # noqa: F811
     """M7 of the command review: a Checkbox's or Select's Changed message with the value the tab last showed from
-    the node's event, delivered after the tab stopped updating (Textual may deliver it late), is the widget's echo, never
-    the user's: no set goes out. A change to another value still does."""
+    the node's event, delivered after the tab stopped updating (Textual may deliver it late), is the widget's echo,
+    never the user's: no set goes out. A change to another value still does."""
     from textual.widgets import Checkbox, Select
     app = tui.XblickApp(fake.connection(), tui.Presets(tmp_path / "presets.json"), discover_every=0.5)
 

@@ -243,9 +243,40 @@ They are Python's values of `ros.TYPE_HASHES`, ROS's types and ours (`xblick_msg
 ### Commands
 
 A command topic has a part `command`, such as `/<robot>/controller/<instance>/command` or `/<robot>/command/joints`.
-Its readers always stop at a publisher of another type hash. A command sample without our object after ROS's 33
-bytes, as a stock ROS node or `ros2 topic pub` sends it, is refused with one line (`ros::refuses_without_tail`). An
+Its readers refuse the samples of a publisher of another type hash and take the others'. A command sample without
+our object after ROS's 33 bytes, as a stock ROS node or `ros2 topic pub` sends it, is refused with one line. An
 option to accept such commands is [issue 52](https://github.com/xblick/xblick/issues/52).
+
+Our object carries a command object: the reader's session it is meant for, a deadline on that reader's clock, a count
+per publisher and the sender's session
+([the wire specification](../project/one-wire-format-spec.md#910-the-command-object-on-a-topic)). A `ros::Subscriber`
+of a command topic refuses a sample without it, a malformed one, one meant for another reader, one whose gid no
+publisher token names, one past its deadline or more than `max_ahead_ns()` (1 s) ahead, and one whose count does not
+advance. Each case has one line per publisher, `refused()` counts them and `on_refused(callback)` gets each reason.
+A taken sample's `Received::command` holds the object. Call `ros::command_late(received)` right before the command
+takes effect: it gives `kTopicExpired` once the deadline has passed.
+
+```cpp
+ros::Subscriber reader(session, *part, part->node(), "/robot/controller/arms/command",
+                       "moveit_msgs/msg/RobotState", [&](std::vector<std::uint8_t>&& payload, const ros::Received& r) {
+                           if (not ros::command_late(r)) { act(xblick::RobotState::deserialize(payload)); }
+                       });
+reader.on_refused([](const std::string& reason) { /* into the status: the last refusal */ });
+// the controller's status on /robot/controller/arms/status carries the reader's clock: zid and clock_ns
+for (const auto& [key, value] : ros::clock_values(session.get_zid().to_string()))
+{
+    status.values.push_back({key, value});
+}
+```
+
+`ros::CommandSender` sends such commands. It follows the reader's clock in the status of `ros::status_topic_of(topic)`
+and puts the object with a deadline `lead` ahead. `put()` sends nothing while no reader is matched or no reader's
+clock came within 2 s: it returns false, counts the command in `unsent()` and writes one line at most every 5 s.
+With the clocks of several readers it sends only to the one named in `target`. One line names the readers when more
+than one subscribes. The object proves nothing about the sender ([Commands](../integrations/ros2.md#commands)).
+
+`xblick::target_of` and `xblick::checked` take `ros_head = false` for a command on a key of ours, whose attachment is
+our object alone: a C++ program sends a checked command there as Python does.
 
 ## Messages
 

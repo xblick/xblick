@@ -400,7 +400,8 @@ namespace
         });
         {
             // no clock yet: the reader is matched, its status is silent
-            ros::CommandSender early(sender_session, *spart, spart->node(), topic, type, std::chrono::milliseconds(250));
+            ros::CommandSender early(sender_session, *spart, spart->node(), topic, type,
+                                     std::chrono::milliseconds(250));
             check(soon([&] { return early.matched(); }), "the command sender matches the reader");
             const xblick::RobotState m;
             for (int i = 0; i < 3; ++i)

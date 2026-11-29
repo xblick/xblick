@@ -74,9 +74,24 @@ switch or a torque step, checks the node and the deadline that our caller puts a
 command service built on `CommandQuery` with `command=True` refuses a request without them, such as one of
 `ros2 service call`.
 
+A command sample carries a command object as well: the reader's session it is meant for, a deadline on that reader's
+clock, a count per publisher and the sender's session. The reader refuses a sample without it, one meant for another
+reader, one whose publisher is not in ROS's graph, one whose deadline has passed or lies more than 1 s ahead, and one
+whose count does not advance from that publisher's last. It checks the deadline again right before the command takes
+effect. A sender learns the reader's clock from the controller's status, which carries the values `zid` and
+`clock_ns`; a controller of its own must put them into its status. The
+[wire specification](../project/one-wire-format-spec.md#910-the-command-object-on-a-topic) has every rule.
+
+A command stream keeps the delivery of 0.5: the newest command goes out, and one that the network cannot take is
+dropped. A sender sends nothing while no reader is matched, or while no reader's clock is known. It counts those
+commands, says it in one warning line at most every 5 s, and goes on. It names the readers in one warning line when
+more than one subscribes to its command topic, for example a simulation and a robot on one domain.
+
 Commands carry no proof of their sender, as in 0.5. The node named in a command is the target's Zenoh id, which its
 tokens and replies show to every program on the network. A program that captures a request can send it again until
-its deadline passes. Keep the network of a robot closed to programs you do not run.
+its deadline passes. A program that reads a command stream can put commands with the sender's gid, its session id
+and a higher count, which the reader takes, and which make the sender's next commands look repeated. Keep the network
+of a robot closed to programs you do not run.
 
 ### One node per program
 

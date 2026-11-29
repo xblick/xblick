@@ -594,15 +594,91 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
    the 33 bytes (rule 5.2.4) and replies with the reply object (rule 5.2.5).
 3. A command sample or request without our object after the 33 bytes, as a stock node or `ros2 topic pub` sends it,
    is refused with one line. **Decided 2026-11-29:** the object of a sample of a command topic is the object of rule
-   5.2.2, with `v` 1. A sample's rest that has only the command field is no object of a topic (rule 5.3.5), so a
-   command sample with it is refused too. For a command service (`CommandQuery` with `command=True`: torque step,
-   controller manager), the refusal is an error reply. **Decided 2026-11-29.** A parameter set of a stock client is
-   refused as ROS's parameter services refuse a set: a reply whose results are all unsuccessful with the reason
+   5.2.2, with `v` 1, and the command object of section 9.10 in it. A sample's rest that has only the command field
+   is no object of a topic (rule 5.3.5), so a command sample with it is refused too. For a command service
+   (`CommandQuery` with `command=True`: torque step, controller manager), the refusal is an error reply.
+   **Decided 2026-11-29.** A parameter set of a stock client is refused as ROS's parameter services refuse a set: a
+   reply whose results are all unsuccessful with the reason
    `ROS_SETS_OFF`, so that `ros2 param set` shows it; the server writes one line. An option to accept such commands
    is [issue #52](https://github.com/xblick/xblick/issues/52). One function decides it in each language
    (`ros.accepts_plain_command` in Python, `ros::accepts_plain_command` in C++).
 4. JSON keys without a message type, such as statuses and the control of playback, stay on our own keys
    (section 11).
+
+### 9.10 The command object on a topic
+
+**Decided 2026-11-29:** a sample of a command topic (rule 12.8) carries a command object, as a command service's
+request does. The rules below replace rule 9.9.3's object of a command sample.
+
+1. After the 33 bytes comes one JSON object that is both the object of rule 5.2.2 and a command object:
+   `{"v":1,"seq":<n>,"publish_ns":<ns>,"source":"","xblick_command":1,"node":"<zid>","deadline_ns":<ns>,
+   "count":<n>,"zid":"<zid>"}`. Its fields:
+   - `node`: the Zenoh id of the reader's session that the command is meant for;
+   - `deadline_ns`: the last moment of the command's effect, on that reader's `CLOCK_BOOTTIME`;
+   - `count`: an integer of 1 or more, which counts the commands of one publisher entity (the gid in the 33 bytes),
+     one more per command put;
+   - `zid`: the Zenoh id of the sending session.
+
+   **Choice of the spec:** the field names, types and limits are those of the service command
+   ([protocol](../concepts/protocol.md#a-commands-node-and-deadline)): 64 KiB, depth 16, integers within int64,
+   `true` and `1.0` no integer. `zid` has the meaning of the reply object's: the session that wrote the object.
+   `count` is the one new field. `seq` holds the count too.
+2. One parser reads every command object: `session.parse_command_bytes` and `parse_command_object` in C++. On a
+   topic it reads the whole object with the rules of rule 1, also where the bytes `"xblick_command"` are missing.
+3. A reader of a command topic refuses a sample in each of these cases, in this order. Each case has a name, which the
+   refusal's reason and the one line per publisher and case carry. Every refused sample is counted (`refused` and
+   `on_refused` in Python, `Subscriber::refused()` and `Subscriber::on_refused` in C++).
+
+   - `hash`: from a publisher of another type hash (rule 12.8);
+   - `plain`: ROS's 33 bytes only, or a rest that is no object with the integer `v` 1 from its first byte;
+   - `no_command`: an object without `xblick_command`, such as `{"v":1}`;
+   - `malformed`: a command object that the parser refuses, of another version, or without a non-empty `node` and
+     `zid`, a `deadline_ns` of 0 or more and a `count` of 1 or more;
+   - `not_target`: meant for another session's reader (`node`);
+   - `unknown_publisher`: a gid that no publisher token of the topic in ROS's graph names, or an object whose `zid`
+     is not that token's session;
+   - `expired`: a deadline at or before the reader's clock;
+   - `ahead`: a deadline more than the reader's limit ahead, 1 s by default (`max_ahead`,
+     `Subscriber::max_ahead_ns`);
+   - `count`: a count that is not above the last count taken from the same publisher gid.
+
+   **Choice of the spec:** the reader keeps a publisher's last count from its first command on and forgets it with
+   the publisher's token. A count is taken only when the sample passes every case. The publisher check uses the
+   reader's own liveliness subscriber of the topic's publisher tokens, which runs in Zenoh's thread, so that a token
+   is known when it comes. A publisher declares its token before its first command (rule 4.11).
+4. The payload's stamp checks of 0.5 stay as a second check: a stamp that does not advance per publisher, a
+   wall-clock stamp more than `max_age` off the reader's clock.
+5. The deadline is checked again right before the effect: Python's `CommandSubscriber` before each callback, a C++
+   program with `ros::command_late(received)` before it acts.
+6. A sample of a command topic that passes reaches the callback with its command object (`Sample.command` in
+   Python, `Received::command` in C++).
+7. The sender learns the reader's clock from the controller's status. **Choice of the spec:** a command reader's
+   program puts two values into each status on `/<X>/status`, the status topic of the command topic
+   `/<X>/command`: `zid`, the reader's session, and `clock_ns`, its `CLOCK_BOOTTIME` when the status is put
+   (`ros.clock_values`, `ros::clock_values`; Python's `ControllerPublisher.status` adds them). A sender keeps, per
+   reader session, the offsets `clock_ns` minus its own `CLOCK_BOOTTIME` when the status came, for 2 s
+   (`CLOCK_FRESH_S`, `kClockFresh`), and makes the deadline with the largest of them: `now + lead + offset`. Each
+   offset is at most the true offset, because the status was stamped before it came, so the deadline is early,
+   never late, but for the clocks' rate difference over 2 s (1 ms at 0.05 %). The default lead is 0.25 s
+   (`MAX_COMMAND_AGE`).
+8. A sender does not send, counts the command in `unsent` and writes one warning line at most every 5 s
+   (`UNSENT_LINE_S`, `kUnsentLine`) with the number of commands not sent, when no reader is matched (Zenoh's matching
+   status), when no reader's clock came within 2 s, or when the clocks of more than one reader came and the sender
+   names none (`node`, `target`). `send()` and `put()` do not fail for these. **Choice of the spec:** with two
+   readers' clocks and no named one, nothing is sent, the safer of the two choices. TODO(David): confirm, or pick a
+   rule by which the sender chooses one reader.
+9. Delivery stays as in 0.5: the newest value, dropped when the network is full (keep last 1, congestion control
+   drop). One warning line names the readers' nodes when more than one reader announces a subscription to the
+   command topic (their tokens), once per set of readers. The sender's status (`CommandPublisher.status()`,
+   `CommandSender`) gives `matched`, the readers, `sent`, `unsent` and the last reason.
+10. The object gives no authentication. Any program on the network can read a sender's samples, copy its gid and
+    session id, and put commands that a reader takes, with a count above the sender's. Such a count also makes the
+    real sender's later commands fail the `count` case until it passes that count. The object stops what is stale,
+    repeated, meant for another reader, or not announced in ROS's graph.
+11. `/<robot>/command/joints` and `/<robot>/command/tf` have no status topic and no sender of ours: a simulation
+    publishes on them what it told its own controller, without a command object. A reader of ours refuses those
+    samples (`no_command`); a recorder reads them with plain Zenoh subscribers and records them. TODO(David): do
+    these topics need a sender with a command object, or another name than a command topic's?
 
 ## 10. RVL depth
 
@@ -677,7 +753,9 @@ The rings keep their names of 0.5 (`random_name` in `cpp/src/ring.cpp`). A host 
    publisher, and counts them (`refused` and `on_refused` of the Python readers, `Subscriber::refused()` in C++). It
    goes on with the samples of the publishers with the equal hash: a stray publisher cannot switch off a robot's
    command intake. A command topic has a part `command` (`ros.commanding`): `/<ctl>/command`,
-   `/<robot>/command/joints` and `/<robot>/command/tf` (section 9.9). **Decided 2026-11-29.**
+   `/<robot>/command/joints` and `/<robot>/command/tf` (section 9.9). **Decided 2026-11-29.** The refusals of the
+   command object (section 9.10) are counted per publisher in the same way, and a refused publisher never stops
+   the reader.
 9. Services and clients use the exact key. A different hash reaches nothing. This holds for every service,
    among them the commands `set_parameters`, `set_parameters_atomically`, `torque_step`, `switch_controller`,
    `unload_controller` and `create_controller`.
