@@ -38,7 +38,7 @@ This design has three consequences.
 
 - No program needs the address of another program.
 - Multicast scouting stays off, so the programs of two robots in one network do not find each other by accident.
-- The reader decides between a ring and the network. It compares the publisher's host in `<stream>/info` with its
+- The reader decides between a ring and the network. It compares the publisher's host in its info record with its
   own host. The router has no part in this decision.
 
 ## Start a router

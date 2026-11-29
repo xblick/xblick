@@ -12,7 +12,7 @@ The fixed terms of Durchblick. The documentation uses each term with exactly thi
 | Device array | An array in GPU memory, for example a PyTorch tensor on `cuda:0`. |
 | Frame | One image or one point cloud of a stream. |
 | Host ring | A ring in POSIX shared memory. Transport `shm`. [Rings](../concepts/rings.md) |
-| Info record | The answer of a publisher to a query on `<stream>/info`: host, version, transports, encoding. |
+| Info record | The answer of a publisher to a query on its own key `xblick/<domain>/<stream>/info`: host, version, transports, encoding. |
 | Kernel | One function that a GPU executes. A network forward pass consists of many kernels. |
 | Namespace | The first part of a stream's name. It names the system that the camera belongs to, usually a robot. |
 | Node | A program that reads streams and publishes results about them. |

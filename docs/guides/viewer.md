@@ -27,9 +27,9 @@ xblick rerun cam/azurekinect/color --bodies cam/azurekinect/bodies --segmentatio
 | `--segmentation KEY` | a node's label image, drawn over the image of its frame |
 | `--bodies KEY` | body tracking results, `<camera>/bodies` or `<camera>/<node>/bodies` |
 | `--trajectory KEY` | poses in the world as a path |
-| `--imu KEY`, `--diagnostics KEY` | a camera's `<camera>/imu` or `<camera>/diagnostics` |
+| `--imu KEY`, `--diagnostics KEY` | a camera's `/<camera>/imu`, or its statuses on `/diagnostics`, by the camera's name |
 
-The transforms of a camera (`tf_static`, `tf`) come with its streams and results, because they place them in 3D.
+The transforms of a camera on `/tf_static` and `/tf` come with its streams and results, because they place them in 3D.
 `--no-transforms <camera>` leaves them out. The terminal interface builds such a command line from the entries that
 you mark in its [Rerun tab](tui.md#rerun).
 
@@ -66,16 +66,16 @@ own, connect to another host as a client, as in the first line. The
 | Label images (instances) | one colour per id over the image |
 | IMU, diagnostics | time series, a text log |
 
-A camera's `tf_static` places its streams. Each stream sits at the pose of its frame, and the bodies sit with them.
-A camera whose pose arrives on `<camera>/tf` moves through the world with its streams, points, bodies and boxes.
-A fixed camera's pose in the world on its `tf_static` (`xblick cam --pose`) places its streams in the world.
+A camera's fixed transforms on `/tf_static` place its streams. Each stream sits at the pose of its frame, and the bodies sit with them.
+A camera whose pose arrives on `/tf` moves through the world with its streams, points, bodies and boxes.
+A fixed camera's pose in the world on `/tf_static` (`xblick cam --pose`) places its streams in the world.
 The 3D view then has z up.
 
 `--trajectory <key>` draws the poses of any `TFMessage` topic as a path, with axes at the newest pose. Two
 trajectories compare two pose sources:
 
 ```bash
-xblick rerun --trajectory <camera>/vslam/tf --trajectory <camera>/tf
+xblick rerun --trajectory <camera>/vslam/tf
 ```
 
 ## Change the selection while it runs
@@ -100,7 +100,7 @@ the viewer's list of data and not in the layout. The viewer therefore never rear
 
 ## How results are found
 
-Node results announce themselves in the same way as streams. A `DetectionPublisher` answers `<key>/info` with the
+Node results announce themselves in the same way as streams. A `DetectionPublisher` answers its own key `xblick/<domain>/<key>/info` with the
 kind `detections`. The info record of a label image says `labels`. A publisher sets this with
 `CameraPublisher(..., labels=True)`. For a node that does not announce its results, name the topics with
 `--detections <key>` and `--segmentation <key>`. Without a selection, the command takes the bodies, IMU and

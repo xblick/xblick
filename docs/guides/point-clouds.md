@@ -99,5 +99,5 @@ Compared with the Azure Kinect SDK and the same calibration:
 
 ## Diagnostics
 
-The node reports on `<camera>/diagnostics` with the status `point_cloud`: clouds per second, depth and colour
+The node reports on `/diagnostics`, with the camera in `hardware_id`, with the status `point_cloud`: clouds per second, depth and colour
 frames per second, depth frames without a cloud, the transports of its inputs, and the host time per cloud.

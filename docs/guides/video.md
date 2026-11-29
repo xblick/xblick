@@ -98,7 +98,7 @@ horizontal field of view of 60 degrees, the principal point in the centre of the
 start line then says `no calibration given: camera_info from an assumed horizontal field of view of 60 degrees`. A
 node that measures in 3D gives wrong results with an assumed calibration.
 
-**A pose.** `play` publishes the poses of a camera's videos once on `<camera>/tf_static`, in one message, and answers
+**A pose.** `play` publishes the poses of a camera's videos once on `/tf_static`, in one message, and answers
 it to every subscriber that starts later. The images of a video with a pose are in its optical frame
 `<frame id>_optical`.
 
@@ -158,7 +158,7 @@ only for recordings.
 
 ## Diagnostics
 
-Each camera's `<camera>/diagnostics` contains the status `play`.
+For each camera, `/diagnostics` contains the status `play`, with the camera in `hardware_id`.
 
 | Value | Meaning |
 | --- | --- |

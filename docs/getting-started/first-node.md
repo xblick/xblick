@@ -95,7 +95,7 @@ reads. The node then works on any camera, and a viewer finds its results.
 **The header of the result** carries the stamp of the input frame. This is the most important rule for a node. A
 consumer can match your result with the image only if both have the same stamp.
 
-**`Reporter`** publishes the state of the node on `<camera>/diagnostics` about once per second. `node.state()`
+**`Reporter`** publishes the state of the node on `/diagnostics`, with the camera in `hardware_id`, about once per second. `node.state()`
 returns OK, or a warning with the reason. Here the node warns while it waits for its first frame, and the message
 says what it waits for.
 

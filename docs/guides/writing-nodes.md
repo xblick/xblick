@@ -12,7 +12,7 @@ that your code contains only your method.
 | Module | What you use | What it does |
 | --- | --- | --- |
 | `xblick.node` | `start(prog)` | It sets up the logging. It makes SIGTERM and SIGINT end the node as Ctrl-C does, through your cleanup, also as a background job of a script. |
-| | `Reporter` | It publishes your counts as diagnostics on `<camera>/diagnostics` about once a second. It writes a log line every ten seconds. |
+| | `Reporter` | It publishes your counts as diagnostics on `/diagnostics`, with the camera in `hardware_id`, about once a second. It writes a log line every ten seconds. |
 | | `state()` | It returns the level and the message of a report. The level is OK, or WARN with the problems or with what the node waits for. |
 | | `add_arguments(parser, ...)` | It adds `--max-hz` and `--local` to your parser. |
 | `xblick.logs` | `setup(prog)` | `start` calls it. Durchblick's and your messages go to stdout. It hides the deprecation warnings of libraries. The log states which publisher a stream found and through which transport. |
@@ -225,7 +225,7 @@ if drawn is not None:
    Without the name, `publish` waits for all work of the process on that GPU. In one measurement this wait cost 7 ms,
    and a named CUDA stream cost 0.1 ms. [Frames on the GPU](../concepts/gpu-frames.md) has the details.
 3. **Offer the options as parameters,** with the live ones named in the README ([above](#options-as-parameters)).
-4. **Report diagnostics.** Use `Reporter` and count what you skip. A reader of `<camera>/diagnostics` must see
+4. **Report diagnostics.** Use `Reporter` and count what you skip. A reader of `/diagnostics` must see
    whether the node works, waits or drops frames.
 5. **Fail fast.** Raise with a message that says what to do when the configuration is wrong or an input is missing.
    Do not add a default that hides the mistake. Call `color.check()` in your loop and `camera.check_local` after the
