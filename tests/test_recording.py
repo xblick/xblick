@@ -10,14 +10,14 @@ import pytest
 from test_camera import pattern, sessions, stop_child, wait_until  # noqa: F401 - sessions is a fixture
 from test_points import free_port
 
-from xblick import _core, recording
+from xblick import _core, recording, ros, topics
 from xblick.camera import (CameraPublisher, ImageSubscriber, StaticTransformPublisher, StaticTransformSubscriber,
-                           cdr_encoding, find_streams)
+                           TransformPublisher, find_streams)
 from xblick.codecs import PNG
 from xblick.gpu import CudaImage
 from xblick.session import open_session, replies
 from xblick.detections import DetectionPublisher, DetectionSubscriber
-from xblick.msg import (BoundingBox3D, CameraInfo, CompressedImage, Detection3D, Detection3DArray, Header,
+from xblick.msg import (BoundingBox3D, Image, CameraInfo, CompressedImage, Detection3D, Detection3DArray, Header,
                         ObjectHypothesis, ObjectHypothesisWithPose, Point, Pose, Quaternion, TFMessage, Time, Transform,
                         TransformStamped, Vector3)
 from xblick.msgdefs import MSGDEFS
@@ -37,7 +37,7 @@ def read(path):
     with open(path, "rb") as stream:
         reader = mcap_reader.make_reader(stream)
         summary = reader.get_summary()
-        messages = [(channel.metadata["zenoh_key"], message) for _, channel, message in reader.iter_messages()]
+        messages = [(recording.key_of(channel), message) for _, channel, message in reader.iter_messages()]
     return summary, messages
 
 
@@ -53,6 +53,7 @@ class Scene:
         self.disparity = CameraPublisher(session, f"{CAMERA}/ffs/disparity", encoding="32FC1", frame_id="cam",
                                          codec=None)
         self.static = StaticTransformPublisher(session, CAMERA, [transform("cam", "depth", 0.03)])
+        self.tf = TransformPublisher(session, CAMERA)
         self.boxes = DetectionPublisher(session, f"{CAMERA}/nemo/detections_3d", Detection3DArray)
         self.session = session
 
@@ -65,13 +66,12 @@ class Scene:
                           BoundingBox3D(Pose(Point(0.0, 0.0, 1.0 + k), Quaternion(0.0, 0.0, 0.0, 1.0)),
                                         Vector3(0.1, 0.1, 0.1)), str(k))
         self.boxes.publish(Detection3DArray(Header(Time.from_ns(stamp), "cam"), [box]))
-        self.session.put(f"{CAMERA}/tf", bytes(TFMessage([transform("world", "cam", float(k))]).serialize()),
-                         encoding=cdr_encoding(TFMessage))
-        self.session.put(f"{CAMERA}/gem_x/bodies", json.dumps({"v": 1, "stamp_ns": stamp, "bodies": []}),
-                         encoding="application/json")
+        self.tf.publish([transform("world", "cam", float(k))])
+        self.session.put(topics.own(ros.of(self.session).domain, f"{CAMERA}/gem_x/bodies"),
+                         json.dumps({"v": 1, "stamp_ns": stamp, "bodies": []}), encoding="application/json")
 
     def close(self):
-        for c in (self.color, self.depth, self.disparity, self.static, self.boxes):
+        for c in (self.color, self.depth, self.disparity, self.static, self.tf, self.boxes):
             c.close()
 
 
@@ -98,10 +98,10 @@ def test_record_and_play(sessions, tmp_path):  # noqa: F811
     summary, messages = read(path)
     keys = [k for k, _ in messages]
     for key in (f"{CAMERA}/color/image_raw/compressed", f"{CAMERA}/color/camera_info",
-                f"{CAMERA}/depth/image_raw/compressed", f"{CAMERA}/nemo/detections_3d", f"{CAMERA}/tf",
+                f"{CAMERA}/depth/image_raw/compressed", f"{CAMERA}/nemo/detections_3d", "tf",
                 f"{CAMERA}/gem_x/bodies"):
         assert keys.count(key) == 5, (key, keys.count(key))
-    assert keys.count(f"{CAMERA}/tf_static") == 1  # asked for when the file was opened
+    assert keys.count("tf_static") == 1  # ROS's /tf_static, asked for when the file was opened
     assert not [k for k in keys if "disparity" in k or k.endswith(("/shm", "/cuda", "/image_raw"))]
     # schemas: the ROS definitions; channels: the Zenoh key, encoding, info record
     schemas = {s.name: s for s in summary.schemas.values()}
@@ -112,14 +112,12 @@ def test_record_and_play(sessions, tmp_path):  # noqa: F811
     assert color.message_encoding == "cdr" and json.loads(color.metadata["xblick_info"])["encoding"] == "rgb8"
     assert channels[f"/{CAMERA}/gem_x/bodies"].message_encoding == "json"
     assert channels[f"/{CAMERA}/gem_x/bodies"].schema_id == 0
-    # the camera's tf_static also on ROS's /tf_static, transient local for ros2 bag play; our playback leaves it out
-    assert keys.count("tf_static") == 1
-    copy = channels["/tf_static"]
-    assert copy.metadata[recording.ROS_COPY] == "/tf_static" and "transient_local" in copy.metadata[
-        "offered_qos_profiles"]
+    # ROS's /tf_static, transient local for ros2 bag play (spec 15.1.4); typed channels have no Zenoh key
+    static_channel = channels["/tf_static"]
+    assert "transient_local" in static_channel.metadata["offered_qos_profiles"]
+    assert "zenoh_key" not in color.metadata and color.metadata["topic_type_hash"].startswith("RIHS01_")
     copied = [m for k, m in messages if k == "tf_static"][0]
     assert TFMessage.deserialize(copied.data).transforms[0].child_frame_id == "depth"
-    messages = [(k, m) for k, m in messages if k != "tf_static"]
 
     # played back below a prefix: found and read as the camera was (on this host from shared memory, decoded once)
     player = recording.Player(a, [path], prefix="replay", rate=1.0)
@@ -143,17 +141,12 @@ def test_record_and_play(sessions, tmp_path):  # noqa: F811
     assert passed.header.frame_id == "cam" and passed.image[0, 0] in range(1000, 1005)
     thread.join()
     found = dict(find_streams(b, "replay", timeout=1.0))
-    assert found[base]["transports"] == ["raw", "compressed", "shm"] and found[base]["source"] == ""
+    assert found[base]["transports"] == ["raw", "compressed", "shm"] and found[base]["source"] == "play"  # spec 5.2.3
     assert found[f"replay/{CAMERA}/nemo/detections_3d"]["kind"] == "detections"
     assert got_boxes and got_boxes[-1].detections[0].bbox.center.position.z == 5.0
-    statics = []
-    static = StaticTransformSubscriber(b, f"replay/{CAMERA}", statics.append)
-    wait_until(lambda: statics)
-    assert statics[0].transforms[0].child_frame_id == "depth"
-    # zenoh-ext's form (zenoh-bridge-ros2dds for a late transient-local ROS subscriber): once, on the played key
-    bridge = [r.ok for r in replies(b, f"replay/{CAMERA}/tf_static/@adv/**?_max=100;_anyke", 1.0) if r.ok is not None]
-    assert [str(r.key_expr) for r in bridge] == [f"replay/{CAMERA}/tf_static"]
-    assert TFMessage.deserialize(bridge[0].payload.to_bytes()).transforms[0].child_frame_id == "depth"
+    statics = []  # ROS's /tf_static (no prefix), from the player's cache to this late reader
+    static = StaticTransformSubscriber(b, "", statics.append)
+    wait_until(lambda: any(t.child_frame_id == "depth" for m in statics for t in m.transforms))
     assert player.sent == len(messages)
     for c in (static, boxes, raw, compressed, images, player, recorder, scene):
         c.close()
@@ -169,12 +162,13 @@ def test_looped_stamps_go_on(sessions, tmp_path):  # noqa: F811
     (path,) = recorder.files
     player = recording.Player(a, [path], prefix="loop", rate=4.0, loop=True)
     got = {"frames": [], "tf": [], "bodies": []}
-    subs = [b.declare_subscriber(f"loop/{CAMERA}/color/image_raw/compressed", lambda s: got["frames"].append(
+    subs = [b.declare_subscriber(ros.address_pattern(b, topics.compressed(f"loop/{CAMERA}/color"),
+                                                     CompressedImage.TYPE), lambda s: got["frames"].append(
                 CompressedImage.deserialize(s.payload.to_bytes()).header.stamp.to_ns())),
-            b.declare_subscriber(f"loop/{CAMERA}/tf", lambda s: got["tf"].append(
+            b.declare_subscriber(ros.address_pattern(b, "/tf", TFMessage.TYPE), lambda s: got["tf"].append(
                 TFMessage.deserialize(s.payload.to_bytes()).transforms[0].header.stamp.to_ns())),
-            b.declare_subscriber(f"loop/{CAMERA}/gem_x/bodies", lambda s: got["bodies"].append(
-                json.loads(s.payload.to_bytes())["stamp_ns"]))]
+            b.declare_subscriber(topics.own(ros.of(b).domain, f"loop/{CAMERA}/gem_x/bodies"),
+                                 lambda s: got["bodies"].append(json.loads(s.payload.to_bytes())["stamp_ns"]))]
     time.sleep(0.5)
     thread = threading.Thread(target=player.run)
     thread.start()
@@ -189,7 +183,7 @@ def test_looped_stamps_go_on(sessions, tmp_path):  # noqa: F811
     assert got["tf"][:9] == [1, 1, 1, 1 + length, 1 + length, 1 + length, 1 + 2 * length, 1 + 2 * length,
                              1 + 2 * length]
     statics = []
-    static = StaticTransformSubscriber(b, f"loop/{CAMERA}", statics.append)
+    static = StaticTransformSubscriber(b, "", statics.append)
     wait_until(lambda: statics)
     assert statics[0].transforms[0].header.stamp.to_ns() == 1
     for sub in subs:
@@ -225,13 +219,15 @@ def test_compressed_frames_pass_as_recorded(sessions):  # noqa: F811
     wait_until(lambda: source.subscribed)
     source.publish(pattern(3), stamp_ns=7)
     got = []
-    sub = b.declare_subscriber(f"{CAMERA}/src/image_raw/compressed", lambda smp: got.append(smp.payload.to_bytes()))
+    sub = b.declare_subscriber(ros.address_pattern(b, topics.compressed(f"{CAMERA}/src"), CompressedImage.TYPE),
+                               lambda smp: got.append(smp.payload.to_bytes()))
     source.publish(pattern(3), stamp_ns=7)
     wait_until(lambda: got)
     message = CompressedImage.deserialize(got[0])
     again = CameraPublisher(a, f"{CAMERA}/again", encoding="rgb8", frame_id="other")
     out = []
-    sub2 = b.declare_subscriber(f"{CAMERA}/again/image_raw/compressed", lambda smp: out.append(smp.payload.to_bytes()))
+    sub2 = b.declare_subscriber(ros.address_pattern(b, topics.compressed(f"{CAMERA}/again"), CompressedImage.TYPE),
+                                lambda smp: out.append(smp.payload.to_bytes()))
     shm = ImageSubscriber(b, f"{CAMERA}/again", transport="shm")
     wait_until(lambda: again.subscribed)
     time.sleep(0.3)
@@ -375,7 +371,7 @@ def test_playback_controls_as_parameters(sessions, tmp_path):  # noqa: F811
     (path,) = recorder.files
     player_node = recording.Recorder(a, tmp_path, name="ctl_play")
     stamps = []
-    sub = b.declare_subscriber(f"{CAMERA}/color/image_raw/compressed", lambda s: stamps.append(
+    sub = b.declare_subscriber(ros.address_pattern(b, topics.compressed(f"{CAMERA}/color"), CompressedImage.TYPE), lambda s: stamps.append(
         CompressedImage.deserialize(s.payload.to_bytes()).header.stamp.to_ns()))
     client = ParameterClient(b, "xblick/ctl_play")
     events = []
@@ -480,7 +476,8 @@ def test_a_rosbag2_plays_its_cameras_as_ours(sessions, tmp_path):  # noqa: F811
     depth = ImageSubscriber(b, "rb/cam/depth", transport="auto")
     clouds = PointCloudSubscriber(b, "rb/lidar")
     other = []
-    plain = b.declare_subscriber("other/image", lambda s: other.append(str(s.encoding)))
+    plain = b.declare_subscriber(ros.address_pattern(b, "/other/image", Image.TYPE),
+                                 lambda s: other.append(ros.parse_key(str(s.key_expr)).type_name))
     time.sleep(0.5)
     thread = threading.Thread(target=player.run)
     thread.start()
@@ -496,10 +493,12 @@ def test_a_rosbag2_plays_its_cameras_as_ours(sessions, tmp_path):  # noqa: F811
         cloud = clouds.latest(timeout=5.0)
         assert cloud is not None and cloud.header.frame_id == "rb_lidar" and cloud.points.shape == (1, 2)
         thread.join()
-        assert other and other[0] == "application/cdr;sensor_msgs/msg/Image"
-        answers = [r.ok for r in replies(b, "tf_static", 1.0) if r.ok is not None]  # the bag's /tf_static: tf_static
-        assert len(answers) == 1
-        assert TFMessage.deserialize(answers[0].payload.to_bytes()).transforms[0].child_frame_id == "rb_cam"
+        assert other and other[0] == Image.TYPE  # the type in the key (spec 3.7)
+        statics = []  # the bag's /tf_static, from the player's cache to this late reader
+        static = StaticTransformSubscriber(b, "", statics.append)
+        wait_until(lambda: statics)
+        static.close()
+        assert statics[0].transforms[0].child_frame_id == "rb_cam"
         assert player.error is None
     finally:
         plain.undeclare()
@@ -528,7 +527,8 @@ def test_a_rosbag2_with_raw_and_compressed_publishes_each_frame_once(sessions, t
     write_rosbag(path, frames=3, compressed_too=True)
     player = recording.Player(a, [path])
     stamps = []
-    sub = b.declare_subscriber("rb/cam/color/image_raw/compressed", lambda s: stamps.append(
+    sub = b.declare_subscriber(ros.address_pattern(b, topics.compressed("rb/cam/color"), CompressedImage.TYPE),
+                               lambda s: stamps.append(
         CompressedImage.deserialize(s.payload.to_bytes()).header.stamp.to_ns()))
     time.sleep(0.5)
     thread = threading.Thread(target=player.run)
@@ -547,7 +547,7 @@ def test_a_rosbag2_with_raw_and_compressed_publishes_each_frame_once(sessions, t
 
 def test_the_camera_info_of_an_image_topic_that_is_no_stream_reaches_ros(sessions, tmp_path):  # noqa: F811
     """A bag's /resize/image and /resize/camera_info (no image_transport names, so no stream of ours): both play on
-    their keys and on their ROS topics."""
+    their ROS topics (0.6: one publication)."""
     from xblick.encodings import numpy_to_image
 
     a, b = sessions
@@ -574,8 +574,8 @@ def test_the_camera_info_of_an_image_topic_that_is_no_stream_reaches_ros(session
         CameraInfo.deserialize(payload)), daemon=True)
     player = recording.Player(a, [path])
     try:
-        assert {"resize/image", "resize/camera_info"} <= set(player._ros)
-        wait_until(lambda: player._ros["resize/camera_info"].matched, timeout=5.0)
+        assert {"resize/image", "resize/camera_info"} <= set(player._publishers)
+        wait_until(lambda: player._publishers["resize/camera_info"].matched, timeout=5.0)
         thread = threading.Thread(target=player.run)
         thread.start()
         thread.join(timeout=10.0)
@@ -657,28 +657,26 @@ def test_a_rosbag2_with_rosbag2s_compression_is_refused(tmp_path):
         recording.rosbag_files(tmp_path / "FILE" / "bag_0.mcap.zstd")
 
 
-def test_the_ros_copy_of_tf_static_holds_every_camera_and_is_not_played(sessions, tmp_path):  # noqa: F811
-    """Two cameras' tf_static: each message of the /tf_static copy holds the static transforms of both so far (the
-    last one all of them, as tf2's static broadcaster sends them). Playback serves each camera's key and its ROS copy
-    on /tf_static once, never the file's copy as well."""
+def test_the_tf_static_channel_holds_every_camera_and_plays_once(sessions, tmp_path):  # noqa: F811
+    """Two cameras' static transforms on ROS's /tf_static: one channel, each message with the static transforms of both
+    so far (the last one all of them, as tf2's static broadcaster sends them). Playback has one /tf_static publisher
+    (0.5 had a camera's key and a ROS copy, spec 9.3)."""
     a, b = sessions
     one = StaticTransformPublisher(a, "robot/cam1", [transform("base", "cam1", 0.1)])
     two = StaticTransformPublisher(a, "robot/cam2", [transform("base", "cam2", 0.2)])
     recorder = recording.Recorder(b, tmp_path, name="static_rec", split=0, look_every=0.5)
-    recorder.record(keys=["robot/*/tf_static"])
+    recorder.record(keys=["tf_static"])
     time.sleep(1.0)
     recorder.stop()
     (path,) = recorder.files
     for c in (one, two):
         c.close()
     _, messages = read(path)
-    copies = [TFMessage.deserialize(m.data) for k, m in messages if k == "tf_static"]
-    assert sorted(k for k, _ in messages if k != "tf_static") == ["robot/cam1/tf_static", "robot/cam2/tf_static"]
-    assert {t.child_frame_id for t in copies[-1].transforms} == {"cam1", "cam2"}
+    assert {k for k, _ in messages} == {"tf_static"}
+    assert {t.child_frame_id for t in TFMessage.deserialize(messages[-1][1].data).transforms} == {"cam1", "cam2"}
     player = recording.Player(a, [path])
     try:
-        assert "tf_static" not in player._publishers and set(player._publishers) == set(player._ros)
-        assert sum(p.topic == "/tf_static" for p in player._ros.values()) == 2  # one per camera's key, no third
+        assert set(player._publishers) == {"tf_static"} and player._publishers["tf_static"].topic == "/tf_static"
     finally:
         player.close()
         recorder.close()
@@ -716,3 +714,82 @@ def test_a_ros_camera_is_recorded_in_the_form_that_keeps_its_encoding():
     assert form is None and "encoding is not known" in why
     form, why = recording.ros_record_form(t, "32FC1", [c, d][:1] + ["/cam/image_raw/other"])
     assert form is None and "none of the offered forms" in why
+
+
+RECORDING_0_5 = Path(__file__).parent / "data" / "recording_0_5.mcap"  # made by tests/data/make_recording_0_5.py
+
+
+def test_a_recording_of_0_5_plays_on_the_topics_of_0_6(sessions, caplog):  # noqa: F811
+    """tests/data/recording_0_5.mcap (xblick 0.5.19's keys) played by spec 15.1: the camera's JPEG and RVL streams with
+    their camera_info (RVL on compressedDepth, info record v 5), its tf on /tf, its tf_static on /tf_static, its
+    diagnostics on /diagnostics with the camera in hardware_id, the cloud and its compressed form, detections, the
+    world's clock on its topic and its events on our key, the robot's joint states; our object with the source play.
+    The robot's command channel plays only when --keys names it (spec 15.1.2)."""
+    from xblick.camera import INFO_VERSION, query_info
+    from xblick.msg import Clock, DiagnosticArray, JointState
+
+    a, b = sessions
+    camera, world, robot = "rec05/camera", "rec05/sim", "rec05/robot"
+    color = ImageSubscriber(b, f"{camera}/color", transport="compressed", camera_info=True)
+    depth = ImageSubscriber(b, f"{camera}/depth", transport="compressed_depth")
+    got = {}
+
+    def keep(name):
+        return lambda s: got.setdefault(name, []).append(s)
+
+    typed = {"tf": ("/tf", TFMessage.TYPE), "diagnostics": ("/diagnostics", DiagnosticArray.TYPE),
+             "cloud": (f"/{camera}/points/cloud", "sensor_msgs/msg/PointCloud2"),
+             "cloud_compressed": (f"/{camera}/points/cloud/compressed", "xblick_msgs/msg/CompressedPointCloud2"),
+             "boxes": (f"/{camera}/boxer/boxes_3d", Detection3DArray.TYPE), "clock": (f"/{world}/clock", Clock.TYPE),
+             "joints": (f"/{robot}/joint_states", JointState.TYPE),
+             "command": (f"/{robot}/command/joints", JointState.TYPE),
+             "compressed": (topics.compressed(f"{camera}/color"), CompressedImage.TYPE)}
+    subs = [b.declare_subscriber(ros.address_pattern(b, topic, type_name), keep(name))
+            for name, (topic, type_name) in typed.items()]
+    subs.append(b.declare_subscriber(topics.events(ros.of(b).domain, world), keep("events")))
+    with caplog.at_level("WARNING", logger="xblick"):
+        player = recording.Player(a, [RECORDING_0_5], rate=1.0)
+    time.sleep(0.5)
+    thread = threading.Thread(target=player.run)
+    thread.start()
+    try:
+        frame = color.latest(timeout=5.0)
+        assert frame is not None and frame.encoding == "rgb8" and frame.source == "play"
+        d = depth.latest(timeout=5.0)
+        assert d is not None and d.encoding == "16UC1" and d.image[0, 0] in {800 + 5 * k for k in range(3)}
+        thread.join(timeout=20.0)
+        assert player.error is None
+        wait_until(lambda: color.camera_info is not None)
+        assert color.camera_info.width == 32
+        (record,) = query_info(b, f"{camera}/depth", timeout=2.0)
+        assert record["v"] == INFO_VERSION == 5 and "compressed_depth" in record["transports"]
+        wait_until(lambda: all(got.get(n) for n in typed if n != "command") and got.get("events"), timeout=5.0)
+        assert "command" not in got
+        assert any(f"{robot}/command/joints: a command channel, not played" in r.getMessage() for r in caplog.records)
+        tf = TFMessage.deserialize(got["tf"][0].payload.to_bytes())
+        assert tf.transforms[0].child_frame_id == "cam_moving"
+        diagnostics = DiagnosticArray.deserialize(got["diagnostics"][0].payload.to_bytes())
+        assert diagnostics.status[0].hardware_id == camera and diagnostics.status[0].name == "rec05_camera"
+        meta = ros.frame_meta(ros.decode_attachment(got["compressed"][0].attachment.to_bytes()))
+        assert meta["source"] == "play" and meta["v"] == 1
+        assert json.loads(got["events"][0].payload.to_bytes())["event"] == "step"
+        statics = []
+        static = StaticTransformSubscriber(b, "", statics.append)
+        wait_until(lambda: {"cam", "cam_optical"} <= {t.child_frame_id for m in statics for t in m.transforms})
+        static.close()
+    finally:
+        thread.join()
+        player.close()
+    # with --keys naming the command, it plays
+    player = recording.Player(a, [RECORDING_0_5], rate=1.0, keys=[f"{robot}/command/*"])
+    time.sleep(0.5)
+    try:
+        player.run()
+        wait_until(lambda: got.get("command"), timeout=5.0)
+        assert JointState.deserialize(got["command"][-1].payload.to_bytes()).name == ["j1"]
+    finally:
+        player.close()
+        for s in subs:
+            s.undeclare()
+        for c in (color, depth):
+            c.close()

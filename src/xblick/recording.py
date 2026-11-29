@@ -1,30 +1,28 @@
-"""Recordings of Durchblick's topics as MCAP files, and playing them back: ``xblick record``, ``xblick play``.
+"""Recordings of xblick's topics as MCAP files, and playing them back: ``xblick record``, ``xblick play``.
 
-MCAP (mcap.dev) is rosbag2's default storage: a recording opens in ``ros2 bag``, Foxglove and every MCAP reader. Each
-Zenoh sample is written as it came, CDR with its ROS type's definition as the channel's schema (``ros2msg``,
-msgdefs.py); JSON (bodies) as JSON; anything else unchanged under its Zenoh encoding. The topic is ``/<key>``; each
-channel's metadata keeps the Zenoh key and encoding and, for streams and detections, the publisher's info record, so
-that ``play`` serves them as their publishers did.
+MCAP (mcap.dev) is rosbag2's default storage: a recording opens in ``ros2 bag``, Foxglove and every MCAP reader. A
+recording of 0.6 (docs/project/one-wire-format-spec.md, section 15.1 rule 4) names each typed channel by its ROS topic,
+with its type's definition as the schema (``ros2msg``, msgdefs.py) and its ``topic_type_hash``, as ``ros2 bag record``
+writes it, and no Zenoh key; a key of ours (JSON, such as a world's events or bodies) keeps its Zenoh key and encoding
+in the channel's metadata. Streams and detections also keep their publisher's info record, so that ``play`` serves them
+as their publishers did.
 
 **What is recorded.** What ``xblick rerun`` finds (``find_streams``, looked for again every few seconds): every
-image stream's compressed form (``image_raw/compressed``, JPEG or lossless PNG) and ``camera_info``; label images the
-same; detections; point clouds (``cloud``) only with ``points``: they are large and come again from depth and colour.
-Streams without a compressed form (float disparity, feature maps) are left out. And, by key pattern below each
-namespace: a robot's ``joint_states``, ``tf``, ``odom`` and ``wrench/*``, each camera's ``tf``, ``tf_static`` (also
-asked for at the start of each file, as it is published once), ``imu``, ``diagnostics`` and bodies, and a node's
-``tf`` and ``odom`` (``<camera>/<node>/...``, e.g. cuVSLAM's). The recorder reads what goes over the network, never
-shared memory, so it runs on any PC that reaches the robot's routers. Each camera's ``tf_static`` is also copied onto
-ROS's global ``/tf_static`` (all cameras' static transforms so far in each message, transient local), so that ``ros2
-bag play`` feeds tf2 from a recording; ``play`` leaves that copy out (``ROS_COPY``).
-
-In a session in ROS 2 it also records the cameras that exist only as ROS topics (ros.camera_streams, below
-``prefix``; never the ROS copies of our programs' streams), under their ROS topic names as they are, each channel as
-``ros2 bag record`` writes it (CDR with its ros2msg schema, no ``zenoh_key``): of an image topic ``T`` the one of
-image_transport's ``T/compressedDepth``, ``T/compressed`` and ``T`` that keeps its encoding (``ros_record_form``), and
-its ``camera_info`` beside it (ROS's convention); with ``points`` its PointCloud2 topics. ``play`` plays them as a rosbag2's channels (below).
+image stream's compressed form (``image_raw/compressed``, JPEG or lossless PNG, or ``image_raw/compressedDepth`` for
+RVL) and ``camera_info``; label images the same; detections; point clouds (``cloud``) only with ``points``: they are
+large and come again from depth and colour. Streams without a compressed form (float disparity, feature maps) are left
+out. And, by topic below each namespace: a robot's ``joint_states``, ``odom``, ``wrench/*`` and commands, each camera's
+``imu`` and bodies, a node's ``tf`` and ``odom`` (``<camera>/<node>/...``, e.g. cuVSLAM's), and ROS's global ``/tf``,
+``/tf_static`` and ``/diagnostics``. ``/tf_static`` is one channel: each message holds every static transform of the
+file so far, offered transient local, as tf2's static broadcaster sends them (``ros2 bag play`` then feeds a late tf2
+listener); it is also asked for at the start of each file, as it is published once. The recorder reads what goes over
+the network, never shared memory, so it runs on any PC that reaches the robot's routers. Cameras of stock ROS nodes
+(ros.camera_streams, below ``prefix``) are recorded under their topics as they are: of an image topic ``T`` the one
+of image_transport's ``T/compressedDepth``, ``T/compressed`` and ``T`` that keeps its encoding (``ros_record_form``),
+and its ``camera_info`` beside it (ROS's convention); with ``points`` its PointCloud2 topics.
 
 **One node records and plays** (``Recorder``; ``xblick record`` starts it recording, ``xblick play`` playing,
-both take every command later). On ``xblick/<name>/control`` (plain text or JSON ``{"command": ...}``) it takes
+both take every command later). On our key ``xblick/<domain>/<name>/control`` (plain text or JSON ``{"command": ...}``) it takes
 
 * ``record``: a new file ``<dir>/<name>_<UTC time>.mcap``, and after ``split`` seconds the next one; refused while it
   plays (it would record its own playback);
@@ -35,7 +33,7 @@ both take every command later). On ``xblick/<name>/control`` (plain text or JSON
 * ``step`` (a playback in lockstep, below) with ``frames``, ``until_ns`` or ``key``.
 
 It publishes its state (JSON: ``state`` idle, starting (record: until ready), recording, playing or paused, with the
-file's or the playback's numbers) on ``xblick/<name>/status`` every second and answers a query there; a refused
+file's or the playback's numbers) on ``xblick/<domain>/<name>/status`` every second and answers a query there; a refused
 command's reason is its ``refused``.
 While it does not record it subscribes to nothing (the publishers encode nothing for it). The control key is a
 queryable too: a command sent as a query (``request``) is answered once it took effect, with its result (JSON
@@ -62,15 +60,18 @@ drops when behind, never blocking for them nor checking them: ready lists them a
 received and dropped samples. The defaults never block: nothing is held up by a recording unless it asked for it. ``Recording`` runs it in-process on a private
 session.
 
-**Playback.** ``Player`` publishes a recording's samples on their keys (below ``prefix``, by default none: as the
-robot would), at the recorded pace, with the recorded stamps: a node reading them cannot tell them from the robot's.
+**Playback.** ``Player`` publishes a recording's samples on their topics and keys (below ``prefix``, by default
+none: as the robot would; ROS's global ``/tf``, ``/tf_static`` and ``/diagnostics`` take no prefix), at the recorded
+pace, with the recorded stamps and the source ``play``: a node reading them cannot tell them from the robot's. A
+recording of 0.5 (its channels name 0.5's Zenoh keys) is mapped to the topics of 0.6 (spec 15.1). A command channel
+plays only when ``keys`` names it (``Player._wanted``, spec 15.1.2).
 Looped, each pass moves every stamp (headers, transforms, a JSON sample's ``stamp_ns``; not ``tf_static``) on by the
 recording's length and one period of its slowest channel, so that time goes on as a camera's does: nodes that take
 only newer frames go on as well.
 Each image stream goes out through a ``CameraPublisher`` as a camera's does: the recorded JPEG or PNG as it is to
 compressed subscribers, decoded once into the shared-memory ring (and with ``cuda_device`` into a CUDA ring) for the
-nodes on this PC, and raw; with its recorded ``camera_info``. It answers ``<base>/info`` for streams and detections,
-and ``tf_static`` queries. ``pace``: ``wall`` (the default: the recorded pace, times ``rate``), or in lockstep:
+nodes on this PC, and raw; with its recorded ``camera_info``. It answers ``<base>/info`` for streams and detections, and
+``/tf_static`` from its publisher's cache. ``pace``: ``wall`` (the default: the recorded pace, times ``rate``), or in lockstep:
 ``step`` (a frame, the messages of one log time, only when told: :meth:`Player.step`, the command ``step``) or
 ``clock`` (up to the time of each rosgraph_msgs/Clock sample on the key ``clock``, e.g. a policy's clock); in lockstep
 every key blocks instead of dropping, so that a reader gets every frame.
@@ -431,6 +432,8 @@ def channel_key(channel, schema) -> tuple[str | None, str | None]:
         return None, None
     key, encoding = channel.metadata.get("zenoh_key"), channel.metadata.get("zenoh_encoding")
     if key is not None and encoding is not None:
+        if encoding.startswith(CDR) and "@" in encoding:  # 0.5's types of ours, <type>@<version> (spec 15.1)
+            encoding = encoding.partition("@")[0]
         return key_of(channel), encoding
     if key is None and channel.message_encoding == "cdr" and schema is not None and schema.encoding == "ros2msg":
         try:
@@ -2059,7 +2062,7 @@ class Player(Paced):
                 encoding, (_, codec) = record["encoding"], parse_format(frame.format)
             self._cameras[base] = CameraPublisher(
                 self.session, self._out(base), encoding=encoding, frame_id=frame.header.frame_id,
-                camera_info=camera_info, source=record.get("source", ""), codec=codec, cuda_device=self.cuda_device,
+                camera_info=camera_info, source="play", codec=codec, cuda_device=self.cuda_device,
                 labels=bool(record.get("labels")), blocking=self.pace != "wall")
         for key in [k for k in self._encodings if k.endswith("/" + topics.CAMERA_INFO)]:
             if key[: -len(topics.CAMERA_INFO) - 1] not in self._cameras:  # camera_info of a stream not played
