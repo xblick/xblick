@@ -35,10 +35,11 @@ longer than T gets nothing ("not sent"); before 0.5.2 the command went out. This
 
 Node and deadline: when the read's answer names its session and its clock (``session.answer_attachment``), the
 command names that node and carries a deadline, the time the caller stops waiting. Only a manager or controller
-whose own code checks them (``session.CommandQuery``, C++ ``xblick::CommandQuery``) refuses a command meant for
-another node or one past its deadline; no manager or torque-step server in this repository does, they belong to the
-robot's software. Any other receiver executes the command as before: when it gets it, also after the caller gave up
-(NoAnswer). The caller cannot tell which before it has an answer (``ControllerManager.last_checked`` afterwards).
+whose own code checks them (``session.CommandQuery``, C++ ``xblick::CommandQuery``, both with ``command=True``)
+refuses a command meant for another node or one past its deadline, and a request without our command object (a
+stock ROS client such as ``ros2 control switch_controllers`` or ``ros2 service call``, spec 9.9.3); no manager or
+torque-step server in this repository does, they belong to the robot's software. Any other receiver executes the
+command as before: when it gets it, also after the caller gave up (NoAnswer). The caller cannot tell which before it has an answer (``ControllerManager.last_checked`` afterwards).
 Check the robot's state before acting on a NoAnswer.
 """
 

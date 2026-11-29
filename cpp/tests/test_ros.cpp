@@ -249,7 +249,16 @@ namespace
         auto queryable = session.declare_queryable(
             zenoh::KeyExpr(key),
             [&](const zenoh::Query& query) {
-                ++asked;
+                // our object alone on a key of ours (ros_head false): read and checked, not taken as invalid
+                xblick::CommandQuery received(query, session.get_zid().to_string(), key, true, false);
+                try
+                {
+                    received.check_deadline();
+                    ++asked;
+                }
+                catch (const xblick::CommandRefused&)
+                {
+                }
                 query.reply(zenoh::KeyExpr(key), zenoh::Bytes(std::string("{\"v\":1,\"ok\":true}")));
             },
             zenoh::closures::none, std::move(options));
@@ -266,6 +275,58 @@ namespace
         }
         check(asked.load() == 1 and answers.size() == 1 and answers.front().is_ok(),
               "the queryable that is not complete got the command and answered");
+    }
+
+    // A command service (CommandQuery with command = true) refuses a request without our command object: ROS's 33
+    // bytes only (a stock client, ros2 service call) and no attachment at all (spec 9.9.3); C++ executed both.
+    void command_service_refuses_plain_requests()
+    {
+        zenoh::Session session = xblick::open_session({.ros = ros::Options{.domain = kDomain, .node = "plain_cmd"}});
+        const std::string zid = session.get_zid().to_string();
+        const std::string type = "xblick_msgs/srv/TorqueStep";
+        const std::string key = ros::data_key(kDomain, "/plain_cmd/torque_step", type, ros::hash_of(type));
+        std::atomic<int> executed{0};
+        zenoh::Session::QueryableOptions qoptions;
+        qoptions.complete = true;
+        auto queryable = session.declare_queryable(
+            zenoh::KeyExpr(key),
+            [&](const zenoh::Query& query) {
+                try
+                {
+                    xblick::CommandQuery received(query, zid, "/plain_cmd/torque_step", true);
+                    received.check_deadline();
+                    ++executed;
+                    query.reply(zenoh::KeyExpr(key), zenoh::Bytes(std::string("done")));
+                }
+                catch (const xblick::CommandRefused& refused)
+                {
+                    xblick::refuse(query, refused);
+                }
+            },
+            zenoh::closures::none, std::move(qoptions));
+        for (const bool with_head : {true, false})
+        {
+            auto answers = std::make_shared<Answers<std::string>>();
+            zenoh::Session::GetOptions options;
+            options.target = Z_QUERY_TARGET_ALL_COMPLETE;
+            options.consolidation = zenoh::QueryConsolidation(Z_CONSOLIDATION_MODE_NONE);
+            if (with_head)
+            {
+                options.attachment = zenoh::Bytes(ros::encode_attachment(1, 0, ros::Gid{}));
+            }
+            options.payload = zenoh::Bytes(std::string("x"));
+            options.timeout_ms = 2000;
+            session.get(
+                zenoh::KeyExpr(key), "",
+                [answers](const zenoh::Reply& reply) {
+                    answers->add(reply.is_ok() ? std::string("ok") : reply.get_err().get_encoding().as_string());
+                },
+                [answers] { answers->end(); }, std::move(options));
+            const auto got = answers->wait("a plain torque_step");
+            check(got.size() == 1 and got.front() == std::string("text/plain;") + std::string(xblick::protocol::kInvalidCommand),
+                  std::string("a plain request is refused as invalid ") + (with_head ? "(33 bytes)" : "(none)"));
+        }
+        check(executed.load() == 0, "a plain request to a command service is not executed");
     }
 
     // The publisher and reader rules of 0.6 on one session: addresses, one sequence number per message, the
@@ -740,6 +801,7 @@ int main()
     live();
     graph_history();
     command_on_our_key();
+    command_service_refuses_plain_requests();
 
     std::printf(failures ? "%d failure(s)\n" : "ros: ok\n", failures);
     return failures ? 1 : 0;

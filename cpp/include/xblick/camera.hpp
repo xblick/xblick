@@ -259,10 +259,16 @@ namespace xblick
     // check_node() on receipt, before anything else (an unreadable attachment, or a command meant for another node),
     // and check_deadline() as late as possible before the command takes effect; reply with answer_attachment(zid,
     // checked()); send a refusal with refuse(). Python's session.CommandQuery.
+    // `command`: a command service of a robot (torque_step, the controller manager's services): a request without our
+    // command object (ROS's 33 bytes only, as a stock client sends it, or no attachment) is refused as
+    // kInvalidCommand with one line, unless ros::accepts_plain_command() (spec 9.9.3, issue #52). `ros_head`: the
+    // query is a ROS service's, our object after ROS's 33 bytes (spec 5.2); false on a key of ours, where the
+    // attachment is our object alone.
     class CommandQuery
     {
     public:
-        CommandQuery(const zenoh::Query& query, std::string zid, std::string what);
+        CommandQuery(const zenoh::Query& query, std::string zid, std::string what, bool command = false,
+                     bool ros_head = true);
         // CommandRefused (kInvalidCommand, kNotTarget) when it must not be executed by this node
         void check_node();
         // CommandRefused (kExpired, kInvalidCommand for a deadline more than 24 h ahead) when the deadline has passed

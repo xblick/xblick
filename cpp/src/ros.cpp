@@ -336,8 +336,13 @@ namespace xblick::ros
     bool refuses_without_tail(const std::string& topic)
     {
         // the rule of 0.6: a command sample of a stock ROS node (no object of ours after the 33 bytes) is refused; an
-        // option to accept such commands is GitHub issue #52 of xblick/xblick. This is the one place to change.
-        return commanding(topic);
+        // option to accept such commands is GitHub issue #52 of xblick/xblick (accepts_plain_command).
+        return commanding(topic) and not accepts_plain_command();
+    }
+
+    bool accepts_plain_command()
+    {
+        return false;  // the one place of this rule, as Python's ros.accepts_plain_command
     }
 
     // ---------------------------------------------------------------------------------------------- attachment

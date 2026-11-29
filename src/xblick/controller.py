@@ -137,9 +137,12 @@ class CommandPublisher:
 class CommandSubscriber:
     """Calls ``callback(command)`` once per command of ``<robot>/controller/<controller>/command``, in arrival order, in
     a thread of its own (not Zenoh's: a callback may take its time). A command whose stamp is not newer than the last
-    one taken is refused as stale, one whose stamp is a wall-clock time (after 2001) more than ``max_age`` s
-    off this PC's clock as too old or from the future (the clocks of client and controller disagree), one with poses
-    without a frame, a joint or frame twice or an unreadable one as malformed: ``on_refused(reason)`` is called (in the same thread) and :attr:`refused` counts them. :meth:`check` raises an
+    one taken from its publisher (by gid) is refused as stale, one whose stamp is a wall-clock time (after 2001) more
+    than ``max_age`` s off this PC's clock as too old or from the future (the clocks of client and controller
+    disagree), checked when it arrives and again right before its callback, one with poses without a frame, a joint
+    or frame twice or an unreadable one as malformed: ``on_refused(reason)`` is called (in the same thread) and
+    :attr:`refused` counts them. A sample of another type hash stops the reader for good (spec 12.8): every later
+    command is lost, ``on_refused`` gets the stop once, and :meth:`check` raises it. :meth:`check` also raises an
     error of the callbacks."""
 
     def __init__(self, session: zenoh.Session, robot: str, controller: str, callback: Callable[[Command], None],
@@ -150,21 +153,36 @@ class CommandSubscriber:
         self.refused = 0
         self._lock = threading.Condition()
         self._queue: list = []  # commands, or refusal reasons (str), in arrival order
-        self._last_ns = -1
+        self._last_ns: dict[bytes, int] = {}  # publisher gid -> the stamp of its last command taken
         self._closed = False
         self._error: BaseException | None = None
         # a command topic: strict on the type hash, and a command without our part of the attachment is refused
         # (ros.RosSubscriber, spec 9.9)
         self._subscriber = ros.of(session).node.subscriber(topics.controller_command(robot, controller),
                                                            RobotState.TYPE, self._on_sample,
-                                                           on_refused=self._refuse)
+                                                           on_refused=self._refuse, on_stopped=self._stopped)
         self._thread = threading.Thread(target=self._run, name="xblick-commands", daemon=True)
         self._thread.start()
         close_at_exit(self, f"the command subscriber of {robot}/{controller}")  # its thread runs the callback
 
     def check(self):
+        """Raises what stopped the command reader (a sample of another type hash) or an error of the callbacks."""
+        self._subscriber.check()
         if self._error is not None:
             raise self._error
+
+    def _stopped(self, error: BaseException):
+        self._refuse(f"no more commands are taken, the reader stopped: {error}")
+
+    def _age(self, command: Command) -> str | None:
+        """Why a command is too old or from the future, None when it is not (or not on the wall clock)."""
+        if command.stamp_ns <= WALL_CLOCK_NS:
+            return None
+        off = (time.time_ns() - command.stamp_ns) * 1e-9
+        if abs(off) <= self.max_age:
+            return None
+        return (f"command: stamped {off:+.3f} s from now (more than {self.max_age} s: too old, or the clocks of "
+                "client and controller disagree)")
 
     def _refuse(self, reason: str):
         with self._lock:
@@ -180,16 +198,15 @@ class CommandSubscriber:
         except ValueError as error:
             item = f"command: {error}"
         with self._lock:
-            if isinstance(item, Command) and item.stamp_ns > WALL_CLOCK_NS:
-                off = (time.time_ns() - item.stamp_ns) * 1e-9
-                if abs(off) > self.max_age:
-                    item = (f"command: stamped {off:+.3f} s from now (more than {self.max_age} s: too old, or the "
-                            "clocks of client and controller disagree)")
             if isinstance(item, Command):
-                if item.stamp_ns <= self._last_ns:
-                    item = f"command: stamp {item.stamp_ns} is not newer than the last one taken, {self._last_ns}"
+                item = self._age(item) or item
+            if isinstance(item, Command):
+                last = self._last_ns.get(sample.gid, -1)
+                if item.stamp_ns <= last:
+                    item = (f"command: stamp {item.stamp_ns} is not newer than the last one taken from its publisher "
+                            f"({sample.gid.hex()[:8]}), {last}")
                 else:
-                    self._last_ns = item.stamp_ns
+                    self._last_ns[sample.gid] = item.stamp_ns
             self._queue.append(item)
             self._lock.notify_all()
 
@@ -203,6 +220,8 @@ class CommandSubscriber:
                 ready, self._queue = self._queue, []
             for item in ready:
                 try:
+                    if isinstance(item, Command):  # it may have waited behind a slow callback
+                        item = self._age(item) or item
                     if isinstance(item, str):
                         self.refused += 1
                         if self._on_refused is not None:

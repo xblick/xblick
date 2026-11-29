@@ -717,6 +717,10 @@ def answer_attachment(zid: str, checked=()) -> str:
                        "checked": list(checked)}, separators=(",", ":"))
 
 
+PLAIN_COMMAND = (f"it carries no {COMMAND_FIELD} object (node and deadline): a command service takes commands "
+                 "from xblick's API only")
+
+
 class CommandRefused(Exception):
     """A receiver's refusal of a command before its effect (``CommandQuery``): ``schema`` names the case (EXPIRED,
     NOT_TARGET, INVALID_COMMAND), the text is the error reply's. Deliberately no RuntimeError or ValueError, which
@@ -734,9 +738,14 @@ class CommandQuery:
     answers the query with an error reply on any exception. Call ``check_node()`` on receipt, before anything else,
     and ``check_deadline()`` as late as possible before the command takes effect; reply with
     ``answer_attachment(zid, checked)``; a refusal goes back with ``refuse``. ``checked``: what was checked
-    (``CHECKS``), empty before ``check_deadline`` or without a target."""
+    (``CHECKS``), empty before ``check_deadline`` or without a target.
 
-    def __init__(self, query: zenoh.Query, zid: str, what: str, ros_head: bool = False):
+    ``command``: a command service of a robot (``torque_step``, the controller manager's services, a node's own
+    command services): a request without our command object (ROS's 33 bytes only, a stock client such as ``ros2
+    service call``, or no attachment at all) is refused as INVALID_COMMAND with one line, unless
+    ``ros.accepts_plain_command()`` (spec 9.9.3, issue #52)."""
+
+    def __init__(self, query: zenoh.Query, zid: str, what: str, ros_head: bool = False, command: bool = False):
         self.what, self.zid = what, zid
         self.checked: list[str] = []
         try:
@@ -745,6 +754,12 @@ class CommandQuery:
             self.kind, self.problem, self.fields = "invalid", f"its attachment cannot be read: {error}", {}
             return
         self.kind, self.problem, self.fields = _parse_attachment(attachment, ros_head)
+        if command and self.kind == "none":
+            from . import ros
+            if not ros.accepts_plain_command():
+                self.kind, self.problem = "invalid", PLAIN_COMMAND
+                log.error(f"{what}: a request without xblick's command object (a stock ROS client?) is refused: "
+                          "commands come from xblick's API (docs/integrations/ros2.md#commands)")
 
     @property
     def node(self) -> str | None:

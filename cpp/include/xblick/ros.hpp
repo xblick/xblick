@@ -131,6 +131,10 @@ namespace xblick::ros
     // topics with a message type are ROS topics, their readers always strict on the type hash, and such a sample is
     // refused. The one place that decides it; an option to accept such commands is GitHub issue #52 of xblick/xblick.
     bool refuses_without_tail(const std::string& topic);
+    // Whether a command (a sample of a command topic, a request of a command service) without our part of the
+    // attachment is taken: false in 0.6 (spec 9.9.3); an option is GitHub issue #52. Python's
+    // ros.accepts_plain_command.
+    bool accepts_plain_command();
     // Our own key (spec section 11) of `rest` on a domain: xblick/<domain>/<rest> (protocol::kOwn), every leading and
     // trailing '/' of `rest` removed (Python's topics.own).
     std::string own_key(int domain, std::string_view rest);

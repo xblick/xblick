@@ -1340,13 +1340,19 @@ namespace xblick
     {
         // The command object in an attachment: the rest after ROS's 33 bytes (rule 5.2). An attachment that is no
         // ROS attachment but names the command field cannot be read (invalid); any other is none.
-        CommandAttachment attachment_of(const std::optional<std::reference_wrapper<const zenoh::Bytes>>& a)
+        CommandAttachment attachment_of(const std::optional<std::reference_wrapper<const zenoh::Bytes>>& a,
+                                        bool ros_head = true)
         {
             if (not a)
             {
                 return CommandAttachment{};
             }
             const std::vector<std::uint8_t> bytes = a->get().as_vector();
+            if (not ros_head)  // a key of ours: the attachment is our object alone
+            {
+                return parse_command_attachment(
+                    std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+            }
             try
             {
                 return parse_command_attachment(ros::decode_attachment(bytes).tail);
@@ -1499,17 +1505,28 @@ namespace xblick
                             {"checked", checked}});
     }
 
-    CommandQuery::CommandQuery(const zenoh::Query& query, std::string zid, std::string what)
+    CommandQuery::CommandQuery(const zenoh::Query& query, std::string zid, std::string what, bool command,
+                               bool ros_head)
         : zid_(std::move(zid)), what_(std::move(what))
     {
         try
         {
-            attachment_ = attachment_of(query.get_attachment());
+            attachment_ = attachment_of(query.get_attachment(), ros_head);
         }
         catch (const std::exception& e)  // no input may end a receiver: refused as unreadable
         {
             attachment_.kind = CommandAttachment::Kind::invalid;
             attachment_.problem = std::string("its attachment cannot be read: ") + e.what();
+        }
+        if (command and attachment_.kind == CommandAttachment::Kind::none and not ros::accepts_plain_command())
+        {
+            attachment_.kind = CommandAttachment::Kind::invalid;
+            attachment_.problem = std::string("it carries no ") + std::string(p::kCommandField) +
+                                  " object (node and deadline): a command service takes commands from xblick's "
+                                  "API only";
+            std::fprintf(stderr, "xblick: %s: a request without xblick's command object (a stock ROS client?) is "
+                                 "refused: commands come from xblick's API (docs/integrations/ros2.md#commands)\n",
+                         what_.c_str());
         }
     }
 

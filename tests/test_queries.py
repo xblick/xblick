@@ -1507,7 +1507,7 @@ class StandInRobot:
     def _command(self, key, payload):
         def work(query):
             try:
-                received = zs.CommandQuery(query, self.zid, key, ros_head=True)
+                received = zs.CommandQuery(query, self.zid, key, ros_head=True, command=True)
                 received.check_node()
                 if self.hold is not None:
                     self.hold.wait(10.0)
@@ -1562,6 +1562,28 @@ def test_a_stand_in_robot_checks_its_commands(network):
     finally:
         robot.close()
         second.close()
+
+
+@pytest.mark.parametrize("attachment", ["ros only", "none"])
+def test_a_command_service_refuses_a_request_without_our_object(network, attachment):
+    """A stock client's request (ROS's 33 bytes only, as ``ros2 service call`` sends it) and one without any
+    attachment reach a command service (CommandQuery with command=True) and are refused as invalid with an error
+    reply; nothing is executed (spec 9.9.3)."""
+    robot = StandInRobot(network.server)
+    try:
+        with network.new_node() as s:
+            key = "robot/controller/arms/torque_step"
+            knows_all(s, f"{M}/list_controllers", 1)
+            tail = ros.encode_attachment(1, time.time_ns(), bytes(16)) if attachment == "ros only" else None
+            replies = zs.replies(s, service_key(key), 2.0, payload=b"x", attachment=tail,
+                                 target=zenoh.QueryTarget.ALL_COMPLETE)
+            assert len(replies) == 1 and replies[0].err is not None, replies
+            why = "carries no xblick_command object" if attachment == "ros only" else "is no ROS attachment"
+            assert why in replies[0].err.payload.to_string(), replies[0].err.payload.to_string()
+            assert str(replies[0].err.encoding) == f"text/plain;{zs.INVALID_COMMAND}"
+        assert robot.executed == [] and robot.refused == [zs.INVALID_COMMAND]
+    finally:
+        robot.close()
 
 
 def test_the_declarations_thread_ends_before_its_queryable_goes(network):

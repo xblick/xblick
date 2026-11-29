@@ -85,31 +85,37 @@ def test_stale_and_frameless_commands_are_refused(sessions):
     time.sleep(0.3)
     first = CommandPublisher(a, "robot", "arms", ROOT)
     second = CommandPublisher(a, "robot", "arms", ROOT)  # a second client of the same controller
+    from xblick.controller import command_message
     first.send({"left_tcp": POSE}, stamp_ns=5_000)
     wait_until(lambda: len(got) == 1)
-    second.send({"left_tcp": POSE}, stamp_ns=4_000)  # older than what the controller took: stale
-    wait_until(lambda: refusals)
-    assert "not newer" in refusals[0] and reader.refused == 1 and len(got) == 1
+    # the same publisher's command again, and an older one of it (sent past CommandPublisher's own check): stale
+    for stamp in (5_000, 4_000):
+        first._publisher.put(bytes(command_message(Command(stamp, ROOT, {"left_tcp": POSE}, {})).serialize()))
+    wait_until(lambda: len(refusals) == 2)
+    assert all("not newer" in r for r in refusals) and reader.refused == 2 and len(got) == 1
+    # the stamps count per publisher: a second client's own older stamp is taken, it does not block or get blocked
+    second.send({"left_tcp": POSE}, stamp_ns=4_000)
+    wait_until(lambda: len(got) == 2)
+    assert got[1].stamp_ns == 4_000
     with pytest.raises(ValueError, match="not newer"):
         first.send(stamp_ns=5_000)  # the publisher refuses its own non-increasing stamps
     frameless = CommandPublisher(a, "robot", "arms", "")
     frameless.send({"left_tcp": POSE}, stamp_ns=6_000)
-    wait_until(lambda: len(refusals) == 2)
-    assert "frame" in refusals[1] and len(got) == 1
+    wait_until(lambda: len(refusals) == 3)
+    assert "frame" in refusals[2] and len(got) == 2
     first.send(joints={"left_shoulder_1": 0.2}, stamp_ns=7_000)  # refusals do not block what follows
-    wait_until(lambda: len(got) == 2)
+    wait_until(lambda: len(got) == 3)
 
     # a wall-clock stamp too old (a backlog) or from the future (the clocks disagree): refused
     clock = CommandPublisher(a, "robot", "arms", ROOT)
     clock.send(joints={"left_shoulder_1": 0.2}, stamp_ns=time.time_ns() - 2_000_000_000)
-    wait_until(lambda: len(refusals) == 3)
-    assert "from now" in refusals[2] and len(got) == 2
-    clock.send(joints={"left_shoulder_1": 0.2}, stamp_ns=time.time_ns() + 60_000_000_000)
     wait_until(lambda: len(refusals) == 4)
-    assert "from now" in refusals[3] and len(got) == 2
+    assert "from now" in refusals[3] and len(got) == 3
+    clock.send(joints={"left_shoulder_1": 0.2}, stamp_ns=time.time_ns() + 60_000_000_000)
+    wait_until(lambda: len(refusals) == 5)
+    assert "from now" in refusals[4] and len(got) == 3
     clock.close()
     # a joint or a frame twice: refused (as the bridge does), not the last one taken
-    from xblick.controller import command_message
     message = command_message(Command(8_000, ROOT, {"left_tcp": POSE}, {"left_shoulder_1": 0.1}))
     message.joint_state.name.append("left_shoulder_1")
     message.joint_state.position = np.array([0.1, 0.2])
@@ -119,6 +125,79 @@ def test_stale_and_frameless_commands_are_refused(sessions):
     reader.close()
     for p in (first, second, frameless):
         p.close()
+
+
+def put_command(session, robot, controller, payload: bytes, type_hash: str, gid: bytes = bytes(16)):
+    """A command sample put by hand on the controller's topic, with ROS's 33 bytes and our object."""
+    from xblick import ros
+    from xblick.msg import RobotState
+    key = ros.data_key(session.ros.domain, topics.controller_command(robot, controller), RobotState.TYPE, type_hash)
+    ros._raw(session).put(key, payload, attachment=ros.encode_attachment(1, time.time_ns(), gid, {"v": 1}))
+
+
+def test_a_command_of_another_type_hash_stops_the_reader_and_says_so(sessions):
+    """One sample of another type hash stops the command reader for good (spec 12.8); the controller hears of it:
+    on_refused gets the stop once and check() raises it. Before, check() raised nothing and later commands were lost
+    without a word."""
+    from xblick.camera import ProtocolError
+    a, b = sessions
+    got, refusals = [], []
+    reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
+    time.sleep(0.3)
+    put_command(a, "robot", "arms", b"\x00\x01\x00\x00", "RIHS01_" + "0" * 64)
+    wait_until(lambda: refusals)
+    assert "the reader stopped" in refusals[0] and "another type" in refusals[0], refusals
+    with pytest.raises(ProtocolError, match="another type"):
+        reader.check()
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    commands.send(joints={"left_shoulder_1": 0.1})
+    time.sleep(0.5)
+    assert got == [] and len(refusals) == 1
+    commands.close()
+    reader.close()
+
+
+def test_a_command_stamp_ahead_from_another_publisher_does_not_block(sessions):
+    """The last stamp is kept per publisher (gid): a sample stamped ahead of time by another publisher does not make
+    the real client's commands stale."""
+    from xblick.controller import command_message
+    a, b = sessions
+    got, refusals = [], []
+    reader = CommandSubscriber(b, "robot", "arms", got.append, on_refused=refusals.append)
+    time.sleep(0.3)
+    from xblick import ros
+    from xblick.msg import RobotState
+    ahead = bytes(command_message(Command(time.time_ns() + 200_000_000, ROOT, {}, {"j": 0.0})).serialize())
+    put_command(a, "robot", "arms", ahead, ros.hash_of(RobotState.TYPE), gid=bytes(range(16)))
+    wait_until(lambda: len(got) == 1)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    commands.send(joints={"j": 0.1})
+    wait_until(lambda: len(got) == 2)
+    assert refusals == []
+    reader.check()
+    commands.close()
+    reader.close()
+
+
+def test_a_command_that_waited_behind_a_slow_callback_is_refused_as_too_old(sessions):
+    """The age is checked again right before the callback: a backlog behind a slow callback does not run late."""
+    a, b = sessions
+    got, refusals = [], []
+
+    def slow(command):
+        got.append(command)
+        time.sleep(0.4)
+
+    reader = CommandSubscriber(b, "robot", "arms", slow, on_refused=refusals.append, max_age=0.2)
+    time.sleep(0.3)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    for k in range(3):
+        commands.send(joints={"j": 0.1 * k})
+    wait_until(lambda: len(got) + len(refusals) == 3)
+    assert len(got) == 1 and len(refusals) == 2 and all("from now" in r for r in refusals), refusals
+    reader.check()
+    commands.close()
+    reader.close()
 
 
 def fields_and_arms():
