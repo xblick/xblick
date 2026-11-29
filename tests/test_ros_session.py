@@ -187,8 +187,9 @@ def test_with_ros_our_keys_and_rmw_zenohs_side_by_side():
         image = ros.data_key(DOMAIN, "/rostest/cam/color/image_raw", "sensor_msgs/msg/Image",
                              ros.hash_of("sensor_msgs/msg/Image"))
         assert image not in net.keys  # a publisher of ours never puts on K
-        for key in (ros.cpu_group_key(image), ros.data_key(DOMAIN, "/rostest/cam/color/camera_info", "sensor_msgs/msg/CameraInfo",
-                                        ros.hash_of("sensor_msgs/msg/CameraInfo")),
+        for key in (ros.cpu_group_key(image),
+                    ros.data_key(DOMAIN, "/rostest/cam/color/camera_info", "sensor_msgs/msg/CameraInfo",
+                                 ros.hash_of("sensor_msgs/msg/CameraInfo")),
                     ros.data_key(DOMAIN, "/rostest/cam/boxer/boxes", "vision_msgs/msg/Detection2DArray",
                                  ros.hash_of("vision_msgs/msg/Detection2DArray")),
                     ros.data_key(DOMAIN, "/tf", "tf2_msgs/msg/TFMessage", ros.hash_of("tf2_msgs/msg/TFMessage"))):
