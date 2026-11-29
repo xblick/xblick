@@ -1234,7 +1234,7 @@ class Ros:
         self._parameters_taken = False         # the node serves a Parameters' services
         self._own_gids: set[bytes] = set()     # every gid an entity of this session had: its own samples
         self._static_mine: dict[str, tuple] = {}    # child -> _static_of, sent by this program on /tf_static
-        self._static_others: dict[str, tuple] = {}  # child -> _static_of, sent by other programs
+        self._static_others: dict[str, tuple] = {}  # child -> (_static_of, the sender's gid), of other programs
         self._static_said: set[str] = set()
         self._static_reader: RosSubscriber | None = None
         self._duplicates = None
@@ -1392,21 +1392,38 @@ class Ros:
             if sample.gid in self._own_gids:
                 return
         for t in TFMessage.deserialize(payload).transforms:
-            theirs = _static_of(t)
+            theirs = (_static_of(t), sample.gid)
             with self._lock:
                 self._static_others[t.child_frame_id] = theirs
                 mine = self._static_mine.get(t.child_frame_id)
             if mine is not None:
                 self._say_static(t.child_frame_id, mine, theirs)
 
+    def _sender(self, gid_: bytes) -> str:
+        """The node of the /tf_static publisher of another program with the gid ``gid_``, from the publishers' tokens
+        (asked when a clash is said, once per frame); ``a node not found`` if its token is gone."""
+        from .session import replies
+        pattern = "/".join([ADMIN_SPACE, str(self.domain), "*", "*", "*", PUBLISHER, "*", "*", "*",
+                            mangle(TF_STATIC_TOPIC), "**"])
+        for reply in replies(self.session, pattern, 1.0, liveliness=True):
+            if reply.ok is not None and gid(str(reply.ok.key_expr)) == gid_:
+                return parse_token(str(reply.ok.key_expr)).fully_qualified_node
+        return "a node not found"
+
     def _say_static(self, child: str, mine: tuple, theirs: tuple):
+        """The error line of a frame that another program sends on /tf_static with another parent or transform: both
+        parents and both sending nodes (spec 9.3: a frame has one parent; each camera owns its frame names)."""
+        (theirs, sender) = theirs
         why = _static_differs(mine, theirs)
         with self._lock:
             if not why or child in self._static_said:
                 return
             self._static_said.add(child)
-        log.error(f"ROS /tf_static: frame {child!r} is sent by another program too, {why}; tf2 keeps one of them: "
-                  "give each camera and robot frame names of its own (--frame-id)")
+        log.error(f"ROS /tf_static: frame {child!r} has parent {mine[0]!r} from node {self.node.fully_qualified} "
+                  f"and parent {theirs[0]!r} from node {self._sender(sender)}"
+                  + ("" if mine[0] != theirs[0] else ", with another transform")
+                  + "; tf2 keeps one of them: a frame has one parent, each camera owns its frame names and a robot "
+                  "sends one link to a camera's base frame (--frame-id)")
 
     def check_tf(self, payload, static: bool):
         """One error line per frame that this program gives two parents on ROS's /tf and /tf_static (tf2 takes one
@@ -1426,8 +1443,10 @@ class Ros:
                 known = self._tf_parents.setdefault(child, parent)
                 if known != parent and child not in self._tf_clashes:
                     self._tf_clashes.add(child)
-                    log.error(f"ROS tf: frame {child!r} has parent {known!r} and parent {parent!r} in this program; "
-                              "tf2 takes one parent per frame: give each camera and robot frame names of its own "
+                    node = self.node.fully_qualified
+                    log.error(f"ROS tf: frame {child!r} has parent {known!r} from node {node} and parent "
+                              f"{parent!r} from node {node} (this program); tf2 takes one parent per frame: each "
+                              "camera owns its frame names and a robot sends one link to a camera's base frame "
                               "(--frame-id)")
                 if static:
                     self._static_mine[child] = _static_of(t)

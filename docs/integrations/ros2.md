@@ -263,10 +263,20 @@ every reader yet.
 
 ## Several cameras and tf
 
-All transforms go to ROS's global `/tf` and `/tf_static`, as tf2 and rviz expect. tf2 keeps one parent per frame, so
-every camera and every robot frame needs a name of its own. `xblick test-camera`, `xblick cam` and `xblick video`
-name a stream's frame after the stream by default, with `/` written as `_`. The test camera's stream
-`test/camera/color` has the frame `test_camera_color`, and with `--pose` also `test_camera_color_optical`. Give
+All transforms go to ROS's global `/tf` and `/tf_static`, as tf2 and rviz expect. Durchblick follows ROS's model of
+camera frames:
+
+- Each camera owns its frame names: a base frame of its own and its internal frames below it, such as the optical
+  frames of its streams. A camera driver of ROS does the same (`camera_link`, `camera_color_optical_frame`, with a
+  prefix per camera).
+- The program that knows the robot sends one link from a robot frame to the camera's base frame, on `/tf_static` for
+  a camera fixed to the robot, on `/tf` for one that moves.
+- No frame gets two parents. tf2 keeps one parent per frame.
+
+So a camera names its frames after itself and never after a frame of a robot model. `xblick test-camera`,
+`xblick cam`, `xblick video` and the C++ tool `xblick-cpp-camera` name a stream's frame after the stream by default,
+with `/` written as `_`. The test camera's stream `test/camera/color` has the frame `test_camera_color`, and with
+`--pose` also `test_camera_color_optical` below it. The point cloud node takes the frame of its depth camera. Give
 another name with `--frame-id`. A reader of transforms keeps every transform of `/tf` and `/tf_static`, as a ROS tf
 buffer does. Its `camera` argument names no topic.
 
@@ -276,6 +286,9 @@ A program checks its transforms in two ways and writes one error line per frame:
 - Another program sends one of its fixed frames on `/tf_static` with another parent or another transform. The
   program reads `/tf_static` for this from its first fixed transform on. A program without fixed transforms reads
   nothing. Both programs write the line.
+
+The line names the frame, both parents and the node that sent each of them, such as `ROS /tf_static: frame
+'camera_link' has parent 'world' from node /cam1/xblick_cam and parent 'base_link' from node /robot/bridge`.
 
 The transforms still go out, so tf2 shows the clash too. A clash on `/tf` between two programs is not checked.
 
@@ -542,7 +555,6 @@ type hashes. [Addresses](../concepts/addresses.md) explains the keys below a top
   and each warns once.
 - A subscriber of every key (`**`), such as the traffic meter of the terminal interface, matches every address of
   every topic. While it runs, every publisher sends its bytes and writes its rings.
-- The C++ tool `xblick-cpp-camera` keeps its fixed frame `TestCamera`. It serves the tests, which compare its bytes.
 - A ROS camera that `xblick record` recorded plays as a stream of ours only when its topics follow image_transport's
   names (`/<base>/image_raw` and `/<base>/camera_info`). An image topic of another name, such as `/resize/image`,
   plays on its topic as it is.

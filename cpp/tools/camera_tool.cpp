@@ -9,8 +9,11 @@
 // stream (the info record's relayed_from); with --origin-seq every frame goes out with Origin seq N, N+1, ... and source
 // "origin", frame_id "OriginCamera" (a relay's pass-through of the source's header and attachment).
 //
-// --tf: the fixed pose world -> TestCamera on <camera>/tf_static (translation 1 2 3) and TestCamera ->
-// TestCamera_moving (0 0 0.5) on <camera>/tf with every frame.
+// The frames are the camera's own, named after the stream (ROS's model: each camera owns its frame names): the
+// images' frame is the base with every '/' as '_' (test/camera/color -> test_camera_color), as Python's xblick
+// test-camera names it.
+// --tf: the fixed pose world -> <frame> on /tf_static (translation 1 2 3) and <frame> -> <frame>_moving (0 0 0.5)
+// on /tf with every frame.
 // Every program is a ROS 2 node (ros.hpp); --ros-domain ID, --ros-node NAME, --ros-params-writable, --ros-clock KEY,
 // --strict-hash as every program's.
 //
@@ -31,6 +34,7 @@
 // the GPU). With --cuda-device and ROS 2, the GPU link's counters (CameraPublisher::ros_gpu_stats) go to stderr at the
 // end as one line "xblick-cpp-camera: gpu link {...}".
 // --connect, --listen, --zenoh-mode peer|client: the Zenoh session (SessionOptions); none of them: the PC's router.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <optional>
@@ -64,7 +68,10 @@ int main(int argc, char** argv)
         const auto size = args.list("size");
         const std::uint32_t width = size.size() == 2 ? std::stoul(size[0]) : 640;
         const std::uint32_t height = size.size() == 2 ? std::stoul(size[1]) : 480;
-        PublisherOptions options{.encoding = encoding, .frame_id = "TestCamera", .source = "test"};
+        // the camera's own frame, named after the stream (the header's note)
+        std::string frame = args.get("base", args.flag("points") ? "test/camera/points" : "test/camera/color");
+        std::replace(frame.begin(), frame.end(), '/', '_');
+        PublisherOptions options{.encoding = encoding, .frame_id = frame, .source = "test"};
         options.codec = args.get("codec", kJpeg);
         options.camera_info = CameraInfo::pinhole(width, height, 500.0, 500.0, (width - 1) / 2.0, (height - 1) / 2.0,
                                                   options.frame_id);
@@ -192,8 +199,8 @@ int main(int argc, char** argv)
         {
             diagnostics.emplace(session, base.substr(0, base.rfind('/')));
         }
-        // --tf: the camera's fixed pose world -> TestCamera on <camera>/tf_static, and TestCamera -> TestCamera_moving
-        // on <camera>/tf with every frame (with --ros on ROS's /tf_static and /tf)
+        // --tf: the camera's fixed pose world -> <frame> on /tf_static, and <frame> -> <frame>_moving on /tf with
+        // every frame
         std::optional<StaticTransformPublisher> fixed;
         std::optional<TransformPublisher> moving;
         if (args.flag("tf"))

@@ -57,9 +57,11 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - Removed: The transports `ros`, `ros_compressed` and `ros_compressed_depth` (C++ `Transport::Ros`, `RosCompressed`, `RosCompressedDepth`): one line names `raw`, `compressed` or `compressed_depth`, which read the same topics.
 - Removed: `ros.mirror`, `ros.mirror_tf`, `ros.offered_topic`, `ros.Readers`, `CountedPublisher.ros_matched`; `topics.shm`, `cuda`, `cloud_shm`, `cloud_cuda`, `ring_place`, `advanced_history`; C++ `protocol::kShm`, `kCuda`, `kAnyGpu`, `kCloudShm`, `kCloudCuda`, `kAdvancedPublisher`, `kParametersToken` and `ros::mirror`, `mirror_tf`, `Readers`, `enabled_by_environment`.
 - Removed: the route to ROS 2 on DDS through `zenoh-bridge-ros2dds`: the bridge does not read `rmw_zenoh`'s keys.
+- Camera frames follow ROS's model: each camera owns its frame names, a robot's program sends one link to a camera's base frame; `xblick-cpp-camera` names its frame after the stream (`t/cpp/color` -> `t_cpp_color`, was `TestCamera`), and the error line of a frame with two parents names both parents and both sending nodes ([ROS 2](docs/integrations/ros2.md#several-cameras-and-tf)).
 
 ### Fixed
-
+- `xblick rerun`: a robot's frames or another camera's pose on `/tf` no longer stop the bridge or move the camera; the static transforms of several programs are kept together; the terminal interface lists a camera's own path again (`tf (path)`, `<camera>/tf`, read from `/tf`).
+- The terminal interface follows the liveliness tokens with subscribers with history; a round of its discovery missed tokens on a loaded PC.
 - C++: a request with a forged list length no longer allocates far more than the request holds.
 - C++: the compressed-cloud reader no longer reads freed memory: the rays table keeps its payload (`xblick-cpp-probe --points --transport compressed` ended with SIGSEGV).
 - The poses of a camera and of a robot (`CameraPoses`, `RobotPoses`) are read from the global `/tf` and `/tf_static`; `TransformBuffer` always reads both.

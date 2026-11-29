@@ -261,7 +261,10 @@ def test_a_tf_frame_with_two_parents_is_one_error_line(caplog):
         b = StaticTransformPublisher(net.a, "rostest/cam2", [TransformStamped(Header(Time(1, 0), "map"), "same")])
         b2 = StaticTransformPublisher(net.a, "rostest/cam3", [TransformStamped(Header(Time(1, 0), "odom"), "same")])
         errors = [r for r in caplog.records if "frame 'same' has parent" in r.getMessage()]
-        assert len(errors) == 1 and "'world'" in errors[0].getMessage() and "'map'" in errors[0].getMessage()
+        node = net.a.ros.node.fully_qualified  # both sent by this program: its node twice
+        assert len(errors) == 1 and errors[0].getMessage().startswith(
+            f"ROS tf: frame 'same' has parent 'world' from node {node} and parent 'map' from node {node} (this "
+            "program)"), errors
         for p in (a, b, b2):
             p.close()
     finally:
@@ -520,8 +523,9 @@ def test_a_name_ros_does_not_take_is_an_error():
 
 
 def test_a_static_frame_another_program_sends_otherwise_is_one_error_line(caplog):
-    """Two programs (sessions) send one child frame on /tf_static with different parents: each says it once. The same
-    transform from both is no clash."""
+    """Two programs (sessions) send one child frame on /tf_static with different parents: each says it once, naming
+    both parents and both sending nodes (spec 9.3: a frame has one parent). The same transform from both is no
+    clash."""
     net = Network()
     same = TransformStamped(Header(Time(1, 0), "world"), "rostest_shared", Transform(Vector3(1, 2, 3)))
     other = TransformStamped(Header(Time(1, 0), "map"), "rostest_clash", Transform(Vector3(1, 2, 3)))
@@ -531,12 +535,17 @@ def test_a_static_frame_another_program_sends_otherwise_is_one_error_line(caplog
     b = StaticTransformPublisher(net.b, "rostest/cam2", [same, other])
     try:
         def said(frame):
-            return [r for r in caplog.records if f"frame {frame!r} is sent by another program too" in r.getMessage()]
+            return [r.getMessage() for r in caplog.records
+                    if f"ROS /tf_static: frame {frame!r} has parent" in r.getMessage()]
         wait_until(lambda: len(said("rostest_clash")) == 2)
         time.sleep(0.5)
         assert len(said("rostest_clash")) == 2 and not said("rostest_shared")
-        assert "parent 'map' there, 'world' here" in said("rostest_clash")[0].getMessage() + \
-            said("rostest_clash")[1].getMessage()
+        node_a, node_b = net.a.ros.node.fully_qualified, net.b.ros.node.fully_qualified
+        assert sorted(said("rostest_clash")) == sorted([
+            f"ROS /tf_static: frame 'rostest_clash' has parent 'world' from node {node_a} and parent 'map' from node "
+            f"{node_b}; " + said("rostest_clash")[0].split("; ", 1)[1],
+            f"ROS /tf_static: frame 'rostest_clash' has parent 'map' from node {node_b} and parent 'world' from node "
+            f"{node_a}; " + said("rostest_clash")[0].split("; ", 1)[1]])
     finally:
         b.close()
         a.close()

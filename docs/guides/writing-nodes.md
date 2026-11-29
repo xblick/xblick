@@ -196,6 +196,12 @@ These rules hold for every node, so that a user who knows one node knows how all
   query's callback and ends it. It does long work outside the callback and keeps no query object. A node that keeps
   the query after its reply keeps the query open until the caller's timeout. The caller's session then adds an error
   reply `Timeout`. A caller takes that reply for a second node and sends nothing. `node.Parameters` does this right.
+- **Frames follow ROS's model.** A node that publishes transforms names its own frames after its camera or its
+  streams, such as `test_camera_color`, and never after a frame of a robot model. A camera
+  owns a base frame and its internal frames below it. Only the program that knows the robot sends the link from a
+  robot frame to the camera's base frame. No frame gets two parents: a program that gives a frame a second parent
+  writes one error line that names both parents and both nodes
+  ([several cameras and tf](../integrations/ros2.md#several-cameras-and-tf)).
 
 ## Drawn results (`--overlay`)
 

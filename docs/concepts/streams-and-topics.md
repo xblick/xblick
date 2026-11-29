@@ -55,8 +55,10 @@ ROS's tools expect.
 | `/<camera>/imu` | the samples of the camera's inertial sensor |
 | `/diagnostics` | the state of every program that publishes for this camera, about once per second. Each status names the camera in `hardware_id`. |
 
-Every camera and every robot frame needs a frame name of its own, because tf2 keeps one parent per frame
-([several cameras and tf](../integrations/ros2.md#several-cameras-and-tf)).
+The frames follow ROS's model. A camera owns its frame names: a base frame of its own, and its internal frames
+below it. The program that knows the robot sends one link from a robot frame to the camera's base frame. No frame
+gets two parents, because tf2 keeps one parent per frame. So a camera names its frames after its streams, never
+after a frame of a robot model ([several cameras and tf](../integrations/ros2.md#several-cameras-and-tf)).
 
 ## Where a node puts its results
 

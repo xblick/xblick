@@ -534,7 +534,7 @@ def test_a_cpp_camera_captured_is_read_alike_and_as_the_spec_says(tmp_path):
     for r in by_topic[(image, ros.CPU_GROUP)] + by_topic[(image, ros.SHM_GROUP)]:
         assert r["hash_equal"] and r["tail"] is not None and r["frame_seq"] >= 1 and r["source"] == "test"
     for r in by_topic[(image, ros.CPU_GROUP)]:
-        assert r["checksum"] == checksum(pattern("rgb8", r["frame_seq"])) and r["frame_id"] == "TestCamera"
+        assert r["checksum"] == checksum(pattern("rgb8", r["frame_seq"])) and r["frame_id"] == "t_cpp_color"
     assert by_topic[(topics.camera_info("t/cpp/color"), "")][0]["tail"] is not None
     (static,) = by_topic[("/tf_static", "")][:1]
     assert static["tail_bytes"] == 0 and static["transforms"] >= 1  # rule 5.2.3
@@ -837,9 +837,9 @@ def test_cpp_camera_transforms_read_by_python(tmp_path):
             poses = [t for m in fixed for t in m.transforms]  # once or twice (ros.hpp: the cache's stand-in)
             pose = poses[0]
             assert 1 <= len(poses) <= 2 and all(p == pose for p in poses)
-            assert (pose.header.frame_id, pose.child_frame_id, pose.transform.translation.z) == ("world", "TestCamera",
+            assert (pose.header.frame_id, pose.child_frame_id, pose.transform.translation.z) == ("world", "t_cpp_tf",
                                                                                                  3.0)
-            assert moving[-1].transforms[0].child_frame_id == "TestCamera_moving"
+            assert moving[-1].transforms[0].child_frame_id == "t_cpp_tf_moving"
             static.close()
             tf.close()
     finally:
@@ -1299,7 +1299,7 @@ def test_rclcpp_reads_the_cpp_camera(ros_env, rosprobe):
         camera.close()
     totals = [int(re.search(r"TOTAL (\d+)", out)[1]) for out in (image, info, jpeg)]
     assert min(totals) > 3, (totals, image[-1000:])
-    assert b"TestCamera".hex() in image  # the frame id in the bytes rclcpp got
+    assert b"live_cpp_color".hex() in image  # the frame id in the bytes rclcpp got
 
 
 @pytest.mark.jazzy
@@ -1340,7 +1340,7 @@ def test_cpp_tf_static_to_a_late_ros_listener(ros_env):
     camera = CppOnRouter(port, "xblick-cpp-camera", *camera_args("--tf"))
     try:
         time.sleep(1.0)
-        out = run(env, [str(JAZZY / "lib/tf2_ros/tf2_echo"), "world", "TestCamera"], 6)
+        out = run(env, [str(JAZZY / "lib/tf2_ros/tf2_echo"), "world", "live_cpp_color"], 6)
     finally:
         camera.close()
     assert "Translation: [1.000, 2.000, 3.000]" in out, out[-2000:]
@@ -1390,12 +1390,12 @@ def test_cpp_probe_reads_a_ros_image(ros_env, rosprobe):
 # ------------------------------------------------------------------------------- C++ forms to stock Lyrical readers
 
 @pytest.mark.parametrize("codec, encoding, extra, topic_end, type_name, field, expected", [
-    ("jpeg", "rgb8", (), "image_raw", "sensor_msgs/msg/Image", "header.frame_id", "TestCamera"),
+    ("jpeg", "rgb8", (), "image_raw", "sensor_msgs/msg/Image", "header.frame_id", "live_cpp_color"),
     ("jpeg", "rgb8", (), "image_raw/compressed", "sensor_msgs/msg/CompressedImage", "format", "jpeg"),
     ("png", "rgb8", (), "image_raw/compressed", "sensor_msgs/msg/CompressedImage", "format", "png"),
     ("rvl", "16UC1", (), "image_raw/compressedDepth", "sensor_msgs/msg/CompressedImage", "format", "rvl"),
-    ("jpeg", "rgb8", (), "camera_info", "sensor_msgs/msg/CameraInfo", "header.frame_id", "TestCamera"),
-    ("jpeg", "rgb8", ("--points",), "cloud", "sensor_msgs/msg/PointCloud2", "header.frame_id", "TestCamera")])
+    ("jpeg", "rgb8", (), "camera_info", "sensor_msgs/msg/CameraInfo", "header.frame_id", "live_cpp_color"),
+    ("jpeg", "rgb8", ("--points",), "cloud", "sensor_msgs/msg/PointCloud2", "header.frame_id", "live_cpp_color")])
 def test_stock_lyrical_readers_take_every_form_of_a_cpp_camera(tmp_path_factory, codec, encoding, extra, topic_end,
                                                                 type_name, field, expected):
     """Interop case 12, C++ half (spec 16.4): each form of xblick-cpp-camera reaches a stock Lyrical subscriber

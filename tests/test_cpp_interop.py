@@ -116,7 +116,7 @@ def test_cpp_to_python_exact(cpp_camera, transport):
     session = cpp_camera()
     sub = ImageSubscriber(session, "t/cpp/color", transport, camera_info=True)
     frame = first_frame(sub)
-    assert frame.encoding == "rgb8" and frame.source == "test" and frame.header.frame_id == "TestCamera"
+    assert frame.encoding == "rgb8" and frame.source == "test" and frame.header.frame_id == "t_cpp_color"
     np.testing.assert_array_equal(frame.image, pattern("rgb8", frame.seq))
     assert 0 <= frame.age_at_send_ns < 1_000_000_000  # the C++ publisher's publish_ns and stamp
     assert sub.transport == ("shm" if transport == "auto" else transport)
@@ -406,7 +406,7 @@ def test_cpp_to_python_points(cpp_camera, transport):
     sub = PointCloudSubscriber(session, "t/cpp/color", transport)
     got = first_frame(sub)
     assert got.points.tobytes() == cloud_pattern(got.seq).tobytes()
-    assert [f.name for f in got.fields] == ["x", "y", "z", "rgb"] and got.header.frame_id == "TestCamera"
+    assert [f.name for f in got.fields] == ["x", "y", "z", "rgb"] and got.header.frame_id == "t_cpp_color"
     assert sub.transport == ("shm" if transport == "auto" else transport)
     sub.close()  # with auto: its chooser thread ends with it
     session.close()
@@ -463,7 +463,7 @@ def test_cpp_to_python_points_compressed(cpp_camera):
     parts = ros.parse_key(got.key)  # the sample's key: the topic's bytes address (spec 9.2)
     assert sub.transport == "compressed" and (parts.topic, parts.group) == ("/t/cpp/color/cloud/compressed",
                                                                             ros.CPU_GROUP)
-    assert got.header.frame_id == "TestCamera" and not got.is_dense
+    assert got.header.frame_id == "t_cpp_color" and not got.is_dense
     other = PointCloudSubscriber(session, "t/cpp/color", "shm")  # the same cloud whole
     whole = first_frame(other)
     same_cloud(whole.points, ray_cloud_pattern(whole.seq))
