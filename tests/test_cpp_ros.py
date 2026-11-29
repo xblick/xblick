@@ -837,9 +837,9 @@ def test_cpp_camera_transforms_read_by_python(tmp_path):
             poses = [t for m in fixed for t in m.transforms]  # once or twice (ros.hpp: the cache's stand-in)
             pose = poses[0]
             assert 1 <= len(poses) <= 2 and all(p == pose for p in poses)
-            assert (pose.header.frame_id, pose.child_frame_id, pose.transform.translation.z) == ("world", "t_cpp_tf",
+            assert (pose.header.frame_id, pose.child_frame_id, pose.transform.translation.z) == ("world", "rc_cpp_color",
                                                                                                  3.0)
-            assert moving[-1].transforms[0].child_frame_id == "t_cpp_tf_moving"
+            assert moving[-1].transforms[0].child_frame_id == "rc_cpp_color_moving"
             static.close()
             tf.close()
     finally:
@@ -1228,7 +1228,8 @@ def test_cpp_camera_routes_gpu_frames_to_a_cuda_reader(tmp_path):
                 assert got["desc"] and got["cpu"] and got["key"] == [] and got["jazzy"] == [], {
                     k: len(v) for k, v in got.items()}
                 payload = got["desc"][-1]
-                assert b"\xff\xff\xff\xff2SOR" in payload and len(payload) < 300  # the marker words, no pixels
+                assert b"\xff\xff\xff\xff2SOR" in payload and len(payload) < 400  # the marker words and
+                # the header (its frame named after the stream), no pixels (the bytes form, below, has them)
                 assert len(got["cpu"][-1]) > W * H * 3
                 for t in live_tokens:
                     t.undeclare()
