@@ -253,9 +253,9 @@ namespace xblick::ros
     std::string hash_of(const std::string& type_name);  // RosError for a type without a hash here
 
     // Every message type of type_hashes(): true when ROS 2 Lyrical's typesupport says it has Buffer fields (Python's
-    // ros.BUFFER_FIELDS, rule 6.1), xblick_msgs' by the same rule.
+    // ros.BUFFER_FIELDS, rule 6.4), xblick_msgs' by the same rule.
     const std::map<std::string, bool>& buffer_fields();
-    // True for a volatile entity of a buffer type: its addresses below its key (rule 6.2: never on its key).
+    // True for a volatile entity of a buffer type (rule 6.4): its addresses below its key, never on it (rule 6.1.1).
     bool buffered(const std::string& type_name, const Qos& qos);
 
     // ---------------------------------------------------------------------------------- taking part on the wire

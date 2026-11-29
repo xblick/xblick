@@ -1,7 +1,8 @@
 # xblick 0.6: one wire format (ROS 2 Lyrical on Zenoh)
 
-Status: approved by David on 2026-11-29. No code is changed yet. The exact, testable format is in
-[the wire specification of 0.6](one-wire-format-spec.md).
+Status: approved by David on 2026-11-29. Sections 1 to 11 are the approved text. Section 12 lists what the code and
+[the wire specification of 0.6](one-wire-format-spec.md) changed after the approval. The specification states the
+exact, testable format.
 
 ## 1. Goal
 
@@ -49,8 +50,8 @@ Lyrical calls a type with a byte array a buffer type. Such a topic has more than
 ```
 K                         the topic's own key. Our publishers never send here.
 K/_buf_cpu                bytes, for all byte readers together
-K/_buf_xblick_shm/<PC>    ring note, for all of our host ring readers on that PC together
-K/_buf_xblick_cuda/<PC>   ring note, for all of our GPU ring readers on that PC together
+K/_buf_xblick_shm         ring note, for all of our host ring readers together
+K/_buf_xblick_cuda        ring note, for all of our GPU ring readers together
 K/_buf/<id of a reader>   private: for one stock ROS reader with a backend plugin
                             (NVIDIA's CUDA backend now, a plugin of ours later)
 ```
@@ -157,3 +158,36 @@ Rule for our own message types: add new fields only at the end of the outermost 
 4. Types without a ROS type on the new keys; the wildcard reader for type hashes.
 5. Recordings of 0.5 in `xblick play`; relay and robot bridge.
 6. Tests for topics at run time and for many tokens; docs.
+
+## 12. Changed after approval
+
+Each item names the approved text, what the specification states now, and why.
+
+1. **Ring addresses carry the PC id.** Section 4 has one ring address of each kind for all ring readers. Now they are
+   `K/_buf_xblick_shm/<PC id>` and `K/_buf_xblick_cuda/<PC id>` (spec 6.5, 6.6). A publisher puts on the addresses
+   of its own PC, and a ring reader subscribes to those of its own PC. Without the PC id, a ring reader on another
+   PC made a publisher write its rings, and a note of another PC could take the place of a note of the reader's PC.
+2. **Own keys carry the domain.** Section 3 keeps our JSON keys "as today". Now every key of ours starts with
+   `xblick/<domain>/` (spec 11.1), so that two setups on two ROS domains do not see each other's records.
+3. **A command reader refuses a publisher of another hash.** Section 6 says that command topics stop at a different
+   hash. Now a command reader refuses that publisher's samples with one line and takes those of the other publishers
+   (spec 12.8). A stray publisher then cannot switch off a robot's command intake. Only a failed callback stops a
+   command reader.
+4. **Commands are ROS topics with a command object.** The design gives commands no format of their own. Now each
+   sample of a command topic carries a command object after ROS's 33 bytes: the target session, a deadline on the
+   reader's clock, a count, the sender's start and its session (spec 9.9, 9.10). The sender takes the reader's clock
+   from the controller's status. The checks of 0.5 on a command need these fields, and ROS's attachment lacks them.
+5. **Playback asks before it plays a command channel.** Section 10 maps recordings of 0.5 to the new keys. Now
+   `xblick play` plays every channel of a recording or a rosbag2, and a channel that is not camera or sensor data
+   only when the user confirms it (spec 15.1.2). A controller's command goes out through a command sender with a new
+   command object, and a controller's status plays without the recorded reader's values. A bag can hold any type of
+   any program, and a replayed command or clock could move a robot or stop a live sender.
+6. **Counts per publisher.** Section 7 names a setting "reliable". It keeps its name of 0.5, `blocking`, and a
+   blocking publisher answers its count per publisher entity on `xblick/<domain>/<topic>/sent/<gid>` (spec 11,
+   13.3). Several publishers share one topic, such as `/tf`, and a recorder checks each of them.
+7. **A world's clock keeps its topic.** Section 2 puts the clock on ROS's global `/clock`. A world's clock is
+   `/<world>/clock`, and `--ros-clock` also sends it on `/clock` (spec 9.6), because ROS has one `/clock` per
+   domain. A controller's `<ctl>/tf` stays a topic of its own (spec 9.7), because its frames would clash with the
+   robot's on `/tf`.
+8. **No RVL size comparison.** Sections 3 and 11 ask for one. It does not take place (spec 10.6), because the RVL
+   message of 0.5 already is the message of image_transport's `compressedDepth` plugin.

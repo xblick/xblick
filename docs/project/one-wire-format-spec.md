@@ -165,13 +165,16 @@ What the fields hold:
 
 ## 6. Buffer types and their addresses
 
-1. A buffer type is a message type with an unbounded `uint8[]` field, its own or one of a type that it uses
+The rules of this section's own level are numbered 6.4 to 6.6, so that no rule shares a number with the sections
+6.1 to 6.3.
+
+4. A buffer type is a message type with an unbounded `uint8[]` field, its own or one of a type that it uses
    (`ros.BUFFER_FIELDS`). Among ROS's types these are `sensor_msgs/msg/Image`, `CompressedImage` and
    `PointCloud2`. **Choice of the spec:** our types follow the same rule. `xblick_msgs/msg/CompressedPointCloud2`
    and `xblick_msgs/msg/Rays` are buffer types. The ring notes travel on the addresses of a topic and have no key of
-   their own.
-2. A transient-local entity of a buffer type uses `K` only. `rmw_zenoh` does the same
-   (`rmw_publisher_data.cpp:96-99`, `rmw_subscription_data.cpp:103`). The rules below hold for volatile entities.
+   their own. A transient-local entity of a buffer type uses `K` only. `rmw_zenoh` does the same
+   (`rmw_publisher_data.cpp:96-99`, `rmw_subscription_data.cpp:103`). The other rules of this section hold for
+   volatile entities.
 
 With `K` the key of a topic:
 
@@ -185,9 +188,6 @@ With `K` the key of a topic:
 
 `<gid>` is the reader's gid as 32 lowercase hex digits, in byte order (`buffer_endpoint_helpers.hpp:36-44`,
 `:73-78`).
-
-The rules 6.5 and 6.6 below are numbered so that they do not share a number with sections 6.1 to 6.3. Rule 6.6 takes
-the place of the decision of the same number of an earlier draft, by which the ring addresses carried no PC id.
 
 5. **Choice of the spec:** `<PC id>` in a ring address is the PC id of the ring's PC (section 1), the same as in the
    publisher token's `xblick:<PC id>`. It is one key chunk: `%`, `;`, `:`, `/`, `*`, `$`, `#` and `?` are written as
@@ -233,8 +233,7 @@ the place of the decision of the same number of an earlier draft, by which the r
    `K*/_buf/<its own gid>`. Its token's 14th part is `backends:cuda:`. This is `ros.CUDA_BACKENDS` and
    `ros_cuda.GpuReceiver` of today.
 5. Every other reader of a buffer type has the 14th part `backends:cpu:`, backend names exactly {cpu}, whatever
-   form it selected. A ring
-   reader has no part of its own. A reader token of ours never names `xblick`: a stock publisher with NVIDIA's
+   form it selected. A ring reader has no part of its own. A reader token of ours never names `xblick`: a stock publisher with NVIDIA's
    `cuda_buffer_backend` 0.1.2 sends a CUDA descriptor to every reader whose backends are not exactly `cpu` (probe of
    2026-11-29). A stock publisher sends a ring reader bytes on `K/_buf_cpu`
    (`rmw_publisher_data.cpp:786`, `:834-836`), which it does not read. This costs nothing on the network.
@@ -606,18 +605,16 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
 2. The checks of 0.5 on a command stay as they are. A command service reads node and deadline from our object after
    the 33 bytes (rule 5.2.4) and replies with the reply object (rule 5.2.5).
 3. A command sample or request without our object after the 33 bytes, as a stock node or `ros2 topic pub` sends it,
-   is refused with one line. **Decided 2026-11-29:** the object of a sample of a command topic is the object of rule
-   5.2.2, with `v` 1, and the command object of section 9.10 in it. A sample's rest that has only the command field
-   is no object of a topic (rule 5.3.5), so a command sample with it is refused too. For a command service (torque
-   step, controller manager, a node's own command services), the refusal is an error reply. **Decided 2026-11-29:**
-   `CommandQuery` is a command service's by default in both languages: `ros_head` and `command` on, in this order,
-   keyword-only in Python (`CommandQuery(query, zid, what, *, ros_head=True, command=True)`, C++
-   `CommandQuery(query, zid, what, ros_head = true, command = true)`). With `ros_head`, a request without ROS's
-   attachment (also one with none) is refused as invalid in both languages. A server that executes requests without
-   our object must say so with `command=False` (the plain mode); a key of ours says `ros_head=False`.
-   **Decided 2026-11-29.** A parameter set of a stock client is refused as ROS's parameter services refuse a set: a
-   reply whose results are all unsuccessful with the reason
-   `ROS_SETS_OFF`, so that `ros2 param set` shows it; the server writes one line. An option to accept such commands
+   is refused with one line. A command sample's object is that of section 9.10, which also names the cases of
+   refusal. For a command service (torque step, controller manager, a node's own command services), the refusal is
+   an error reply. **Decided 2026-11-29:** `CommandQuery` is a command service's by default in both languages:
+   `ros_head` and `command` on, in this order, keyword-only in Python (`CommandQuery(query, zid, what, *,
+   ros_head=True, command=True)`, C++ `CommandQuery(query, zid, what, ros_head = true, command = true)`). With
+   `ros_head`, a request without ROS's attachment (also one with none) is refused as invalid in both languages. A
+   server that executes requests without our object must say so with `command=False` (the plain mode). A queryable
+   on a key of ours says `ros_head=False`. **Decided 2026-11-29:** a parameter set of a stock client is refused as
+   ROS's parameter services refuse a set: a reply whose results are all unsuccessful with the reason
+   `ROS_SETS_OFF`, so that `ros2 param set` shows it. The server writes one line. An option to accept such commands
    is [issue #52](https://github.com/xblick/xblick/issues/52). One function decides it in each language
    (`ros.accepts_plain_command` in Python, `ros::accepts_plain_command` in C++).
 4. JSON keys without a message type, such as statuses and the control of playback, stay on our own keys
@@ -626,7 +623,7 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
 ### 9.10 The command object on a topic
 
 **Decided 2026-11-29:** a sample of a command topic (rule 12.8) carries a command object, as a command service's
-request does. The rules below replace rule 9.9.3's object of a command sample.
+request does.
 
 1. After the 33 bytes comes one JSON object that is both the object of rule 5.2.2 and a command object:
    `{"v":1,"seq":<n>,"publish_ns":<ns>,"source":"","xblick_command":1,"node":"<zid>","deadline_ns":<ns>,
@@ -755,8 +752,9 @@ request does. The rules below replace rule 9.9.3's object of a command sample.
     samples (`no_command`); a recorder reads them with plain Zenoh subscribers and records them. TODO(David): do
     these topics need a sender with a command object, or another name than a command topic's?
 12. A recording holds the payloads of a command topic, not their objects. `xblick play` sends a confirmed recorded
-    `/<X>/command` through a sender of rule 8 with a new object, and plays a recorded `/<X>/status` without `zid`
-    and `clock_ns` (section 15.1 rule 2).
+    `/<X>/command` through a sender of rule 8 with a new object. It plays a recorded `/<X>/status` without the
+    reader's values of rules 6 and 7: `zid`, `clock_ns`, `refused/<gid>` and `commands_stopped`
+    (`ros.is_reader_value`, section 15.1 rule 2).
 
 ## 10. RVL depth
 
@@ -825,8 +823,9 @@ The rings keep their names of 0.5 (`random_name` in `cpp/src/ring.cpp`). A host 
 6. Strict: the reader drops the first sample of a different hash and stops. `latest()` raises `ProtocolError` with
    the topic and both hashes.
 7. The strict option: `strict_hash=True` on every subscriber in Python, `SubscriberOptions::strict_hash` in C++,
-   and `--strict-hash` on the command line, which sets it for every reader of the program. **Choice of the spec:**
-   the names are proposals.
+   and `--strict-hash` on the command line, which sets it for every reader of the program. The option does
+   not change a command reader (rule 8). Such a reader refuses the samples of a publisher of another hash and does
+   not stop.
 8. A reader of a command topic refuses every sample of a publisher with a different hash, with one line per
    publisher, and counts them (`refused` and `on_refused` of the Python readers, `Subscriber::refused()` in C++). It
    goes on with the samples of the publishers with the equal hash: a stray publisher cannot switch off a robot's
@@ -872,7 +871,8 @@ These are `STREAM_QOS`, `TF_QOS`, `TF_STATIC_QOS`, `TF_STATIC_READ_QOS` and `PAR
    oldest first, each once. A frame pushed out of the queue before it was taken counts as overwritten.
    `latest(consume=False)` is the newest frame. The default 1 is the behaviour of 0.5: the newest frame only.
 2. Blocking: a publisher or a reader with this setting is reliable with keep-all history. Its token states history
-   2 and the depth as given. It keeps the `/sent` count of `blocking=True` of 0.5.
+   2 and the depth as given. A blocking publisher answers its count on the keys `sent` of section 11, one per
+   publisher entity.
 3. **Decided 2026-11-29:** the setting keeps its name of 0.5, `blocking`. The design note's "reliable" is this
    setting.
 4. A camera's image and cloud publishers refuse the setting. A camera never waits for a slow reader.
@@ -953,7 +953,12 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
 2. **Decided 2026-11-29:** `xblick play` plays every channel of a recording, ours (of 0.5 or 0.6) or a rosbag2 of
    another program, as `ros2 bag play` does. A channel of a type that `ros.TYPE_HASHES` lacks takes its hash and its
    buffer status from the definitions of its `ros2msg` schema (`ros.add_message_type`); without such a schema it is
-   not played, with one line. The exception are the command channels, every channel that can move a robot.
+   not played, with one line. `recording.schema_definitions` names a part `MSG: pkg/Name` `pkg/msg/Name` and keeps a
+   full name `pkg/<msg|srv|action>/Name` as it is. It refuses a schema whose parts are a service's or an action's
+   definition (`SRV:`, `ACTION:`), which rosbag2 writes for a service's event topic and for every topic of an
+   action, also for an action's `action_msgs/msg/GoalStatusArray`. It also refuses a schema without a field of the
+   type itself before its parts. Such a channel is not played, with one line that names the reason. The exception
+   are the command channels, every channel that can move a robot.
    **Decided 2026-11-29 (review N1):** the test is an allow-list (`recording.plain_data`, `DATA_TYPES` and the
    tables beside it), because no list of command names and types can be complete. A channel plays unasked only when
    its type is camera or sensor data on the topic it plays on: `sensor_msgs` `Image`, `CompressedImage`,
@@ -983,8 +988,9 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
      --loop` asks nothing, and keys alone are refused with a loop. A playback with command channels that did not
      start looped is not looped later (`Player.set_loop` refuses).
    - **Decided 2026-11-29 (review N2):** a controller's status `/<X>/status` plays only as a command channel, and
-     without the values `zid` and `clock_ns` (rule 9.10.7): a replayed clock would make a live sender send to the
-     recorded reader, or see two readers and stop.
+     without the recorded reader's values `zid`, `clock_ns`, `refused/<gid>` and `commands_stopped` (rules 9.10.6
+     and 9.10.7). A replayed clock would make a live sender send to the recorded reader, or see two readers and stop.
+     The refusals and the stop are the recorded reader's state, not a live reader's.
    - **Decided 2026-11-29:** replaying commands on purpose works. A command channel `/<X>/command` of
      `moveit_msgs/msg/RobotState` (`recording.sent_as_command`) goes out through a `ros.CommandSender`, as a
      `CommandPublisher` sends: it follows the live reader's clock from `/<X>/status`, writes a new command object (the
@@ -1068,15 +1074,18 @@ liveliness tokens, and the other side reads them. Both directions are tests of t
 8. Parameters: a Python client lists, gets and sets the parameters of a C++ node with the command tail, and the
    node checks node and deadline; and in reverse.
 9. Hash: a publisher with a changed hash. A reader of the other language warns and decodes, the strict reader stops,
-   and a command reader always stops.
+   and a command reader refuses that publisher's samples and takes those of the others (rule 12.8).
 10. QoS: the QoS part of every endpoint of section 13.2 is the same in both languages.
 11. Run time: one side declares and removes 100 topics. The other side's graph shows each one and then none.
 12. Stock nodes: each form of each language reaches a stock Lyrical subscriber, and no stock process aborts.
 
 ## 17. Status and limits
 
-- The three tests that the design note's section 4 names are still open. The source of 0.10.8 answers the third
-  one: a stock buffer-type publisher with no subscriber token puts nothing (section 6.3).
+- The three tests that the design note's section 4 names are answered. The probes of 2026-11-29 in rules 6.1.4 and
+  6.2.5 answer the first two: a stock publisher with NVIDIA's backend sends a CUDA descriptor to every reader whose
+  backends are not exactly `cpu`, and a reader that restricts its backends gets the bytes or that descriptor on its
+  private address. The source of 0.10.8 answers the third one: a stock buffer-type publisher with no subscriber
+  token puts nothing (section 6.3).
 - The relay and the bridge to a robot's software are not part of this page.
 - A container that shares the kernel shares the PC id. A reader in such a container takes the ring, and it needs
   the publisher's `/dev/shm`, as in 0.5.
