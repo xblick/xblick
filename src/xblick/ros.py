@@ -231,6 +231,30 @@ def hash_of_key(key: str) -> str | None:
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class KeyParts:
+    """The parts of a sample's key on ROS's keys (``parse_key``)."""
+
+    domain: int
+    topic: str
+    type_name: str
+    type_hash: str
+    group: str  # KEY, CPU_GROUP, SHM_GROUP, CUDA_GROUP, or "_buf/<gid>"
+
+
+def parse_key(key: str) -> KeyParts | None:
+    """The parts of a key ``<domain>/<topic>/<DDS type>/<hash>[/<address>]`` (spec 3, 6); None for another key."""
+    parts = str(key).split("/")
+    at = next((i for i, part in enumerate(parts) if "::" in part), None)
+    if at is None or at < 2 or not parts[0].isdigit() or len(parts) < at + 2:
+        return None
+    try:
+        type_name = type_of_dds(parts[at])
+    except RosError:
+        return None
+    return KeyParts(int(parts[0]), "/" + "/".join(parts[1:at]), type_name, parts[at + 1], "/".join(parts[at + 2:]))
+
+
 def mangle(name: str) -> str:
     return name.replace("/", "%")
 

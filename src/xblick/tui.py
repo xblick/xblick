@@ -434,14 +434,12 @@ def topic_tree(keys, collapsed: set[str] = frozenset(), cells: dict | None = Non
     """The keys as a directory tree, depth first: a prefix with one child and no key of its own joins it
     (``test/camera/``), guides (``├─``, ``└─``) show the depth, a prefix in ``collapsed`` hides what is below it
     (``▸``, with the number of keys). A key that is also a prefix (``.../image_raw`` and ``.../image_raw/shm``) is one
-    row. A ring's key ends with its place, the host's id and the GPU's UUID (topics.py): the tree shows the first 8
-    characters of each. With ``cells`` (key -> publishers, subscribers), a key's or prefix's sessions stand only on the highest row
+    row. With ``cells`` (key -> publishers, subscribers), a key's or prefix's sessions stand only on the highest row
     below which every key has the same."""
     root: dict = {}
     for key in keys:
         node = root
-        place = topics.ring_place(key)  # a ring's key ends with its host's id and its GPU's: shown by 8 characters
-        tokens = key.split("/") if place is None else place[0].split("/") + [c[:8] for c in place[1].split("/")]
+        tokens = key.split("/")
         for token in tokens:
             node = node.setdefault(token, {})
         node["\0"] = key  # a key ends here
@@ -689,12 +687,15 @@ class Discovery:
 
 
 def statuses(session: zenoh.Session, timeout: float = 0.5) -> dict[str, dict]:
-    """What Durchblick's programs answer on their status keys below ``xblick/`` (JSON), by key: every record and
-    play node's (``xblick/<name>/status``), every MPS daemon's (``xblick/mps/<name>/status``)."""
+    """What Durchblick's programs answer on their status keys below ``xblick/<domain>/`` (JSON), by key without the
+    domain: every record and play node's (``xblick/<name>/status``), every MPS daemon's
+    (``xblick/mps/<name>/status``)."""
     out = {}
-    for reply in zsession.replies(session, "xblick/**/status", timeout):
-        if reply.ok is not None:
-            out[str(reply.ok.key_expr)] = json.loads(reply.ok.payload.to_bytes())
+    domain = topics.domain_of(session)
+    for reply in zsession.replies(session, topics.own(domain, "**/status"), timeout):
+        if reply.ok is not None:  # by its key without the domain (xblick/<name>/status, spec 11)
+            key = str(reply.ok.key_expr).split("/", 2)
+            out[f"{topics.OWN}/{key[2]}"] = json.loads(reply.ok.payload.to_bytes())
     return out
 
 
@@ -978,9 +979,9 @@ class XblickApp(App):
         self.discovery = Discovery()
         with self._reports_lock:
             self._reports.clear()
-        self._diagnostics_subscriber = session.declare_subscriber("**/" + topics.DIAGNOSTICS, self._on_diagnostics)
+        self._diagnostics_subscriber = session.declare_subscriber(diagnostics.pattern(session), self._on_diagnostics)
         self._programs_subscriber = session.liveliness().declare_subscriber(
-            declaration.ALL, lambda sample: self._discover_now.set())
+            declaration.all_key(topics.domain_of(session)), lambda sample: self._discover_now.set())
         self.run_worker(functools.partial(self._discover_thread, session, generation), thread=True,
                         group="discover", exclusive=True)
         self._status()

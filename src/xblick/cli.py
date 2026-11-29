@@ -515,7 +515,7 @@ def _record(args) -> int:
                                       prefix=args.prefix, points=args.points, split=args.split_minutes * 60.0,
                                       compression=args.compression)
         try:
-            print(f"xblick record: ready, control on {recording.control_key(args.name)}", flush=True)
+            print(f"xblick record: ready, control on {recording.control_key(args.name, z.ros.domain)}", flush=True)
             if not args.paused:
                 recorder.record(keys=args.key, blocking=args.blocking, log_time=args.log_time, file=args.file)
             while True:
@@ -581,7 +581,7 @@ def _play(args) -> int:
             except (ValueError, FileNotFoundError, ImportError) as error:
                 raise SystemExit(f"xblick play: {error}") from None
             print(f"xblick play: {len(player.topics)} topics" + (f" below {args.prefix}" if args.prefix else "")
-                  + f", control on {recording.control_key(args.name)}", flush=True)
+                  + f", control on {recording.control_key(args.name, z.ros.domain)}", flush=True)
             while True:
                 ended = recorder.wait_played(args.report)
                 recorder.check()
@@ -661,9 +661,6 @@ def _param(args) -> int:
     from . import parameters
     from .msg import ParameterType
 
-    if args.nodes and args.via_ros:
-        raise SystemExit("xblick param: --nodes lists the nodes of ours, not ROS's: leave out --via-ros "
-                         "(ros2 node list lists ROS's)")
     with zsession.open_from_args(args, prog=f"xblick {args.command}") as z:
         if args.nodes:
             found = parameters.find_nodes(z, args.timeout)
@@ -674,10 +671,7 @@ def _param(args) -> int:
             return 0
         if not args.node:
             raise SystemExit("xblick param: --node <namespace>/<name> (or --nodes)")
-        if args.via_ros and z.ros is None:
-            raise SystemExit("xblick param: --via-ros needs the session's part in ROS 2, which --no-ros or "
-                             "XBLICK_ROS=0 turn off")
-        client = parameters.ParameterClient(z, args.node, args.timeout, ros=args.via_ros)
+        client = parameters.ParameterClient(z, args.node, args.timeout)
         if args.set:
             names = [s.partition(":=")[0] for s in args.set]
             if any(":=" not in s for s in args.set):
@@ -782,11 +776,12 @@ def build_parser(prog: str = "xblick") -> argparse.ArgumentParser:
             p.add_argument("--timeout", type=float, default=5.0)
         else:
             p.add_argument("--seconds", type=float, default=0.0, help="stop after this time (default: never)")
-        p.add_argument("--transport", choices=("auto", "compressed", "raw", "shm", "ros"), default="auto",
-                       help="auto: shared memory on the publisher's host, else compressed; ros: the "
-                            "stream's ROS 2 image topic /<stream>/image_raw. A ROS topic: auto (the topic, or "
-                            "<topic>/compressed when a publisher offers only that), ros or raw (the topic), "
-                            "compressed (<topic>/compressed)")
+        p.add_argument("--transport", choices=("auto", "compressed", "compressed_depth", "raw", "shm"),
+                       default="auto",
+                       help="auto: shared memory on the publisher's PC, else compressed (compressedDepth for an RVL "
+                            "stream); raw: /<stream>/image_raw. A ROS topic: auto (the topic, or <topic>/compressed "
+                            "or <topic>/compressedDepth when a publisher offers only that), raw (the topic), "
+                            "compressed or compressed_depth (image_transport's topics of it)")
         zsession.add_arguments(p)
         p.set_defaults(run=run)
 
@@ -923,9 +918,6 @@ def build_parser(prog: str = "xblick") -> argparse.ArgumentParser:
     what.add_argument("--dump", default=None, metavar="FILE", help="write them as a ROS params file")
     p.add_argument("--atomically", action="store_true", help="with --set: all or none")
     p.add_argument("--timeout", type=float, default=2.0)
-    p.add_argument("--via-ros", action="store_true",
-                   help="the ROS node /<--node>'s parameters through ROS 2's keys, e.g. --node talker; a "
-                        "set goes without node and deadline (ROS has neither)")
     zsession.add_arguments(p)
     p.set_defaults(run=_param)
 

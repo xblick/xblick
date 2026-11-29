@@ -57,7 +57,7 @@ import time
 import webbrowser
 
 from . import pick, topics
-from .camera import find_streams, wait_for_info
+from .camera import find_streams, sample_reader, wait_for_info
 from .codecs import JPEG, decompress, parse_format
 from .msg import CompressedImage
 from .session import why_nothing
@@ -169,13 +169,14 @@ class View:
             self._check(topics.check_name(base), seconds)
         for base in bases:
             feed = self.feeds[base] = _Feed(base)
-            self._subscribers.append(session.declare_subscriber(topics.compressed(base),
-                                                                lambda s, f=feed: self._receive(f, s)))
+            for topic in (topics.compressed(base), topics.compressed_depth(base)):  # an RVL stream: compressedDepth
+                self._subscribers.append(sample_reader(session, topic, CompressedImage.TYPE,
+                                                       lambda s, f=feed: self._receive(f, s)))
         try:
             self.server = self._serve(listen)
         except ViewError:
             for subscriber in self._subscribers:
-                subscriber.undeclare()
+                subscriber.close()
             raise
         self.host, self.port = listen[0], self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, name="xblick view", daemon=True).start()
@@ -292,7 +293,7 @@ class View:
             with feed.cond:
                 feed.cond.notify_all()
         for subscriber in self._subscribers:
-            subscriber.undeclare()
+            subscriber.close()
         self.server.shutdown()
         self.server.server_close()
 

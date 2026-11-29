@@ -124,6 +124,47 @@ def parse_attachment(raw: bytes | None) -> dict:
     return meta or {}
 
 
+class _Bytes:
+    __slots__ = ("_data",)
+
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def to_bytes(self) -> bytes:
+        return self._data
+
+    def to_string(self) -> str:
+        return self._data.decode()
+
+
+class Received:
+    """A ROS reader's sample in the shape of a zenoh.Sample, for the tools that read samples (``sample_reader``):
+    ``key_expr`` the topic without its leading ``/``, ``encoding`` ``application/cdr;<type>``, ``payload`` and
+    ``attachment`` (ROS's 33 bytes and our object, as sent) with ``to_bytes``; ``meta`` our fields."""
+
+    __slots__ = ("key_expr", "encoding", "payload", "attachment", "meta")
+
+    def __init__(self, topic: str, type_name: str, payload: bytes, sample: ros.Sample):
+        self.key_expr = topic.lstrip("/")
+        self.encoding = "application/cdr;" + type_name
+        self.payload = _Bytes(payload)
+        self.attachment = _Bytes(ros.encode_attachment(sample.seq, sample.source_ns, sample.gid, sample.meta or None))
+        self.meta = sample.meta
+
+
+def sample_reader(session, topic: str, type_name: str, callback, qos: ros.Qos = ros.STREAM_QOS):
+    """A ROS reader of ``topic`` that calls ``callback(Received)`` for each sample, in Zenoh's thread."""
+    return ros.of(session).node.subscriber(topic, type_name,
+                                           lambda payload, sample: callback(Received(topic, type_name, payload,
+                                                                                     sample)), qos)
+
+
+def _check_encoding(key: str, got: str, message_type: type[Message]):
+    """ProtocolError for a sample (``Received``) of another type than ``message_type``."""
+    if got != "application/cdr;" + message_type.TYPE:
+        raise ProtocolError(f"{key}: a sample of {got!r}, this reader reads {message_type.TYPE}")
+
+
 SENT_VERSION = _core.protocol.SENT_VERSION
 
 
@@ -894,8 +935,11 @@ def _stamp_of(payload: bytes) -> int:
 
 
 def _undeclare(subscriber):
-    """A ROS reader (ros.RosSubscriber) closed, a Zenoh subscriber undeclared."""
-    if isinstance(subscriber, ros.RosSubscriber):
+    """A ROS reader (ros.RosSubscriber) closed, a Zenoh subscriber undeclared, each of a list."""
+    if isinstance(subscriber, list):
+        for one in subscriber:
+            _undeclare(one)
+    elif isinstance(subscriber, ros.RosSubscriber):
         subscriber.close()
     else:
         subscriber.undeclare()

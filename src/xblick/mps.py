@@ -18,7 +18,7 @@ itself, as a process manager that starts and stops programs wants a program. A p
   that names GPU 2 finds none (it names 0). On a PC with one GPU, neither sets it.
 
 On Zenoh it announces itself, once the daemon answers (the session's threads come after the daemon's start, which
-forks): a liveliness token ``xblick/mps/<name>`` and the queryable ``xblick/mps/<name>/status`` (JSON, below),
+forks): a liveliness token ``xblick/<domain>/mps/<name>`` and the queryable ``xblick/<domain>/mps/<name>/status`` (JSON, below),
 ``<name>`` the host's by default. Without a router it runs all the same, says so, and says when one is reached
 (Zenoh goes on connecting); a Zenoh configuration that is wrong ends it before the daemon starts.
 
@@ -66,8 +66,11 @@ def default_name() -> str:
     return name if re.match(r"[A-Za-z_]", name) else "h_" + name
 
 
-def token_key(name: str) -> str:
-    return topics.check_name(f"xblick/mps/{name}")
+def token_key(name: str, domain: int | None = None) -> str:
+    """Our key ``xblick/<domain>/mps/<name>``; ``domain`` None: ROS_DOMAIN_ID, else 0 (spec 2.4; the daemon's session
+    is a plain one, without a ROS node)."""
+    from . import ros
+    return topics.own(ros.domain_from(None) if domain is None else domain, topics.check_name(f"mps/{name}"))
 
 
 def status_key(name: str) -> str:

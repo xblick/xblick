@@ -35,20 +35,38 @@ from collections.abc import Iterable
 import numpy as np
 import zenoh
 
-from . import _core, declaration, topics
+from . import _core, declaration, ros, topics
 from .declaration import Program
 from .msg import Message
 from .recording import message_types
-from .camera import parse_attachment
+from .camera import ProtocolError, parse_attachment
 from .session import replies
 from .stamps import age_at_send, header_stamp
 
 ADMIN_KINDS = ("publisher", "subscriber", "queryable", "token")
 # a stream's representations by their keys' ends (topics.py); the longer first: image_raw/compressed is not image_raw
-REPRESENTATIONS = sorted([(topics.SHM, "shm"), (topics.CUDA, "cuda"), (topics.COMPRESSED, "compressed"),
-                          (topics.IMAGE_RAW, "raw"), (topics.CLOUD_SHM, "shm"), (topics.CLOUD_CUDA, "cuda"),
+# a stream's forms by the ends of their names (``key_name``: a ring note's name is its topic's with shm or cuda after
+# it); the longer first: image_raw/compressed is not image_raw
+REPRESENTATIONS = sorted([(f"{topics.IMAGE_RAW}/shm", "shm"), (f"{topics.IMAGE_RAW}/cuda", "cuda"),
+                          (topics.COMPRESSED, "compressed"), (topics.COMPRESSED_DEPTH, "compressed"),
+                          (topics.IMAGE_RAW, "raw"), (f"{topics.CLOUD}/shm", "shm"), (f"{topics.CLOUD}/cuda", "cuda"),
                           (topics.CLOUD_COMPRESSED, "compressed"),
                           (topics.CLOUD, "raw")], key=lambda r: -len(r[0]))
+
+
+def key_name(key: str) -> tuple[str, bool] | None:
+    """(name, ROS) of a sample's key for the tools: on ROS's keys the topic without its leading ``/``, a ring note's
+    with ``/shm`` or ``/cuda`` after it (a private address's with ``/private``); a key of ours without
+    ``xblick/<domain>/``; None for a token or another key."""
+    parts = ros.parse_key(key)
+    if parts is not None:
+        suffix = {ros.KEY: "", ros.CPU_GROUP: "", ros.SHM_GROUP: "/shm", ros.CUDA_GROUP: "/cuda"}.get(parts.group,
+                                                                                                    "/private")
+        return parts.topic.lstrip("/") + suffix, True
+    pieces = str(key).split("/", 2)
+    if len(pieces) == 3 and pieces[0] == topics.OWN and pieces[1].isdigit():
+        return pieces[2], False
+    return None
 JSON = "application/json"
 
 
@@ -70,8 +88,8 @@ class TrafficMeter:
     publish_ns minus the stamp, the publisher's clock alone) and at receive (this host's receive time minus the stamp:
     with the way here, and two hosts' clocks). ``take_ages`` hands out the ages since it was called last; ``recent``
     the last samples' of a key. ``keep`` (keys) also keeps their last sample (``last``), for a look at its content.
-    Subscribing makes publishers produce what nobody else takes (raw images, every transport; not their ROS 2
-    mirrors, which only a ROS subscriber switches on): meter what you look at. ROS 2's keys (``ros_key``) are not counted: Durchblick's own only."""
+    Subscribing makes publishers produce what nobody else takes (raw images, every form, ring notes): meter what you
+    look at. Keys count by their names (``key_name``); tokens and other keys are not counted."""
 
     RECENT = 20  # samples per key in ``recent``
     WINDOW_MAX = 10_000  # ages per key between two take_ages (a fast topic and a slow reader)
@@ -88,14 +106,20 @@ class TrafficMeter:
 
     def _on_sample(self, sample: zenoh.Sample):
         received = time.time_ns()
-        key = str(sample.key_expr)
-        if ros_key(key):
+        named = key_name(str(sample.key_expr))
+        if named is None:
             return
-        encoding, payload = str(sample.encoding), sample.payload.to_bytes()
+        key, on_ros = named
+        payload = sample.payload.to_bytes()
+        parts = ros.parse_key(str(sample.key_expr)) if on_ros else None
+        encoding = "application/cdr;" + parts.type_name if parts is not None else str(sample.encoding)
         stamp = _stamp(key, encoding, payload)
+        raw = sample.attachment.to_bytes() if sample.attachment is not None else None
         try:
-            meta = parse_attachment(sample.attachment.to_bytes() if sample.attachment is not None else None)
-        except ValueError:  # another program's attachment: no age at send
+            meta = parse_attachment(raw) if on_ros else (json.loads(raw) if raw else {})
+        except (ValueError, ProtocolError):  # another program's attachment: no age at send
+            meta = {}
+        if not isinstance(meta, dict):
             meta = {}
         send = age_at_send(stamp, meta.get("publish_ns"))
         receive = received - stamp if stamp else None
@@ -385,8 +409,6 @@ class Use:
 
 def representation(key: str) -> str | None:
     """``raw``, ``compressed``, ``shm`` or ``cuda`` of a stream's key (image or point cloud), None for another key."""
-    place = topics.ring_place(key)  # a ring's key ends with its place (host, GPU)
-    key = place[0] if place is not None else key
     return next((name for end, name in REPRESENTATIONS if key.endswith("/" + end)), None)
 
 

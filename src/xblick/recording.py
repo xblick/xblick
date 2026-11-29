@@ -94,13 +94,12 @@ import numpy as np
 import zenoh
 
 from . import _core, declaration, ros, topics
-from .camera import (FIND_PERIOD, INFO_VERSION, SENT_VERSION, CameraPublisher, ProtocolError, _attachment,
-                     _check_encoding, _declare_advanced_history, _undeclare, congestion, find_streams,
-                     parse_attachment)
+from .camera import (FIND_PERIOD, INFO_VERSION, SENT_VERSION, CameraPublisher, JsonPublisher, ProtocolError, _tail,
+                     _undeclare, blocking_qos, find_streams)
 from .codecs import CODEC_ENCODINGS, JPEG, RVL, decompress, parse_format
 from .encodings import EncodingError, image_to_numpy
 from .encodings import info as encoding_info
-from .msg import CameraInfo, Clock, CompressedImage, Image, Message, PointCloud2, TFMessage, Time
+from .msg import CameraInfo, Clock, CompressedImage, DiagnosticArray, Image, Message, PointCloud2, TFMessage, Time
 from .msgdefs import MSGDEFS
 from .parameters import Parameters
 from .session import (CommandQuery, CommandRefused, answer_attachment, close_at_exit, forget_at_exit, join_at_exit,
@@ -124,9 +123,10 @@ LOG_TIMES = ("receive", "header")
 PACES = ("wall", "step", "clock")
 # keys of the topics that are not streams, below a namespace (the robot's, e.g. robot; its cameras' are <ns>/<camera>;
 # a simulation's world, e.g. sim, has tf, clock and events; a robot's controllers report below {ns}/controller)
-PATTERNS = ("{ns}/joint_states", "{ns}/tf", "{ns}/odom", "{ns}/wrench/*", "{ns}/command/*", "{ns}/controller/**",
-            "{ns}/clock", "{ns}/events", "{ns}/*/tf", "{ns}/*/tf_static", "{ns}/*/imu", "{ns}/*/diagnostics",
-            "{ns}/*/bodies", "{ns}/*/*/bodies", "{ns}/*/*/tf", "{ns}/*/*/odom")
+# ROS's global tf, tf_static and diagnostics (spec 9.3) besides them
+PATTERNS = ("{ns}/joint_states", "{ns}/odom", "{ns}/wrench/*", "{ns}/command/*", "{ns}/controller/**",
+            "{ns}/clock", "{ns}/events", "{ns}/*/imu", "{ns}/*/bodies", "{ns}/*/*/bodies", "{ns}/*/*/odom",
+            "tf", "tf_static", "diagnostics")
 CDR = "application/cdr;"
 JSON = "application/json"
 READY_TIMEOUT = 2.0  # s a record with keys looks for their publishers at most
@@ -157,12 +157,14 @@ def import_mcap():
     return mcap
 
 
-def control_key(name: str) -> str:
-    return topics.check_name(f"xblick/{name}/control")
+def control_key(name: str, domain: int) -> str:
+    """The record and play node's commands: our key ``xblick/<domain>/<name>/control``."""
+    return topics.own(domain, f"{topics.check_name(name)}/control")
 
 
-def status_key(name: str) -> str:
-    return topics.check_name(f"xblick/{name}/status")
+def status_key(name: str, domain: int) -> str:
+    """Its status: our key ``xblick/<domain>/<name>/status``."""
+    return topics.own(domain, f"{topics.check_name(name)}/status")
 
 
 def position_text(play: dict) -> str:
@@ -212,6 +214,17 @@ def is_literal(key: str) -> bool:
     return "*" not in key
 
 
+def compressed_form(record: dict):
+    """The topic function of an image stream's compressed form by its info record: ``compressed``, else
+    ``compressed_depth`` (an RVL stream's, spec 9.1); None for a stream without one."""
+    transports = record.get("transports", ())
+    if "compressed" in transports:
+        return topics.compressed
+    if "compressed_depth" in transports:
+        return topics.compressed_depth
+    return None
+
+
 
 
 ROS_COPY = "xblick_ros_copy"  # channel metadata of a copy for ROS's tools (ROS's /tf_static): not played back
@@ -225,20 +238,19 @@ TF_STATIC_QOS_PROFILE = (
 
 
 class _File:
-    """One MCAP file being written: its channels and schemas. Used by the writer thread only. Each camera's
-    ``tf_static`` also goes to a copy on ROS's ``/tf_static`` (``_write_ros_static``)."""
+    """One MCAP file being written: its channels and schemas. Used by the writer thread only."""
 
-    def __init__(self, path: Path, compression: str):
+    def __init__(self, path: Path, compression: str, own=None):
         mcap = import_mcap()
         self.path = path
+        self.own = own  # the Zenoh key of one of our keys (a name below xblick/<domain>/)
         self._stream = open(path, "wb")  # noqa: SIM115 - closed by finish()
         self._writer = mcap.writer.Writer(self._stream, compression=mcap.writer.CompressionType[compression.upper()])
         self._writer.start(profile="ros2", library=f"xblick {_core.__version__}")
         self._schemas: dict[str, int] = {}
         self._channels: dict[tuple[str, str], int] = {}
         self._static: dict[str, object] = {}  # child frame -> its TransformStamped, of every camera's tf_static so far
-        self._static_channel: int | None = None
-        self.messages = 0  # the samples recorded (the /tf_static copies left out)
+        self.messages = 0  # the samples recorded
         self.bytes = 0
 
     def _schema(self, name: str) -> int:
@@ -247,55 +259,48 @@ class _File:
         return self._schemas[name]
 
     def _channel(self, key: str, encoding: str, info: dict | None) -> int:
+        """A channel of 0.6 (spec 15.1.4): a typed one named by its topic ``/<key>``, with its schema and no Zenoh
+        key; a JSON one (a key of ours) keeps its Zenoh key in the metadata; ROS's /tf_static offered transient
+        local, as rosbag2 records tf2's."""
         channel = self._channels.get((key, encoding))
         if channel is not None:
             return channel
-        schema, message_encoding = 0, encoding  # unknown types: unchanged, under their Zenoh encoding
+        schema, message_encoding = 0, encoding  # unknown types: unchanged, under their encoding
+        metadata = {}
         if encoding.startswith(CDR):
             name = encoding[len(CDR):]
             if name in MSGDEFS:
                 schema, message_encoding = self._schema(name), "cdr"
-        elif encoding == JSON:
-            message_encoding = "json"
-        if ros.is_topic(key):  # a ROS camera's topic (Recorder._subscribe_ros): as ros2 bag record writes it
-            metadata, topic = {}, key
+            if name in ros.TYPE_HASHES:
+                metadata["topic_type_hash"] = ros.hash_of(name)
+            if key == topics.TF_STATIC:
+                metadata["offered_qos_profiles"] = TF_STATIC_QOS_PROFILE
         else:
-            metadata, topic = {"zenoh_key": key, "zenoh_encoding": encoding}, f"/{key}"
+            if encoding == JSON:
+                message_encoding = "json"
+            metadata.update({"zenoh_key": self.own(key), "zenoh_encoding": encoding})
         if info is not None:
             metadata["xblick_info"] = json.dumps(info, separators=(",", ":"))
-        channel = self._writer.register_channel(topic, message_encoding, schema, metadata)
+        channel = self._writer.register_channel(key if ros.is_topic(key) else f"/{key}", message_encoding, schema,
+                                                metadata)
         self._channels[(key, encoding)] = channel
         return channel
 
     def write(self, key: str, encoding: str, payload: bytes, log_ns: int, received_ns: int, info: dict | None):
-        """One sample, logged at ``log_ns``, published (MCAP's publish time) at ``received_ns``, when it came."""
+        """One sample, logged at ``log_ns``, published (MCAP's publish time) at ``received_ns``, when it came. A
+        message on ROS's /tf_static goes in with every static transform of the file so far (one publisher's cache
+        of depth 1 then holds all of them, as tf2's static broadcaster sends them)."""
+        if key == topics.TF_STATIC and encoding == CDR + TFMessage.TYPE:
+            try:
+                for t in TFMessage.deserialize(payload).transforms:
+                    self._static[t.child_frame_id] = t
+                payload = bytes(TFMessage(transforms=list(self._static.values())).serialize())
+            except Exception as error:  # noqa: BLE001 - a sample that does not decode stays recorded as it is
+                log.warning(f"/{key}: no TFMessage ({error}); recorded as it came")
         channel = self._channel(key, encoding, info)
         self._writer.add_message(channel, log_ns, payload, received_ns)
         self.messages += 1
         self.bytes += len(payload)
-        if key.endswith("/" + topics.TF_STATIC) and encoding == CDR + TFMessage.TYPE:
-            self._write_ros_static(key, payload, log_ns, received_ns)
-
-    def _write_ros_static(self, key: str, payload: bytes, log_ns: int, received_ns: int):
-        """A camera's tf_static also on ROS's global ``/tf_static``, for ROS's tools (``ros2 bag play`` feeds tf2
-        from it): every camera's static transforms in this file so far in one message, as tf2's static broadcaster
-        sends them, so that the last message holds all; transient local, as rosbag2 records tf2's. Marked
-        ``ROS_COPY``: our playback leaves it out (its cameras' tf_static go to /tf_static themselves)."""
-        try:
-            transforms = TFMessage.deserialize(payload).transforms
-        except Exception as error:  # noqa: BLE001 - a sample that does not decode stays recorded, without a copy
-            log.warning(f"{key}: no TFMessage ({error}); not copied to /tf_static")
-            return
-        for t in transforms:
-            self._static[t.child_frame_id] = t
-        if self._static_channel is None:
-            self._static_channel = self._writer.register_channel(
-                ros.TF_STATIC_TOPIC, "cdr", self._schema(TFMessage.TYPE),
-                {"zenoh_key": topics.TF_STATIC, "zenoh_encoding": CDR + TFMessage.TYPE, ROS_COPY: ros.TF_STATIC_TOPIC,
-                 "offered_qos_profiles": TF_STATIC_QOS_PROFILE, "topic_type_hash": ros.hash_of(TFMessage.TYPE)})
-        copy = bytes(TFMessage(transforms=list(self._static.values())).serialize())
-        self._writer.add_message(self._static_channel, log_ns, copy, received_ns)
-        self.bytes += len(copy)
 
     def metadata(self, name: str, values: dict):
         """An MCAP metadata record: string values (others as JSON)."""
@@ -399,32 +404,42 @@ def sqlite_text(path: Path) -> str:
 
 
 def key_of(channel) -> str | None:
-    """The key of a channel's messages: its ``zenoh_key`` (xblick record's), else a rosbag2's ROS topic as live
-    reading maps it (``/<key>``: the topic without its leading ``/``); None for a copy for ROS's tools (``ROS_COPY``),
-    which is not played."""
+    """The name of a channel's messages, by which a playback knows it (a 0.5 key: a topic without its leading ``/``):
+    a 0.5 recording's ``zenoh_key``, a 0.6 JSON channel's key of ours without ``xblick/<domain>/``, else the topic
+    without its ``/`` (0.6 and rosbag2); None for 0.5's copy for ROS's tools (``ROS_COPY``), which is not played."""
     if ROS_COPY in channel.metadata:
         return None
     key = channel.metadata.get("zenoh_key")
-    return key if key is not None else channel.topic.lstrip("/")
+    if key is None:
+        return channel.topic.lstrip("/")
+    parts = key.split("/")
+    if len(parts) > 2 and parts[0] == topics.OWN and parts[1].isdigit():
+        return "/".join(parts[2:])
+    return key
+
+
+def of_05(channel) -> bool:
+    """A channel of a recording of 0.5 (spec 15.1.4): a Zenoh key with a CDR encoding in its metadata."""
+    return "zenoh_key" in channel.metadata and str(channel.metadata.get("zenoh_encoding", "")).startswith(CDR)
 
 
 def channel_key(channel, schema) -> tuple[str | None, str | None]:
-    """(key, Zenoh encoding) of a channel: xblick record's from its metadata; a rosbag2's (ros2 bag record, no
-    zenoh_key) from its ROS topic (``key_of``) and its CDR type, ``application/cdr;<type>``; (None, None) for a copy
-    for ROS's tools (``ROS_COPY``). ValueError for a channel that is neither."""
+    """(name, encoding) of a channel: a 0.5 recording's or a JSON channel's from its metadata; a 0.6 recording's
+    and a rosbag2's from its ROS topic (``key_of``) and its CDR type, ``application/cdr;<type>``; (None, None) for a
+    copy for ROS's tools (``ROS_COPY``). ValueError for a channel that is neither."""
     if ROS_COPY in channel.metadata:
         return None, None
     key, encoding = channel.metadata.get("zenoh_key"), channel.metadata.get("zenoh_encoding")
     if key is not None and encoding is not None:
-        return key, encoding
+        return key_of(channel), encoding
     if key is None and channel.message_encoding == "cdr" and schema is not None and schema.encoding == "ros2msg":
         try:
             ros.check_ros_name(channel.topic)
         except ros.RosError as error:
             raise ValueError(f"channel {channel.topic}: {error}") from None
         return key_of(channel), CDR + schema.name
-    raise ValueError(f"channel {channel.topic}: neither xblick record's (zenoh_key, zenoh_encoding) nor rosbag2's "
-                     f"(CDR with a ros2msg schema); it has {channel.message_encoding!r}")
+    raise ValueError(f"channel {channel.topic}: neither xblick record's (a topic with a ros2msg schema, or "
+                     f"zenoh_key and zenoh_encoding) nor rosbag2's; it has {channel.message_encoding!r}")
 
 
 def rosbag_streams(channels, wanted) -> tuple[set[str], set[str]]:
@@ -433,7 +448,8 @@ def rosbag_streams(channels, wanted) -> tuple[set[str], set[str]]:
     (image_transport's names, as live reading maps them)."""
     raw, compressed = set(), set()
     for channel, schema in channels:
-        if "zenoh_key" in channel.metadata or schema is None or not wanted(key_of(channel)):
+        if ("zenoh_key" in channel.metadata or "xblick_info" in channel.metadata or schema is None
+                or not wanted(key_of(channel))):
             continue
         key = key_of(channel)
         if schema.name == Image.TYPE and key.endswith("/" + topics.IMAGE_RAW):
@@ -482,7 +498,8 @@ def rosbag_depth_streams(channels, wanted) -> set[str]:
     raw, compressed = rosbag_streams(channels, wanted)
     depth = set()
     for channel, schema in channels:
-        if "zenoh_key" in channel.metadata or schema is None or not wanted(key_of(channel)):
+        if ("zenoh_key" in channel.metadata or "xblick_info" in channel.metadata or schema is None
+                or not wanted(key_of(channel))):
             continue
         key = key_of(channel)
         if schema.name == CompressedImage.TYPE and key.endswith("/" + COMPRESSED_DEPTH):
@@ -520,6 +537,8 @@ class Recorder:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.name = name
         declaration.add_name(session, name)  # what the program declares (declaration.py)
+        self._domain = topics.domain_of(session)
+        self._static_so_far: bytes | None = None  # the last /tf_static message: into each new file
         self.patterns = [p.format(ns=namespace) for p in PATTERNS]
         self.prefix = prefix
         self.points = points
@@ -561,10 +580,11 @@ class Recorder:
         self._blocking_keys: set[str] = set()  # keys of blocking publishers: the only ones it blocks for and checks
         self._dropped_by_key: dict[str, int] = {}  # samples it dropped (queue full), by key
         self._summary: dict | None = None  # a recording with keys: what was recorded and checked (file metadata)
-        self._status = session.declare_publisher(status_key(name), encoding=zenoh.Encoding.APPLICATION_JSON)
-        self._status_queryable = session.declare_queryable(status_key(name), self._answer_status)
-        self._control = session.declare_subscriber(control_key(name), self._on_control)
-        self._control_queryable = session.declare_queryable(control_key(name), self._on_request)
+        self._status = session.declare_publisher(status_key(name, self._domain),
+                                                 encoding=zenoh.Encoding.APPLICATION_JSON)
+        self._status_queryable = session.declare_queryable(status_key(name, self._domain), self._answer_status)
+        self._control = session.declare_subscriber(control_key(name, self._domain), self._on_control)
+        self._control_queryable = session.declare_queryable(control_key(name, self._domain), self._on_request)
         self._closed = threading.Event()
         self._status_thread = threading.Thread(target=self._publish_status, name="xblick-record status",
                                                daemon=True)
@@ -655,7 +675,8 @@ class Recorder:
 
     def _answer_status(self, query: zenoh.Query):
         # names this node and its clock: the read before a command (request), whose answer the command is sent to
-        query.reply(status_key(self.name), json.dumps(self.status()), encoding=zenoh.Encoding.APPLICATION_JSON,
+        query.reply(status_key(self.name, self._domain), json.dumps(self.status()),
+                    encoding=zenoh.Encoding.APPLICATION_JSON,
                     attachment=answer_attachment(node_id(self.session)))
 
     def _publish_status(self):
@@ -681,7 +702,7 @@ class Recorder:
         reply (session.refuse)."""
         try:
             try:
-                received = CommandQuery(query, node_id(self.session), control_key(self.name))
+                received = CommandQuery(query, node_id(self.session), control_key(self.name, self._domain))
                 received.check_node()
                 payload = query.payload.to_bytes() if query.payload is not None else b""
                 reply = self._execute(payload, received.check_deadline)
@@ -692,9 +713,10 @@ class Recorder:
                 return
             except BaseException as error:  # noqa: BLE001 - nothing may leave a query without a reply; in this thread
                 # also SystemExit (record without the mcap package): it would end only this thread, unanswered
-                query.reply_err(f"{control_key(self.name)}: {type(error).__name__}: {error}")
+                query.reply_err(f"{control_key(self.name, self._domain)}: {type(error).__name__}: {error}")
                 return
-            query.reply(control_key(self.name), json.dumps(reply), encoding=zenoh.Encoding.APPLICATION_JSON,
+            query.reply(control_key(self.name, self._domain), json.dumps(reply),
+                        encoding=zenoh.Encoding.APPLICATION_JSON,
                         attachment=answer_attachment(received.zid, received.checked))
         finally:
             query.drop()
@@ -866,7 +888,7 @@ class Recorder:
         for pattern in self.keys:
             if pattern.endswith(topics.TF_STATIC):
                 continue
-            for reply in replies(self.session, f"{pattern}/{topics.SENT}", 1.0):
+            for reply in replies(self.session, topics.own(self._domain, f"{pattern}/{topics.SENT}"), 1.0):
                 if reply.ok is None:
                     continue
                 record = json.loads(reply.ok.payload.to_bytes())
@@ -885,11 +907,11 @@ class Recorder:
 
     def _ask_info(self, pattern: str):
         """The info records of the streams and detections a key expression names, into _info by recorded key."""
-        for suffix in ("/" + topics.COMPRESSED, "/" + topics.CLOUD, ""):
+        for suffix in ("/" + topics.COMPRESSED, "/" + topics.COMPRESSED_DEPTH, "/" + topics.CLOUD, ""):
             if pattern.endswith(suffix):
                 base = pattern[: len(pattern) - len(suffix)]
                 break
-        for reply in replies(self.session, f"{base}/{topics.INFO}", 1.0):
+        for reply in replies(self.session, topics.own(self._domain, f"{base}/{topics.INFO}"), 1.0):
             if reply.ok is None:
                 continue
             try:
@@ -898,9 +920,10 @@ class Recorder:
                 continue  # no info record (find_streams skips those too)
             if not isinstance(record, dict):
                 continue
-            found = str(reply.ok.key_expr)[: -len(topics.INFO) - 1]
+            found = topics.base_of_info(self._domain, str(reply.ok.key_expr))
             kind = record.get("kind")
-            key = {"image": topics.compressed(found) if "compressed" in record.get("transports", ()) else None,
+            form = compressed_form(record)
+            key = {"image": form(found).lstrip("/") if form is not None else None,
                    "points": f"{found}/{topics.CLOUD}", "detections": found}.get(kind)
             if key is not None:
                 self._info[key] = record
@@ -1145,27 +1168,67 @@ class Recorder:
     # ------------------------------------------------------------------------------------------- threads
 
     def _subscribe(self, key: str, info: dict | None):
+        """Records ``key``, a name or a pattern of 0.5's form (``robot/joint_states``, ``robot/wrench/*``): the topics
+        ``/<key>`` of every type, through plain Zenoh subscribers of ROS's keys (the bytes on ``K`` and
+        ``K/_buf_cpu``: our publishers send them to any subscriber, spec 6.1.2), and our JSON keys
+        ``xblick/<domain>/<key>``. ROS's ``/tf_static`` through a transient-local reader, which gets the publishers'
+        caches."""
         with self._lock:
             if key in self._subscribers or not self._recording.is_set() or self._stopping.is_set():
                 return
             if info is not None:
                 self._info[key] = info
-            self._subscribers[key] = self.session.declare_subscriber(key, self._on_sample)
+            if key == topics.TF_STATIC:
+                self._subscribers[key] = self.session.ros.node.subscriber(
+                    ros.TF_STATIC_TOPIC, TFMessage.TYPE,
+                    lambda payload, sample: self._take(key, CDR + TFMessage.TYPE, payload, sample.meta),
+                    ros.TF_STATIC_READ_QOS, daemon=True)
+                return
+            typed = f"{self._domain}/{key}/*/*"
+            canon = zenoh.KeyExpr.autocanonize  # "**/*" is "*/**" in Zenoh's canonical form
+            self._subscribers[key] = [
+                self.session.declare_subscriber(canon(typed), self._on_typed),
+                self.session.declare_subscriber(canon(ros.cpu_group_key(typed)), self._on_typed),
+                self.session.declare_subscriber(canon(topics.own(self._domain, key)), self._on_own)]
 
     def _subscribe_ros(self, topic: str, type_name: str):
-        """A ROS camera's topic (``_look``), recorded under its ROS name (``_File``: a channel as rosbag2's)."""
+        """A ROS camera's topic (``_look``), through a ROS reader: a stock publisher of a buffer type sends only to a
+        reader with a token."""
+        name = topic.lstrip("/")
         with self._lock:
-            if topic in self._subscribers or not self._recording.is_set() or self._stopping.is_set():
+            if name in self._subscribers or not self._recording.is_set() or self._stopping.is_set():
                 return
             encoding = CDR + type_name
-            self._subscribers[topic] = self.session.ros.node.subscriber(
-                topic, type_name, lambda payload, *_: self._take(topic, encoding, payload, None), daemon=True)
+            self._subscribers[name] = self.session.ros.node.subscriber(
+                topic, type_name, lambda payload, sample: self._take(name, encoding, payload, sample.meta),
+                daemon=True)
 
-    def _on_sample(self, sample: zenoh.Sample):
-        self._take(str(sample.key_expr), str(sample.encoding), sample.payload.to_bytes(), sample.attachment)
+    def _on_typed(self, sample: zenoh.Sample):
+        """A sample of a topic: its name and type from its key (``<domain>/<topic>/<DDS type>/<hash>``, then
+        nothing or ``_buf_cpu``), our fields from its attachment."""
+        parts = str(sample.key_expr).split("/")
+        at = next((i for i, part in enumerate(parts) if "::" in part), None)
+        if at is None or at < 2 or len(parts) not in (at + 2, at + 3) or parts[at + 2:] not in ([], [ros.CPU_GROUP]):
+            return  # a ring note or a private address: not the bytes
+        try:
+            attachment = ros.decode_attachment(sample.attachment.to_bytes() if sample.attachment is not None else None)
+            type_name = ros.type_of_dds(parts[at])
+        except ros.RosError:
+            return  # no ROS sample: ROS's readers drop it too
+        self._take("/".join(parts[1:at]), CDR + type_name, sample.payload.to_bytes(), ros.frame_meta(attachment))
 
-    def _take(self, key: str, encoding: str, payload: bytes, attachment):
-        """A sample into the writer's queue (or dropped, counted)."""
+    def _on_own(self, sample: zenoh.Sample):
+        """A sample of a key of ours (JSON: a world's events), our object as its attachment."""
+        key = str(sample.key_expr).split("/", 2)[2]
+        try:
+            meta = json.loads(sample.attachment.to_bytes()) if sample.attachment is not None else None
+        except ValueError:
+            meta = None
+        self._take(key, str(sample.encoding), sample.payload.to_bytes(), meta if isinstance(meta, dict) else None)
+
+    def _take(self, key: str, encoding: str, payload: bytes, meta: dict | None):
+        """A sample into the writer's queue (or dropped, counted); ``meta``: our fields of its attachment, None
+        without them."""
         item = (key, encoding, payload, time.time_ns())
         with self._counts_lock:
             blocking = key in self._blocking_keys
@@ -1189,25 +1252,21 @@ class Recorder:
         with self._counts_lock:
             self._received[key] = self._received.get(key, 0) + 1
             if blocking:
-                self._sequence(key, attachment)
+                self._sequence(key, meta)
 
     def _drop(self, key: str):
         with self._counts_lock:
             self.dropped += 1
             self._dropped_by_key[key] = self._dropped_by_key.get(key, 0) + 1
 
-    def _sequence(self, key: str, attachment):
-        """The attachment's seq of a blocking recording's sample (with _counts_lock)."""
+    def _sequence(self, key: str, meta: dict | None):
+        """Our seq of a blocking recording's sample (with _counts_lock)."""
         if key in self._unsequenced:
             return
-        if attachment is None:
-            self._unsequenced[key] = "a sample without attachment (publish it with blocking=True)"
+        if not meta:
+            self._unsequenced[key] = "a sample without xblick's part of the attachment (publish it with blocking=True)"
             return
-        try:
-            seq = parse_attachment(attachment.to_bytes()).get("seq")
-        except ValueError as error:
-            self._unsequenced[key] = str(error)
-            return
+        seq = meta.get("seq")
         if not isinstance(seq, int):
             self._unsequenced[key] = "a sample without seq in its attachment"
             return
@@ -1218,22 +1277,23 @@ class Recorder:
         (``_look_ros``)."""
         probes, decided = {}, {}  # _look_ros's, of this recording
         try:
-            graph = self.session.ros.graph if getattr(self.session, "ros", None) is not None else None
+            graph = self.session.ros.graph
             while not self._stopping.is_set():
                 for base, record in find_streams(self.session, self.prefix, min(2.0, self.look_every)):
                     kind = record.get("kind")
                     if kind == "image":
-                        if "compressed" not in record.get("transports", ("compressed",)):
+                        form = compressed_form(record)
+                        if form is None:
                             if base not in self._skipped:
                                 self._skipped.add(base)
                                 print(f"{self.prog}: {base} has no compressed form: not recorded", flush=True)
                             continue
-                        self._subscribe(topics.compressed(base), record)
-                        self._subscribe(topics.camera_info(base), None)
+                        self._subscribe(form(base).lstrip("/"), record)
+                        self._subscribe(topics.camera_info(base).lstrip("/"), None)
                     elif kind == "detections":
                         self._subscribe(base, record)
                     elif kind == "points" and self.points:
-                        self._subscribe(topics.cloud(base), record)
+                        self._subscribe(topics.cloud(base).lstrip("/"), record)
                 if graph is not None:  # after find_streams: the graph, made before it, knows ROS's publishers by then
                     self._look_ros(graph, probes, decided)
                 self._stopping.wait(self.look_every)
@@ -1251,7 +1311,7 @@ class Recorder:
         [encoding])), waited for up to PROBE_S here, else taken on a later look. ``decided``: image -> form, of this
         recording."""
         found = ros.camera_streams(graph, self.prefix)
-        offered = {(t.topic, t.type_name) for t in graph.publishers() if not graph.by_xblick(t.zid)}
+        offered = {(t.topic, t.type_name) for t in graph.publishers() if not graph.by_xblick(t.zid)}  # stock
         forms = {}  # image -> the forms its publishers offer, in the probe's order
         for image in found["images"]:
             if image in decided:
@@ -1317,20 +1377,19 @@ class Recorder:
         else:
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
             path = self.directory / f"{self.name}_{stamp}.mcap"
-        f = _File(path, self.compression)
+        f = _File(path, self.compression, lambda name: topics.own(self._domain, name))
         with self._lock:
             self._file = f
             self.files.append(f.path)
             self._recorded.append(f.path)
         print(f"{self.prog}: recording to {f.path}", flush=True)
-        # what is published once: the cameras' fixed transforms, asked for so that every file has them
-        for pattern in self.keys or self.patterns:
-            if pattern.endswith(topics.TF_STATIC):
-                for reply in replies(self.session, pattern, 2.0):
-                    if reply.ok is not None:
-                        key, encoding = str(reply.ok.key_expr), str(reply.ok.encoding)
-                        payload, received = reply.ok.payload.to_bytes(), time.time_ns()
-                        f.write(key, encoding, payload, self._log_ns(key, encoding, payload, received), received, None)
+        # what is published once: the static transforms so far, so that every file has them
+        with self._lock:
+            static = self._static_so_far
+        if static is not None:
+            key, encoding, payload = topics.TF_STATIC, CDR + TFMessage.TYPE, static
+            received = time.time_ns()
+            f.write(key, encoding, payload, self._log_ns(key, encoding, payload, received), received, None)
         return f
 
     def _close(self, f: _File):
@@ -1355,6 +1414,9 @@ class Recorder:
                     opened = time.monotonic()
                 f.write(key, encoding, payload, self._log_ns(key, encoding, payload, received), received,
                         self._info.get(key))
+                if key == topics.TF_STATIC:
+                    with self._lock:
+                        self._static_so_far = payload
         except BaseException as error:  # noqa: BLE001 - raised in the caller's thread by check() and stop()
             self._error = self._write_error = error
         finally:
@@ -1393,12 +1455,12 @@ def request(session: zenoh.Session, name: str, command: str, timeout: float = 30
     parse_command(payload.encode())  # bad ones fail here, not in the node
     # one node of that name as far as its status shows (best effort; session.count), then once (session.command)
     try:
-        to = one_node(session, status_key(name), min(timeout, 10.0))
+        to = one_node(session, status_key(name, topics.domain_of(session)), min(timeout, 10.0))
     except RuntimeError as error:
         raise RuntimeError(f"{error} (the command {command})") from None
     except TimeoutError as error:
         raise TimeoutError(f"{error} (the command {command})") from None
-    answers = send_once(session, control_key(name), timeout, to, payload=payload)
+    answers = send_once(session, control_key(name, topics.domain_of(session)), timeout, to, payload=payload)
     reply = json.loads(answers[0].payload.to_bytes())
     if not isinstance(reply, dict) or reply.get("v") != REPLY_VERSION:
         raise ProtocolError(f"{name}: {reply!r} is no reply of version {REPLY_VERSION}")
@@ -1420,11 +1482,12 @@ def status_replies(session: zenoh.Session, name: str, timeout: float = 2.0) -> l
     FIND_PERIOD seconds until ``timeout``; TimeoutError when none answers."""
     end = time.monotonic() + timeout
     while (remaining := end - time.monotonic()) > 0:
-        answers = [r.ok for r in replies(session, status_key(name), min(remaining, 1.0)) if r.ok is not None]
+        answers = [r.ok for r in replies(session, status_key(name, topics.domain_of(session)), min(remaining, 1.0))
+                   if r.ok is not None]
         if answers:
             return answers
         time.sleep(min(FIND_PERIOD, max(0.0, end - time.monotonic())))
-    raise TimeoutError(f"no record and play node {name!r} answered on {status_key(name)}")
+    raise TimeoutError(f"no record and play node {name!r} answered on {status_key(name, topics.domain_of(session))}")
 
 
 class Recording:
@@ -1719,20 +1782,22 @@ class Player(Paced):
         self._pass_ns = 0  # looped: what each pass moves the stamps on by
         self._file = ""
         self._start_ns, self._end_ns = self._span()
-        self._publishers: dict[str, zenoh.Publisher] = {}
-        self._ros: dict[str, ros.RosPublisher] = {}  # in ROS 2: the ROS publisher of a key (ros.mirror, /tf)
+        self._domain = topics.domain_of(session)
+        self._publishers: dict = {}  # name -> its ros.RosPublisher (a topic) or JsonPublisher (a key of ours)
+        self._shared: dict[str, ros.RosPublisher] = {}  # ROS's global topics (/tf, /tf_static, /diagnostics)
+        self._v05: set[str] = set()  # names of channels of a recording of 0.5 (spec 15.1)
         self._cameras: dict[str, CameraPublisher] = {}  # recorded stream base -> its publisher
         self._raw_streams: set[str] = set()  # bases whose frames are a rosbag2's sensor_msgs/Image on image_raw
         self._depth_streams: set[str] = set()  # bases whose frames are a rosbag2's image_raw/compressedDepth only
         self._queryables: list = []
         self._encodings: dict[str, str] = {}  # key -> its Zenoh encoding
-        self._static: dict[str, bytes] = {}  # tf_static key -> its last payload
+        self._static: dict[str, object] = {}  # child frame -> its TransformStamped, of every /tf_static played
         self._seq: dict[str, int] = {}
         self._host = _core.host_id()
-        self._congestion = congestion(pace != "wall")  # lockstep: every frame reaches its readers
+        self._qos = blocking_qos() if pace != "wall" else ros.STREAM_QOS  # lockstep: every frame reaches its readers
         self._serve()
-        self._clock_subscriber = (session.declare_subscriber(self.clock, self._on_clock) if self.clock is not None
-                                  else None)
+        self._clock_subscriber = (session.ros.node.subscriber(topics.topic(self.clock), Clock.TYPE, self._on_clock)
+                                  if self.clock is not None else None)
 
     @property
     def topics(self) -> list[str]:
@@ -1748,11 +1813,10 @@ class Player(Paced):
 
     # ------------------------------------------------------------------------------------------- lockstep
 
-    def _on_clock(self, sample: zenoh.Sample):
+    def _on_clock(self, payload: bytes, sample):
         """A clock sample (pace clock): frames up to its time may go."""
         try:
-            _check_encoding(self.clock, str(sample.encoding), Clock)
-            t = Clock.deserialize(sample.payload.to_bytes()).clock.to_ns()
+            t = Clock.deserialize(payload).clock.to_ns()
         except BaseException as error:  # noqa: BLE001 - ends the playback, raised by Recorder.check()
             self.error = error
             self.end()
@@ -1765,6 +1829,30 @@ class Player(Paced):
 
     def _out(self, key: str) -> str:
         return f"{self.prefix}/{key}" if self.prefix else key
+
+    def _topic(self, key: str) -> str:
+        """The topic a recorded name plays on (spec 15.1): a 0.5 recording's ``<camera>/tf``, ``<robot>/tf`` and
+        ``<world>/tf`` on ROS's ``/tf``, its ``<camera>/tf_static`` on ``/tf_static``, its diagnostics on
+        ``/diagnostics``; ROS's global topics without the prefix; every other name ``/<prefix>/<name>``."""
+        last = key.rpartition("/")[2]
+        if key in (topics.TF, topics.TF_STATIC, topics.DIAGNOSTICS) or (
+                key in self._v05 and last in (topics.TF, topics.TF_STATIC, topics.DIAGNOSTICS)):
+            return "/" + last
+        return topics.topic(self._out(key))
+
+    def _publisher(self, key: str, encoding: str):
+        """The publisher of a played name: a JSON one on our key, a typed one on its topic (``_topic``), one per
+        global topic for all names that go there."""
+        if not encoding.startswith(CDR):
+            return JsonPublisher(self.session, self._out(key), blocking=self.pace != "wall", source="play")
+        type_name, topic = encoding[len(CDR):], self._topic(key)
+        if topic in self._shared:
+            return self._shared[topic]
+        qos = {ros.TF_STATIC_TOPIC: ros.TF_STATIC_QOS, ros.TF_TOPIC: ros.TF_QOS}.get(topic, self._qos)
+        publisher = self.session.ros.node.publisher(topic, type_name, qos)
+        if topic in (ros.TF_TOPIC, ros.TF_STATIC_TOPIC, "/" + topics.DIAGNOSTICS):
+            self._shared[topic] = publisher
+        return publisher
 
     def _summaries(self):
         for path in self.files:
@@ -1858,7 +1946,8 @@ class Player(Paced):
                 break
             if key in clouds:
                 base, i, kind = key, 0, PointCloud2
-            elif key.endswith("/" + COMPRESSED_DEPTH) and key[: -len(COMPRESSED_DEPTH) - 1] in depth:
+            elif key.endswith("/" + COMPRESSED_DEPTH) and (key[: -len(COMPRESSED_DEPTH) - 1] in depth
+                                                           or key[: -len(COMPRESSED_DEPTH) - 1] in bases):
                 base, i, kind = key[: -len(COMPRESSED_DEPTH) - 1], 0, CompressedImage
             elif key.endswith("/" + topics.COMPRESSED) and key[: -len(topics.COMPRESSED) - 1] not in raw:
                 base, i, kind = key[: -len(topics.COMPRESSED) - 1], 0, CompressedImage
@@ -1894,7 +1983,9 @@ class Player(Paced):
             key, encoding = channel_key(channel, schema)
             if key is None or not self._wanted(key) or key in self._publishers or key in self._types:
                 continue
-            rosbag = "zenoh_key" not in channel.metadata
+            if of_05(channel):
+                self._v05.add(key)
+            rosbag = "zenoh_key" not in channel.metadata and "xblick_info" not in channel.metadata
             if rosbag and key.endswith("/" + topics.COMPRESSED) and key[: -len(topics.COMPRESSED) - 1] in raw:
                 continue  # its stream plays from image_raw
             if not key.endswith(topics.TF_STATIC):
@@ -1909,6 +2000,9 @@ class Player(Paced):
             if key.endswith("/" + topics.COMPRESSED) and info is not None:
                 streams[key[: -len(topics.COMPRESSED) - 1]] = json.loads(info)
                 continue
+            if key.endswith("/" + COMPRESSED_DEPTH) and info is not None:  # a 0.6 recording's RVL stream
+                streams[key[: -len(COMPRESSED_DEPTH) - 1]] = json.loads(info)
+                continue
             if rosbag and (key[: -len(topics.COMPRESSED) - 1] in compressed and key.endswith("/" + topics.COMPRESSED)
                            or key[: -len(topics.IMAGE_RAW) - 1] in raw and key.endswith("/" + topics.IMAGE_RAW)
                            or key[: -len(COMPRESSED_DEPTH) - 1] in depth and key.endswith("/" + COMPRESSED_DEPTH)):
@@ -1917,28 +2011,17 @@ class Player(Paced):
             if rosbag and encoding == CDR + PointCloud2.TYPE and key.endswith("/" + topics.CLOUD):
                 rosbag_clouds.add(key)  # its info record from its first cloud, below
             self._encodings[key] = encoding
-            out = self._out(key)
-            if key.endswith(topics.TF_STATIC):
-                self._queryables.append(self.session.declare_queryable(out, lambda q, k=key: self._answer_static(k, q)))
-                self._queryables.append(_declare_advanced_history(self.session, out,
-                                                                 lambda q, k=key: self._answer_static(k, q)))
             if not key.endswith("/" + topics.CAMERA_INFO):  # those go with their stream's frames
-                self._publishers[key] = self.session.declare_publisher(out, encoding=zenoh.Encoding(encoding),
-                                                                       congestion_control=self._congestion)
-                mirrored = self._ros_publisher(out, encoding)
-                if mirrored is not None:
-                    self._ros[key] = mirrored
+                self._publishers[key] = self._publisher(key, encoding)
             if info is None:
                 continue
-            record = dict(json.loads(info), host=self._host, cuda_device_uuid=None)
+            record = dict(json.loads(info), v=INFO_VERSION, host=self._host, cuda_device_uuid=None)  # spec 15.1.3
             if key.endswith("/" + topics.CLOUD):
                 base = key[: -len(topics.CLOUD) - 1]
                 record["transports"] = ["raw"]
             else:
                 base = key  # detections
-            payload = json.dumps(record, separators=(",", ":"))
-            self._queryables.append(self.session.declare_queryable(
-                self._out(topics.info(base)), lambda q, p=payload, b=base: q.reply(self._out(topics.info(b)), p)))
+            self._serve_info(base, record)
         if self.loop:
             self._movable("looped")
             self._pass_ns = self._loop_length()
@@ -1968,40 +2051,20 @@ class Player(Paced):
                 labels=bool(record.get("labels")), blocking=self.pace != "wall")
         for key in [k for k in self._encodings if k.endswith("/" + topics.CAMERA_INFO)]:
             if key[: -len(topics.CAMERA_INFO) - 1] not in self._cameras:  # camera_info of a stream not played
-                self._publishers[key] = self.session.declare_publisher(
-                    self._out(key), encoding=zenoh.Encoding(self._encodings[key]), congestion_control=self._congestion)
-                mirrored = self._ros_publisher(self._out(key), self._encodings[key])  # as the image beside it
-                if mirrored is not None:
-                    self._ros[key] = mirrored
+                self._publishers[key] = self._publisher(key, self._encodings[key])
+
+    def _serve_info(self, base: str, record: dict):
+        """Answers our key ``<prefix>/<base>/info`` with ``record``."""
+        key = topics.info(self._domain, self._out(base))
+        payload = json.dumps(record, separators=(",", ":"))
+        self._queryables.append(self.session.declare_queryable(key, lambda q, p=payload, k=key: q.reply(k, p)))
 
     def _serve_cloud_info(self, key: str, cloud):
         """The info record of a rosbag2's point cloud ``<base>/cloud``, from its first cloud: raw only."""
         base = key[: -len(topics.CLOUD) - 1]
-        record = {"v": INFO_VERSION, "kind": "points", "xblick": _core.__version__, "host": self._host,
-                  "transports": ["raw"], "fields": [f.name for f in cloud.fields], "frame_id": cloud.header.frame_id,
-                  "source": "play", "cuda_device_uuid": None}
-        payload = json.dumps(record, separators=(",", ":"))
-        self._queryables.append(self.session.declare_queryable(
-            self._out(topics.info(base)), lambda q, p=payload, b=base: q.reply(self._out(topics.info(b)), p)))
-
-    def _ros_publisher(self, out: str, encoding: str):
-        """In ROS 2: ROS's publisher of a played key: a camera's, robot's or world's tf on /tf, a camera's tf_static
-        on /tf_static, every other key on its own topic (ros.mirror). A command key (ros.commanding, e.g. a simulated
-        robot's command/joints and command/tf) is never offered: None."""
-        if getattr(self.session, "ros", None) is None:
-            return None
-        if ros.commanding(out):
-            return ros.mirror(self.session, out, encoding)  # says it is not offered; None
-        parts = out.split("/")
-        if parts[-1] == topics.TF_STATIC:
-            return ros.mirror_tf(self.session, static=True, key=out)
-        if parts[-1] == topics.TF:
-            return ros.mirror_tf(self.session, key=out)
-        return ros.mirror(self.session, out, encoding)
-
-    def _answer_static(self, key: str, query: zenoh.Query):
-        if key in self._static:
-            query.reply(self._out(key), self._static[key], encoding=zenoh.Encoding(self._encodings[key]))
+        self._serve_info(base, {"v": INFO_VERSION, "kind": "points", "xblick": _core.__version__, "host": self._host,
+                                "transports": ["raw"], "fields": [f.name for f in cloud.fields],
+                                "frame_id": cloud.header.frame_id, "source": "play", "cuda_device_uuid": None})
 
     def _moved(self, key: str, payload: bytes, shift: int):
         """The sample with its stamps moved on by ``shift`` ns: a message, or JSON bytes."""
@@ -2023,6 +2086,11 @@ class Player(Paced):
             message = moved if moved is not None else CompressedImage.deserialize(payload)
             self._cameras[key[: -len(topics.COMPRESSED) - 1]].publish_compressed(message)
             return
+        if (key.endswith("/" + COMPRESSED_DEPTH) and key[: -len(COMPRESSED_DEPTH) - 1] in self._cameras
+                and key[: -len(COMPRESSED_DEPTH) - 1] not in self._depth_streams):  # an RVL stream of 0.6
+            message = moved if moved is not None else CompressedImage.deserialize(payload)
+            self._cameras[key[: -len(COMPRESSED_DEPTH) - 1]].publish_compressed(message)
+            return
         if key.endswith("/" + COMPRESSED_DEPTH) and key[: -len(COMPRESSED_DEPTH) - 1] in self._depth_streams:
             message = moved if moved is not None else CompressedImage.deserialize(payload)
             camera = self._cameras[key[: -len(COMPRESSED_DEPTH) - 1]]
@@ -2043,13 +2111,22 @@ class Player(Paced):
             payload = bytes(moved.serialize())
         elif moved is not None:
             payload = moved
+        last = key.rpartition("/")[2]
+        if key in self._v05 and last == topics.DIAGNOSTICS:  # 0.5's camera or controller into hardware_id (spec 9.3)
+            array = DiagnosticArray.deserialize(payload)
+            for status in array.status:
+                status.hardware_id = status.hardware_id or key.rpartition("/")[0]
+            payload = bytes(array.serialize())
+        if self._topic(key) == ros.TF_STATIC_TOPIC:  # every static transform played so far, in one message
+            for t in TFMessage.deserialize(payload).transforms:
+                self._static[t.child_frame_id] = t
+            payload = bytes(TFMessage(transforms=list(self._static.values())).serialize())
         seq = self._seq[key] = self._seq.get(key, 0) + 1
-        self._publishers[key].put(payload, attachment=_attachment(seq, "play"))
-        mirrored = self._ros.get(key)
-        if mirrored is not None and (key.endswith(topics.TF_STATIC) or mirrored.matched):  # tf_static: for its cache
-            mirrored.put(payload)
-        if key.endswith(topics.TF_STATIC):
-            self._static[key] = payload
+        publisher = self._publishers[key]
+        if isinstance(publisher, JsonPublisher):
+            publisher.put(payload)
+        else:
+            publisher.put(payload, lambda ns, seq=seq: _tail(seq, "play", ns))
 
     def _messages(self, from_ns: int | None = None):
         """(log time ns, key, payload) of all files in log-time order (from log time ``from_ns`` on). A rosbag2's
@@ -2122,12 +2199,10 @@ class Player(Paced):
     def close(self):
         self.end()
         if self._clock_subscriber is not None:
-            self._clock_subscriber.undeclare()
+            self._clock_subscriber.close()
         for closable in self._queryables:
             closable.undeclare()
-        for publisher in self._publishers.values():
-            publisher.undeclare()
-        for publisher in self._ros.values():
+        for publisher in {id(p): p for p in self._publishers.values()}.values():
             publisher.close()
         for camera in self._cameras.values():
             camera.close()

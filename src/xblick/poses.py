@@ -349,17 +349,19 @@ def add_pose_argument(parser: argparse.ArgumentParser, frame_option: str = "--fr
         "--pose", type=float, nargs=6, default=None, metavar=("X", "Y", "Z", "YAW", "PITCH", "ROLL"),
         help="the camera's fixed pose in the room: its body frame (x forward, y left, z up) in the frame world, X Y Z "
              "in metres, YAW PITCH ROLL in degrees (a positive pitch looks down). Published once on "
-             f"<camera>/tf_static and answered to later subscribers, with the step to the optical frame: the images "
+             f"ROS's /tf_static and kept for later readers, with the step to the optical frame: the images "
              f"are then in <{frame_option.lstrip('-')}>{OPTICAL_SUFFIX}. Nodes that need the camera's pose in the "
              "room (xblick-boxer, collect_views) look it up there. Example, a webcam on a monitor 1.5 m high, looking "
              f"slightly down: --pose {POSE_EXAMPLE} (default: no pose)")
 
 
 class _TfSubscriber(TransformSubscriber):
-    """TransformSubscriber on any key of TFMessages (not only <camera>/tf)."""
+    """TransformSubscriber on any topic of TFMessages (``/tf`` for ``tf``, else ``/<key>``)."""
 
-    def __init__(self, session: zenoh.Session, key: str, callback):
-        self.key = topics.check_name(key)
+    def __init__(self, session, key: str, callback):
+        from . import ros
+        self.key = ros.TF_TOPIC if key.strip("/") == topics.TF else topics.topic(key)
         self._callback = callback
         self._error: BaseException | None = None
-        self._subscriber = session.declare_subscriber(self.key, self._on_sample)
+        self._subscriber = ros.of(session).node.subscriber(self.key, TFMessage.TYPE, self._take,
+                                                           ros.TF_QOS if self.key == ros.TF_TOPIC else ros.STREAM_QOS)

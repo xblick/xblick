@@ -51,8 +51,6 @@ def short(zid: str) -> str:
 def stream_base(key: str) -> str:
     """The stream a representation key belongs to (``test/camera/color`` of ``.../image_raw/shm/<host>``,
     ``.../camera_info``, ``.../info``); any other key unchanged."""
-    place = topics.ring_place(key)
-    key = place[0] if place is not None else key
     for end, _ in survey.REPRESENTATIONS:
         if key.endswith("/" + end):
             return key[: -len(end) - 1]

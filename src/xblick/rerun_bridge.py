@@ -125,7 +125,7 @@ import zenoh
 from . import ros, topics
 from . import stamps
 from .camera import (ImageSubscriber, ProtocolError, StaticTransformSubscriber, TransformSubscriber, _check_encoding,
-                     parse_attachment)
+                     parse_attachment, sample_reader)
 from .codecs import JPEG, decompress, parse_format
 from .encodings import EncodingError
 from .detections import DetectionSubscriber
@@ -597,16 +597,23 @@ class RerunBridge:
             thread.start()
             subs.append((thread, stop))
         elif kind == "bases":
-            subs += [session.declare_subscriber(topics.camera_info(key), partial(self._on_info, key)),
-                     session.declare_subscriber(topics.compressed(key), partial(self._on_image, key))]
+            # the compressed form: compressed, or compressedDepth for an RVL stream (spec 9.1)
+            subs += [sample_reader(session, topics.camera_info(key), CameraInfo.TYPE, partial(self._on_info, key)),
+                     sample_reader(session, topics.compressed(key), CompressedImage.TYPE, partial(self._on_image, key)),
+                     sample_reader(session, topics.compressed_depth(key), CompressedImage.TYPE,
+                                   partial(self._on_image, key))]
         elif kind == "segmentations":
-            subs.append(session.declare_subscriber(topics.compressed(key), partial(self._on_segmentation, key)))
+            subs.append(sample_reader(session, topics.compressed(key), CompressedImage.TYPE,
+                                      partial(self._on_segmentation, key)))
         elif kind == "bodies":
-            subs.append(session.declare_subscriber(key, partial(self._on_bodies, camera_of_entry(kind, key))))
+            subs.append(sample_reader(session, topics.topic(key) if key != topics.TF else ros.TF_TOPIC,
+                                      TFMessage.TYPE, partial(self._on_bodies, camera_of_entry(kind, key)), ros.TF_QOS))
         elif kind == "imu":
-            subs.append(session.declare_subscriber(key, partial(self._on_imu, camera_of(key))))
+            subs.append(sample_reader(session, topics.topic(key), Imu.TYPE, partial(self._on_imu, camera_of(key))))
         elif kind == "diagnostics":
-            subs.append(session.declare_subscriber(key, partial(self._on_diagnostics, camera_of(key))))
+            camera = camera_of(key)
+            subs.append(sample_reader(session, topics.diagnostics(), DiagnosticArray.TYPE,
+                                      lambda sample, c=camera: self._on_diagnostics_of(c, sample)))
         elif kind == "trajectories":
             self._trails[key] = collections.deque(maxlen=TRAIL_POINTS)
             reader = _TfSubscriber(session, key, partial(self._on_trajectory, key))
@@ -1029,6 +1036,15 @@ class RerunBridge:
 
     def _on_diagnostics(self, camera: str, sample: zenoh.Sample):
         self._guarded(self._log_diagnostics, camera, sample)
+
+    def _on_diagnostics_of(self, camera: str, sample):
+        """A sample of ROS's /diagnostics: logged for ``camera`` when its statuses name it (``hardware_id``)."""
+        try:
+            statuses = DiagnosticArray.deserialize(sample.payload.to_bytes()).status
+        except Exception:  # noqa: BLE001 - _log_diagnostics says it
+            statuses = None
+        if statuses is None or any(status.hardware_id == camera for status in statuses):
+            self._on_diagnostics(camera, sample)
 
     def _log_imu(self, camera: str, sample: zenoh.Sample):
         key = str(sample.key_expr)
