@@ -2002,14 +2002,17 @@ class Player(Paced):
 
     def _kind(self, key: str) -> tuple[str | None, bool]:
         """A recorded name's message type (None: not known, JSON) and whether its channel is a rosbag2's (a recording
-        that is not ours: no ``zenoh_key`` and no ``xblick_info`` in its metadata)."""
+        that is not ours: a file whose MCAP header names another library than xblick's, and a channel without
+        ``zenoh_key`` and ``xblick_info`` in its metadata)."""
         if self._channel_kinds is None:
             kinds = {}
-            for _, summary in self._summaries():
+            for path, summary in self._summaries():
+                with open(path, "rb") as stream:
+                    ours = self.mcap.reader.make_reader(stream).get_header().library.startswith("xblick")
                 for channel in summary.channels.values():
                     name = key_of(channel)
                     schema = summary.schemas.get(channel.schema_id)
-                    rosbag = "zenoh_key" not in channel.metadata and "xblick_info" not in channel.metadata
+                    rosbag = not ours and "zenoh_key" not in channel.metadata and "xblick_info" not in channel.metadata
                     if name is not None:
                         kinds[name] = (schema.name if schema is not None else None, rosbag)
             self._channel_kinds = kinds
