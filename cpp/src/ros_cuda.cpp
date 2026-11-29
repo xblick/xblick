@@ -1130,6 +1130,31 @@ namespace xblick::ros_cuda
     std::string socket_dir_from_environment() { return env_or(kSocketsEnv, kDefaultSocketDir); }
     std::string shm_dir_from_environment() { return env_or(kShmEnv, kDefaultShmDir); }
 
+    namespace
+    {
+        // rmw_zenoh's escape of a backend's name and metadata undone: %25 %3B %3A %2F (spec rule 4.8)
+        std::string unescape(std::string_view field)
+        {
+            std::string out;
+            for (std::size_t i = 0; i < field.size(); ++i)
+            {
+                if (field[i] == '%')
+                {
+                    const std::string_view code = field.substr(i + 1, 2);
+                    const char c = code == "25" ? '%' : code == "3B" ? ';' : code == "3A" ? ':' : code == "2F" ? '/' : 0;
+                    if (c != 0)
+                    {
+                        out += c;
+                        i += 2;
+                        continue;
+                    }
+                }
+                out += field[i];
+            }
+            return out;
+        }
+    }  // namespace
+
     std::map<std::string, std::string> backends_of(const std::string& part)
     {
         std::map<std::string, std::string> out;
@@ -1146,8 +1171,8 @@ namespace xblick::ros_cuda
             if (not item.empty())
             {
                 const std::size_t colon = item.find(':');
-                out[std::string(item.substr(0, colon))] =
-                    colon == std::string_view::npos ? std::string() : std::string(item.substr(colon + 1));
+                out[unescape(item.substr(0, colon))] =
+                    colon == std::string_view::npos ? std::string() : unescape(item.substr(colon + 1));
             }
             if (end == std::string_view::npos)
             {
@@ -1514,22 +1539,11 @@ namespace xblick::ros_cuda
 
     std::optional<Plan> Link::plan()
     {
+        // Only a reader whose backends name cuda gets descriptors here (rule 6.1.4); every other private reader gets
+        // the bytes from the publisher (ros.hpp Publisher), byte readers on <key>/_buf_cpu.
         Impl& m = *impl_;
         const double now = seconds_now();
         std::lock_guard lock(m.mutex);
-        bool any_cuda = false;
-        for (const auto& [key, r] : m.readers)
-        {
-            any_cuda = any_cuda or r.wants_cuda();
-            if (not r.backends)
-            {
-                return std::nullopt;  // Jazzy or an older xblick: the key, for everyone
-            }
-        }
-        if (not any_cuda)
-        {
-            return std::nullopt;
-        }
         Plan plan;
         for (auto& [key, r] : m.readers)
         {
@@ -1544,14 +1558,6 @@ namespace xblick::ros_cuda
             {
                 plan.gpu.emplace_back(r.token.gid, r.device_id);
                 plan.depth = std::max(plan.depth, static_cast<std::uint32_t>(std::max(r.token.depth, 0)));
-            }
-            else if (r.cpu_only())
-            {
-                plan.cpu_group = true;
-            }
-            else
-            {
-                plan.cpu.push_back(r.token.gid);
             }
         }
         if (plan.gpu.empty())

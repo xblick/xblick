@@ -71,15 +71,15 @@ namespace xblick
         // record (program, version, the core's version, names, host, the whole command line, process id, start time).
         // The command line is visible to everything that reaches the network. false: a session that does not.
         bool declare = true;
-        // Take part in ROS 2 as well (ros.hpp): the session is a ROS node of this name on this domain (ros::of), and
-        // the publishers and parameters made with it offer themselves to ROS too (docs/integrations/ros2.md). By
-        // default as XBLICK_ROS says (ros::from_environment: a part unless it is 0; RosError for a value other than 0
-        // and 1); std::nullopt: no part, nothing of ROS is sent. An empty node name: the program's (node_name_of).
-        std::optional<ros::Options> ros = ros::from_environment();
+        // The session's node in ROS 2 (ros.hpp): every session is the program's ROS node of this name on this domain
+        // (ros::of), and the publishers and parameters made with it are its entities (docs/integrations/ros2.md). By
+        // default the domain of ROS_DOMAIN_ID (else 0; RosError for a value that is no integer from 0) and the
+        // program's name. An empty node name: the program's (node_name_of).
+        ros::Options ros = ros::default_options("");
     };
 
-    // xblick/sessions/<zid>/program: a session's declaration (SessionOptions::declare).
-    std::string declaration_key(const std::string& zid);
+    // xblick/<domain>/sessions/<zid>/program: a session's declaration (SessionOptions::declare).
+    std::string declaration_key(int domain, const std::string& zid);
     // Adds a camera or node name (test/camera, test/camera/yolox) to the declaration of `session` once; false when
     // the session does not declare. CameraPublisher and PointCloudPublisher add their camera's (base's parent).
     bool add_name(const zenoh::Session& session, std::string name);
@@ -212,6 +212,18 @@ namespace xblick
                                        std::chrono::milliseconds timeout,
                                        const std::optional<std::vector<std::uint8_t>>& payload,
                                        const std::optional<CommandTarget>& to);
+
+    // A ROS service call's attachment from our request object (ros::Client::attachment: ROS's 33 bytes with the
+    // client's sequence number and gid, then `tail`; rule 5.1.9). With one, a query asks with target ALL_COMPLETE, as
+    // a ROS client (rule 9.5), and the command object goes into the tail.
+    using Attach = std::function<std::vector<std::uint8_t>(std::string_view tail)>;
+    std::vector<zenoh::Reply> ask(const zenoh::Session& session, const std::string& selector,
+                                  std::chrono::milliseconds timeout,
+                                  const std::optional<std::vector<std::uint8_t>>& payload, const Attach& attach);
+    std::vector<zenoh::Reply> ask_once(const zenoh::Session& session, const std::string& selector,
+                                       std::chrono::milliseconds timeout,
+                                       const std::optional<std::vector<std::uint8_t>>& payload,
+                                       const std::optional<CommandTarget>& to, const Attach& attach);
 
     // An error reply's case (protocol.hpp): refused as past the deadline (kExpired), refused by a node the command was
     // not meant for (kNotTarget).
@@ -355,45 +367,39 @@ namespace xblick
         std::unique_ptr<Impl> impl_;
     };
 
-    // A camera's fixed transforms between its streams' frames, on <camera>/tf_static (protocol.hpp): published once
-    // and answered on request for as long as this object lives, as ROS's latched /tf_static. Also answered to
-    // zenoh-ext's AdvancedSubscriber (tf_static/@adv/pub/<zid>/**), so that a late transient-local ROS subscriber
-    // behind zenoh-bridge-ros2dds gets them.
+    // A camera's fixed transforms between its streams' frames on ROS's /tf_static (transient local, a cache of 1):
+    // published once and kept for late readers for as long as this object lives, as tf2's static broadcaster.
     class StaticTransformPublisher
     {
     public:
+        // `camera`: the camera whose frames these are (checked as a name; the topic is the global /tf_static).
         StaticTransformPublisher(zenoh::Session& session, const std::string& camera, TFMessage transforms);
         StaticTransformPublisher(const StaticTransformPublisher&) = delete;
         StaticTransformPublisher& operator=(const StaticTransformPublisher&) = delete;
 
-        const std::string& key() const { return key_; }
+        const std::string& key() const;  // the ROS key of /tf_static
 
     private:
-        std::string key_;
-        std::vector<std::uint8_t> payload_;
-        std::optional<zenoh::Queryable<void>> queryable_;
-        std::optional<zenoh::Queryable<void>> history_queryable_;
-        std::unique_ptr<ros::Publisher> ros_;  // --ros: on ROS's /tf_static, kept for late ROS subscribers
+        std::unique_ptr<ros::Publisher> publisher_;
     };
 
-    // A camera's fixed transforms from <camera>/tf_static, as Python's StaticTransformSubscriber: those its publisher
-    // answers when asked (in a thread of its own, asked again until an answer comes or timeout ends: right after a
-    // session connects, a query can end at once without answers) and every later publication (a restarted camera).
-    // `ros` (a session with --ros): ROS 2's global /tf_static instead, every publisher's, also those that published
-    // before this subscriber started (their caches, transient local), `camera` unused; latest() then holds every
-    // transform received, the newest per child frame (as tf2 keeps them).
+    // The fixed transforms on ROS's /tf_static, as Python's StaticTransformSubscriber: every publisher's, also those
+    // that published before this subscriber started (their caches, transient local). latest() holds every transform
+    // received, the newest per child frame (as tf2 keeps them; the spec's question 3: every transform, whatever
+    // camera). `camera` is checked as a name and otherwise unused.
     class StaticTransformSubscriber
     {
     public:
         StaticTransformSubscriber(zenoh::Session& session, const std::string& camera,
-                                  std::chrono::milliseconds timeout = std::chrono::seconds(10), bool ros = false);
+                                  std::chrono::milliseconds timeout = std::chrono::seconds(10));
         ~StaticTransformSubscriber();
         StaticTransformSubscriber(const StaticTransformSubscriber&) = delete;
         StaticTransformSubscriber& operator=(const StaticTransformSubscriber&) = delete;
 
-        // The newest transforms; empty until they came. Throws ProtocolError for a publisher of another version.
+        // The newest transforms; empty until they came. Throws ProtocolError when a sample of another type hash did
+        // not decode, or the reader is strict (ros::Subscriber).
         std::optional<TFMessage> latest() const;
-        // How often the transforms came (answers and publications): a change says that latest() may have changed.
+        // How often transforms came: a change says that latest() may have changed.
         std::uint64_t received() const;
 
     private:
@@ -411,7 +417,7 @@ namespace xblick
     std::optional<RigidTransform> lookup(const TFMessage& transforms, const std::string& parent,
                                          const std::string& child);
 
-    // A camera's IMU on <camera>/imu (protocol.hpp): one message per sample, dropped under congestion as images are.
+    // A camera's IMU on /<camera>/imu: one message per sample, dropped under congestion as images are.
     class ImuPublisher
     {
     public:
@@ -421,13 +427,12 @@ namespace xblick
         void publish(const Imu& sample);
 
     private:
-        zenoh::Publisher publisher_;
-        std::unique_ptr<ros::Publisher> ros_;  // --ros: /<camera>/imu
+        std::unique_ptr<ros::Publisher> publisher_;
     };
 
-    // How a camera's publishers are doing, on <camera>/diagnostics (protocol.hpp), as ROS's /diagnostics: publish one
-    // DiagnosticArray about once a second, its status named after the publisher ("azure_kinect", "body_tracking").
-    // Every sample's attachment names the session ("zid"): the nodes of a camera share its diagnostics key.
+    // How a camera's publishers are doing, on ROS's /diagnostics: publish one DiagnosticArray about once a second,
+    // its status named after the publisher ("azure_kinect", "body_tracking"), its hardware_id the camera's name where
+    // the status leaves it empty (the spec's section 9.3). Every sample's attachment names the session ("zid").
     class DiagnosticsPublisher
     {
     public:
@@ -435,14 +440,14 @@ namespace xblick
         void publish(const DiagnosticArray& diagnostics);
 
     private:
-        zenoh::Publisher publisher_;
-        std::unique_ptr<ros::Publisher> ros_;  // --ros: /<camera>/diagnostics
+        std::unique_ptr<ros::Publisher> publisher_;
+        std::string camera_;
         std::string zid_;
         std::int64_t seq_ = 0;
     };
 
-    // One ROS type on one key (checked as a topic name), the type's encoding on every sample: for a topic that has no
-    // publisher of its own here (e.g. a controller's records, protocol.hpp).
+    // One ROS type on the ROS topic /<name> (name checked as a topic name): for a topic that has no publisher of its
+    // own here (e.g. a controller's records, protocol.hpp). The name of --ros-clock goes to ROS's /clock as well.
     class MessagePublisher
     {
     public:
@@ -453,14 +458,15 @@ namespace xblick
             put(message.serialize());
         }
         void put(const std::vector<std::uint8_t>& payload);
+        bool subscribed() const;
 
     private:
-        zenoh::Publisher publisher_;
-        std::unique_ptr<ros::Publisher> ros_;  // --ros: /<key>, for a ROS type and no command key
+        std::unique_ptr<ros::Publisher> publisher_;
+        std::unique_ptr<ros::Publisher> clock_;  // --ros-clock: /clock
     };
 
-    // A camera's moving transforms on <camera>/tf (protocol.hpp), as ROS's /tf: its pose in the world (parent frame
-    // "world"), stamped as the image taken from it or, from a robot's state, at that state's time.
+    // A camera's moving transforms on ROS's /tf: its pose in the world (parent frame "world"), stamped as the image
+    // taken from it or, from a robot's state, at that state's time.
     class TransformPublisher
     {
     public:
@@ -468,13 +474,12 @@ namespace xblick
         void publish(const TFMessage& transforms);
 
     private:
-        zenoh::Publisher publisher_;
-        std::unique_ptr<ros::Publisher> ros_;  // --ros: ROS's /tf
+        std::unique_ptr<ros::Publisher> publisher_;
     };
 
-    // A robot's state below its namespace (protocol.hpp): <robot>/joint_states, <robot>/tf, <robot>/odom and
-    // <robot>/wrench/<sensor>, one message per state sample, every message sent. A force-torque sensor's key is
-    // declared with its first measurement.
+    // A robot's state (protocol.hpp): /<robot>/joint_states, /tf, /<robot>/odom and /<robot>/wrench/<sensor>, one
+    // message per state sample, every message sent. A force-torque sensor's publisher is made with its first
+    // measurement.
     class RobotStatePublisher
     {
     public:
@@ -487,34 +492,25 @@ namespace xblick
     private:
         zenoh::Session& session_;
         std::string robot_;
-        zenoh::Publisher joint_states_, tf_, odom_;
-        std::map<std::string, zenoh::Publisher> wrenches_;
-        // --ros: /<robot>/joint_states, /tf, /<robot>/odom, /<robot>/wrench/<sensor>
-        std::unique_ptr<ros::Publisher> ros_joint_states_, ros_tf_, ros_odom_;
-        std::map<std::string, std::unique_ptr<ros::Publisher>> ros_wrenches_;
+        std::unique_ptr<ros::Publisher> joint_states_, tf_, odom_;
+        std::map<std::string, std::unique_ptr<ros::Publisher>> wrenches_;
     };
 
     // ---------------------------------------------------------------------------------------- subscriber
 
+    // The form a subscriber reads (rule 7.3), the same for publishers of ours and stock ones: a frame without our
+    // part of the attachment (a stock publisher's) carries no seq, source or publish time.
     enum class Transport
     {
-        Auto,        // SubscriberOptions::local on the publisher's host, else SubscriberOptions::remote
-        Compressed,  // sensor_msgs/CompressedImage (JPEG, PNG or RVL), decoded
-        Raw,         // sensor_msgs/Image
-        Shm,         // host ring, same host only
-        Cuda,        // CUDA ring, same host only; frames in device memory
-        // A ROS 2 topic of a ROS publisher, for a session in ROS 2 (ros.hpp): the stream's (/<base>/image_raw, a
-        // cloud's /<base>/cloud), or the topic a base with a leading '/' names. Auto takes it for a ROS name, and for
-        // a stream of ours that only a ROS publisher of another program offers. Its frames carry no seq, source or
-        // publish time.
-        Ros,
-        // image_transport's compressed topic (<image topic>/compressed) of a ROS name (Transport::Compressed of a
-        // base with a leading '/'), or the one Auto takes when a ROS publisher offers only that. Not to be asked for.
-        RosCompressed,
-        // image_transport's compressedDepth topic (<image topic>/compressedDepth: ROS's compressedDepth plugin, 16-bit
-        // or 32FC1 depth, image.hpp), the one Auto takes when a ROS publisher offers neither the image topic nor its
-        // compressed one. Not to be asked for.
-        RosCompressedDepth,
+        Auto,        // SubscriberOptions::local on the publisher's PC, else SubscriberOptions::remote
+        Compressed,  // /<base>/image_raw/compressed: sensor_msgs/CompressedImage (JPEG, PNG), decoded
+        Raw,         // /<base>/image_raw: sensor_msgs/Image (a stock publisher's CUDA buffers too, ros_cuda.hpp)
+        Shm,         // host ring (its notes on K/_buf_xblick_shm), same PC only
+        Cuda,        // CUDA ring (its notes on K/_buf_xblick_cuda), same PC only; frames in device memory
+        // /<base>/image_raw/compressedDepth: image_transport's compressedDepth plugin (RVL, 16-bit or 32FC1 depth,
+        // image.hpp). Auto takes it where a stream offers no compressed (a stream of ours with codec rvl, a stock
+        // publisher that offers only it).
+        CompressedDepth,
     };
 
     const char* to_string(Transport transport);
@@ -527,15 +523,16 @@ namespace xblick
         Transport local = Transport::Auto;
         // The GPU this subscriber works on (an ordinal, as CUDA numbers them): the frames of a CUDA ring arrive on
         // it, copied from GPU to GPU if the ring is on another one. Unset: the CPU, so local Auto takes shared memory
-        // (a CUDA ring only for a subscriber that works on a GPU), and the frames of a CUDA ring stay on its GPU. A ROS
-        // form's frames that a ROS publisher has as CUDA buffers on this GPU arrive on it as well (ros_cuda.hpp
+        // (a CUDA ring only for a subscriber that works on a GPU), and the frames of a CUDA ring stay on its GPU.
+        // A form's frames that a stock publisher has as CUDA buffers on this GPU arrive on it as well (ros_cuda.hpp
         // Receiver; ros_gpu_stats()), the others as bytes.
         std::optional<int> cuda_device{};
-        Transport remote = Transport::Compressed;  // what Auto takes for a publisher on another host (or Raw)
+        Transport remote = Transport::Compressed;  // what Auto takes for a publisher on another PC (or Raw)
         bool copy = true;                          // false: shm/cuda frames are views into the ring (check is_valid)
         bool camera_info = false;                  // also receive the stream's CameraInfo
-        // A ROS topic (/cam/calibration) to read the CameraInfo from while a ROS form is read (camera_info then on);
-        // empty: the stream's, or for a ROS form image_transport's beside the image topic (ros::camera_info_topic).
+        // A ROS topic (/cam/calibration) to read the CameraInfo from (camera_info then on); empty: the stream's
+        // /<base>/camera_info, or for a base with a leading '/' image_transport's beside the image topic
+        // (ros::camera_info_topic).
         std::string camera_info_topic{};
         // At most so many frames a second, the newest; the others are skipped before they are decoded or read from
         // their ring (skipped_max_hz()). By their stamps, so that a camera's streams take the same frames. 0: all.
@@ -543,6 +540,10 @@ namespace xblick
         // Keep the last so many samples as they came, not decoded, for at(): a partner stream (the depth of a colour
         // frame) read at the stamps of the primary one, so that only the partner frames that are paired are decoded.
         std::size_t keep_recent = 0;
+        // A publisher of another type hash stops the reader at once (latest() throws ProtocolError naming both
+        // hashes) instead of one warning line and its samples decoded (the spec's section 12); none: the program's
+        // --strict-hash.
+        std::optional<bool> strict_hash{};
     };
 
     struct Frame
@@ -620,7 +621,7 @@ namespace xblick
         std::optional<Frame> at(std::int64_t stamp_ns, std::chrono::nanoseconds max_offset);
         std::vector<std::int64_t> recent_stamps() const;  // the samples kept, oldest first, not decoded
         std::uint64_t decoded() const;                     // frames decoded (or read from their ring) and handed out
-        // The counters of the CUDA buffers taken from ROS publishers (ros_cuda.hpp Receiver) while a ROS form is read
+        // The counters of the CUDA buffers taken from stock publishers (ros_cuda.hpp Receiver)
         // with a cuda_device; none otherwise.
         std::optional<ros_cuda::ReceiverStats> ros_gpu_stats() const;
 
@@ -654,7 +655,7 @@ namespace xblick
                                          std::chrono::milliseconds timeout = std::chrono::milliseconds(1000));
     // (this host's id, to compare with StreamInfo::host: host_id(), ring.hpp)
 
-    // seq, publish_ns and source of a frame sample's attachment (the JSON text Zenoh carries; all empty for none);
+    // seq, publish_ns and source of a frame sample's object after ROS's 33 bytes (all empty for none);
     // ProtocolError for an attachment of another version.
     struct FrameMeta
     {

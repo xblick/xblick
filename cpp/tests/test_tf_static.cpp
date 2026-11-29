@@ -1,13 +1,13 @@
-// StaticTransformPublisher answers zenoh-ext's AdvancedSubscriber, as zenoh-bridge-ros2dds asks for a late
-// transient-local ROS subscriber (<key>/@adv/** with _max and _anyke): once, on the key itself. A query without _anyke
-// gets no reply, and Durchblick's own queries (the key, a wildcard below the camera) still get one. The same cases as
-// tests/test_camera.py::test_static_transforms_for_zenoh_ext.
+// StaticTransformPublisher on ROS's /tf_static answers zenoh-ext's AdvancedSubscriber (<key>/@adv/** with _max and _anyke),
+// as a late transient-local ROS subscriber asks: once, on the key itself. A query without _anyke gets no reply, and
+// StaticTransformSubscriber, started after the publication, gets the transforms.
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xblick/camera.hpp"
@@ -90,18 +90,33 @@ int main()
     {
         StaticTransformPublisher publisher(session, "t/cam", transforms);
         const std::string key = publisher.key();
-        expect(key == "t/cam/tf_static", "the key");
+        expect(key == ros::data_key(ros::of(session)->domain(), "/tf_static", "tf2_msgs/msg/TFMessage",
+                                    ros::hash_of("tf2_msgs/msg/TFMessage")),
+               "the key: ROS's /tf_static");
         std::vector<std::uint8_t> payload;
         std::string encoding;
         const auto bridge = answered(session, key + "/@adv/**", "_max=100;_anyke", &payload, &encoding);
         expect(bridge == std::vector<std::string>{key}, "zenoh-ext's form: one reply, on the key itself");
         expect(payload == transforms.serialize(), "zenoh-ext's form: the transforms");
-        expect(encoding == std::string(protocol::kTFMessageType.encoding()), "zenoh-ext's form: the encoding");
+        expect(encoding == "zenoh/bytes", "zenoh-ext's form: Zenoh's default encoding (rule 3.7)");
         expect(answered(session, key + "/@adv/**", "_max=100").empty(), "without _anyke: no reply");
-        expect(answered(session, key) == std::vector<std::string>{key}, "the key: one reply");
-        expect(answered(session, "t/cam/**") == std::vector<std::string>{key}, "a wildcard: one reply");
+        expect(answered(session, key).empty(), "the key itself: no queryable (0.6)");
+        StaticTransformSubscriber reader(session, "t/cam");
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (reader.received() == 0 and std::chrono::steady_clock::now() < end)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const auto got = reader.latest();
+        expect(got and got->transforms.size() == 1 and got->transforms[0].child_frame_id == "rgb",
+               "a late reader gets the transforms from the cache");
     }
-    expect(answered(session, "t/cam/tf_static/@adv/**", "_max=100;_anyke").empty(), "closed: no reply");
+    expect(answered(session, ros::data_key(ros::of(session)->domain(), "/tf_static", "tf2_msgs/msg/TFMessage",
+                                           ros::hash_of("tf2_msgs/msg/TFMessage")) +
+                                 "/@adv/**",
+                    "_max=100;_anyke")
+               .empty(),
+           "closed: no reply");
     if (failures == 0)
     {
         std::printf("tf_static: all passed\n");

@@ -1,46 +1,43 @@
-// ROS 2 on Zenoh in C++: the keys, type names, type hashes, attachments, QoS strings and liveliness tokens of
-// rmw_zenoh_cpp 0.2.13 (ROS 2 Jazzy) and 0.10.6 or newer (ROS 2 Lyrical), so that every C++ program takes part in
-// ROS 2 as well (by default; --no-ros or XBLICK_ROS=0 turn it off). The same rules, names and bytes as Python's xblick.ros (its module docstring and
-// docs/integrations/ros2.md are the reference; tests/test_cpp_ros.py compares the two byte for byte):
+// ROS 2 on Zenoh in C++, xblick's only wire format since 0.6: the keys, type names, type hashes, attachments, QoS
+// strings and liveliness tokens of rmw_zenoh_cpp 0.10.6 or newer (ROS 2 Lyrical). Every program is one ROS node.
+// docs/project/one-wire-format-spec.md is the exact format (its rules are named "rule n.m" below); Python's
+// xblick.ros implements the same rules, and tests/test_cpp_ros.py and tests/test_cpp_interop.py compare the two.
 //
-//   data key   <domain>/<topic without the leading />/<pkg>::msg::dds_::<Name>_/RIHS01_<type hash>
-//              (a service: its name, <pkg>::srv::dds_::<Name>_ and the service type's hash)
+//   key        <domain>/<topic without the leading />/<pkg>::msg::dds_::<Name>_/RIHS01_<type hash> (rule 3.1);
+//              a reader subscribes with '*' in place of the hash (data_pattern, rule 3.6) and checks the hash of
+//              each sample (section 12)
+//   addresses  a volatile entity of a buffer type (buffer_fields()) never puts on its key K: K/_buf_cpu (bytes),
+//              K/_buf_xblick_shm and K/_buf_xblick_cuda (ring notes), K/_buf/<gid> (one stock reader with a backend
+//              plugin) (section 6)
 //   attachment int64 sequence number, int64 source timestamp (ns since the epoch), a length byte 16 and the gid
-//              (zenoh-ext's serialization, 33 bytes); a ROS subscriber drops a sample without it
+//              (33 bytes), then on some samples our JSON object (section 5; encode_attachment writes every one)
 //   tokens     @ros2_lv/<domain>/<zid>/<node id>/<node id>/NN/<enclave>/<namespace>/<node> (a node);
 //              @ros2_lv/<domain>/<zid>/<node id>/<entity id>/<MP|MS|SS|SC>/<enclave>/<namespace>/<node>/<topic>/
-//              <type>/RIHS01_<hash>/<qos> (an entity), every '/' inside a name written as '%'; Lyrical adds an
-//              optional 14th part backends:<name>:<meta>;...
+//              <type>/RIHS01_<hash>/<qos>[/backends:<name>:<meta>;...] (an entity), every '/' inside a name written as
+//              '%', the backends' fields escaped (escape_backend_field)
 //   gid        XXH3-128 of the entity's token key (ros_gid.hpp)
-//   buffers    a type with a uint8[] field, its own or a used type's (buffer_fields()), goes from a Lyrical publisher
-//              to a volatile subscription only on <key>/_buf_cpu and <key>/_buf/<subscription gid>, never on the key
-//              while it knows every subscription; each message on the key or on these, never on both. A volatile
-//              Subscriber of such a type says backends:cpu: and reads <key>/_buf_cpu as well (plain CDR, ROS's
-//              attachment). Publishers stay as they are: a Lyrical subscription reads the key.
 //
-// A session takes part when open_session got SessionOptions::ros (by default from_environment(); Options::
-// add_session_options): ros::of(session) is then its Ros, else null. CameraPublisher, PointCloudPublisher, the
-// transform, robot state, diagnostics, IMU and message publishers mirror their samples onto ROS's keys while a ROS
-// subscriber is there (mirror, mirror_tf), and Parameters serves ROS's parameter services on the program's node. A
-// session without a part sends nothing of ROS.
+// A session opened by open_session is the program's node (ros::of(session) its Ros).
 //
-// The session stays in place: the entities here (Publisher, Subscriber, Service, Graph, GpuLink) and the objects
-// made on a session (CameraPublisher, the subscribers, Parameters) keep a reference to the zenoh::Session they were
-// made with and use it later: when the first Parameters rename the program's node, and in Zenoh's threads (a
-// transient-local Subscriber's history query to a publisher that comes later). Move the session (open_session returns it by value) only before
-// the first of them is made, and destroy it only after the last has gone.
+// The session stays in place: the entities here (Publisher, Subscriber, Service, Client, Graph, GpuLink) and the
+// objects made on a session (CameraPublisher, the subscribers, Parameters) keep a reference to the zenoh::Session they
+// were made with and use it later: when the first Parameters rename the program's node, and in Zenoh's threads (a
+// transient-local Subscriber's history query to a publisher that comes later). Move the session (open_session returns
+// it by value) only before the first of them is made, and destroy it only after the last has gone.
 //
-// /tf_static (transient local): rmw_zenoh uses zenoh-ext's AdvancedPublisher with a cache, which zenoh-c offers only
-// with its unstable API (not in its standalone release). Publisher here stands in for it with the parts a late ROS
-// subscriber uses: the cache's liveliness token and queryable <key>/@adv/pub/<zid>/<id>/_ answering the last `depth`
-// samples. Not offered: sample sequence numbers and heartbeats (sample-miss detection); a late subscriber may get a
-// cached sample twice (its history query and its late-publisher query), which tf2 takes as the same transform.
+// /tf_static and a cloud's rays (transient local): rmw_zenoh uses zenoh-ext's AdvancedPublisher with a cache, which
+// zenoh-c offers only with its unstable API (not in its standalone release). Publisher here stands in for it with the
+// parts a late ROS subscriber uses: the cache's liveliness token and queryable <key>/@adv/pub/<zid>/<id>/_ answering
+// the last `depth` samples. Not offered: sample sequence numbers and heartbeats (sample-miss detection); a late
+// subscriber may get a cached sample twice (its history query and its late-publisher query), which tf2 takes as the
+// same transform.
 #pragma once
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -64,21 +61,22 @@
 
 namespace xblick::ros
 {
-    inline constexpr std::string_view kRmwZenoh = "0.2.13";  // the rmw_zenoh_cpp version followed (ROS 2 Jazzy)
+    inline constexpr std::string_view kRmwZenoh = "0.10.8";  // the rmw_zenoh_cpp version followed (ROS 2 Lyrical)
     inline constexpr std::string_view kAdminSpace = "@ros2_lv";
     inline constexpr const char* kDomainEnv = "ROS_DOMAIN_ID";
     inline constexpr int kDefaultDomain = 0;
     inline constexpr std::size_t kAttachmentSize = 33;
+    inline constexpr std::size_t kMaxTopicLength = 247;  // rmw's RMW_TOPIC_MAX_NAME_LENGTH (rule 2.2)
 
     // rmw's QoS enums (rmw/types.h)
     inline constexpr int kSystemDefault = 0, kReliable = 1, kBestEffort = 2;
     inline constexpr int kTransientLocal = 1, kVolatile = 2;
     inline constexpr int kKeepLast = 1, kKeepAll = 2;
 
-    // the 14th token part of a subscription that takes buffer types as plain CDR, and the key below a buffer type's
-    // key where Lyrical's publishers send to such subscriptions
+    // The 14th token part of every other reader of a buffer type (rule 6.2.5), and of a reader that takes NVIDIA's
+    // CUDA descriptors from a stock publisher (rule 6.2.4).
     inline constexpr std::string_view kCpuBackends = "backends:cpu:";
-    inline constexpr std::string_view kCpuGroup = "_buf_cpu";
+    inline constexpr std::string_view kCudaBackends = "backends:cuda:";
 
     inline constexpr std::string_view kNode = "NN", kPublisher = "MP", kSubscription = "MS", kService = "SS",
                                       kClient = "SC";
@@ -92,24 +90,21 @@ namespace xblick::ros
 
     // ------------------------------------------------------------------------------------------ names and keys
 
-    // `name` as a fully qualified ROS name (/a/b): RosError otherwise, saying why.
+    // `name` as a fully qualified ROS name (/a/b, at most kMaxTopicLength characters): RosError otherwise, saying why.
     std::string check_ros_name(const std::string& name, const std::string& what = "topic");
-    // The ROS topic of one of our keys: "/" + key (RosError for a key that is no ROS name, e.g. one with '-').
-    std::string topic_of(const std::string& key);
+    // The ROS topic of one of our names: "/" + name (RosError for a name that is no ROS name, e.g. one with '-').
+    std::string topic_of(const std::string& name);
     std::string check_node_name(const std::string& name);
     // A program's ROS node name by default: every character but a letter, digit or '_' written as '_'.
     std::string node_name_of(const std::string& program);
     // /a/b/c -> (/a/b, c); /c -> (/, c).
     std::pair<std::string, std::string> split_node(const std::string& fully_qualified);
-    // A Durchblick name (a camera, test/cam-1) as a ROS namespace, each part as node_name_of writes it (/test/cam_1);
+    // An xblick name (a camera, test/cam-1) as a ROS namespace, each part as node_name_of writes it (/test/cam_1);
     // "/" for an empty name.
     std::string namespace_of(const std::string& name);
-    // (namespace, node) of a Durchblick name as a ROS node, each part as node_name_of writes it: test/cam-1/probe ->
+    // (namespace, node) of an xblick name as a ROS node, each part as node_name_of writes it: test/cam-1/probe ->
     // (/test/cam_1, probe). RosError for an empty name.
     std::pair<std::string, std::string> node_of(const std::string& name);
-    inline constexpr const char* kEnableEnv = "XBLICK_ROS";  // 0: no part in ROS 2; 1 or unset: a part (the default)
-    // false when XBLICK_ROS is 0, true when it is 1 or unset; RosError for any other value.
-    bool enabled_by_environment();
     inline constexpr std::string_view kClockTopic = "/clock";  // ROS's global clock (use_sim_time)
     inline constexpr int kClockWaitS = 1;  // --ros-clock: a program without its clock's publisher by then is told
     // Graph: the query of the declarations there are, which the publishers' tokens wait for (Python's
@@ -120,24 +115,59 @@ namespace xblick::ros
     std::string type_of_dds(const std::string& dds);
     std::string data_key(int domain, const std::string& name, const std::string& type_name,
                          const std::string& type_hash);
+    // The key a reader subscribes to: data_key with '*' in place of the hash (rule 3.6).
+    std::string data_pattern(int domain, const std::string& name, const std::string& type_name);
+    // The type hash in a sample's key: the chunk right after the DDS type, the only chunk with "::" (rule 12.2);
+    // empty when the key has none.
+    std::string hash_in_key(std::string_view key);
     std::string mangle(std::string name);
     std::string demangle(std::string name);
     // A domain id given as an option, else ROS_DOMAIN_ID, else 0; RosError for one that is no integer >= 0.
     int domain_from(std::optional<std::int64_t> value);
-    // A key with a part "command" (what a robot is told): never offered to ROS, whatever its type.
-    bool commanding(const std::string& key);
+    // A name with a part "command" (what a robot is told: rule 12.8).
+    bool commanding(const std::string& name);
+    // A sample of a command topic (commanding) without our object after ROS's 33 bytes, as a stock ROS node or
+    // `ros2 topic pub` sends it: true when a reader refuses it (with one line). The rule of 0.6: command and control
+    // topics with a message type are ROS topics, their readers always strict on the type hash, and such a sample is
+    // refused. The one place that decides it; an option to accept such commands is GitHub issue #52 of xblick/xblick.
+    bool refuses_without_tail(const std::string& topic);
+    // Our own key (spec section 11) of `rest` on a domain: xblick/<domain>/<rest> (protocol::kOwn).
+    std::string own_key(int domain, std::string_view rest);
+
+    // ----------------------------------------------------------------------------------------- addresses
+
+    // Where a publisher of a topic puts and a reader reads (section 6): the key K itself, or below it.
+    enum class Address
+    {
+        Key,   // K: a message of a type that is no buffer type, or a transient-local one
+        Cpu,   // K/_buf_cpu: the message's bytes, for every byte reader
+        Shm,   // K/_buf_xblick_shm: a host ring's note
+        Cuda,  // K/_buf_xblick_cuda: a GPU ring's note
+    };
+    const char* to_string(Address address);
+    // K, K/_buf_cpu, K/_buf_xblick_shm, K/_buf_xblick_cuda (also of a pattern: data_pattern's K*).
+    std::string address_key(const std::string& key, Address address);
+    // K/_buf/<gid as 32 lowercase hex digits>: one reader's private address.
+    std::string private_address(const std::string& key, const Gid& gid);
 
     // ----------------------------------------------------------------------------------------------- attachment
 
+    // ROS's 33 bytes and the rest after them (`tail`: our JSON object, or empty; section 5).
     struct Attachment
     {
         std::int64_t seq = 0;
         std::int64_t source_ns = 0;
         Gid gid{};
+        std::string tail;
     };
-    std::vector<std::uint8_t> encode_attachment(std::int64_t seq, std::int64_t source_ns, const Gid& gid);
-    // RosError for anything but an rmw_zenoh attachment.
+    // Every attachment of ours: ROS's 33 bytes, then `tail` (our JSON object; empty: none).
+    std::vector<std::uint8_t> encode_attachment(std::int64_t seq, std::int64_t source_ns, const Gid& gid,
+                                                std::string_view tail = {});
+    // The 33 bytes and the rest; RosError for fewer than 33 bytes or a length byte that is not 16 (rule 5.3.2).
     Attachment decode_attachment(std::span<const std::uint8_t> data);
+    // A sample's rest as our JSON object of rule 5.2.2 (an object with "v" 1, nothing after it): true; else the rest
+    // is not ours and is left out (rule 5.3.5).
+    bool tail_is_ours(std::string_view tail);
 
     // ------------------------------------------------------------------------------------------------------ QoS
 
@@ -157,12 +187,17 @@ namespace xblick::ros
         std::string key() const;
         static Qos parse(const std::string& text);  // RosError for one rmw_zenoh would not read
         bool operator==(const Qos&) const = default;
+        // A reader's queue depth (rule 13.3.1); the setting `blocking` (rule 13.3.2, named blocking as in 0.5:
+        // reliable with keep-all history, BLOCK congestion control): copies with them.
+        Qos with_depth(int depth) const;
+        Qos blocking() const;
     };
 
-    inline const Qos kStreamQos{.depth = 1};                                   // our streams
+    inline const Qos kStreamQos{.depth = 1};                                   // section 13.2: every other topic
     inline const Qos kTfQos{.depth = 100};                                     // /tf, as tf2's broadcaster
     inline const Qos kTfStaticQos{.durability = kTransientLocal, .depth = 1};  // /tf_static, as tf2's static one
     inline const Qos kTfStaticReadQos{.durability = kTransientLocal, .depth = 100};  // tf2's static listener
+    inline const Qos kRaysQos{.durability = kTransientLocal, .depth = 1};      // /<base>/cloud/rays
     inline const Qos kParametersQos{.depth = 1000};                            // rmw_qos_profile_parameters
 
     // ---------------------------------------------------------------------------------------------------- tokens
@@ -173,32 +208,43 @@ namespace xblick::ros
         std::string zid, node_id, entity_id, kind, enclave, ns, node;
         std::optional<std::string> topic, type_name, type_hash;  // an entity's (pkg/msg/Name), not a node's
         std::optional<Qos> qos;
-        std::optional<std::string> backends;  // the optional 14th part (rmw_zenoh 0.10.5 and later), "backends:..."
+        std::optional<std::string> backends;  // the optional 14th part, "backends:...", escaped as on the wire
 
         std::string key() const;
         std::string fully_qualified_node() const;
+        // The backends of the 14th part, their names and metadata unescaped ({} without one).
+        std::map<std::string, std::string> backends_map() const;
         static Token parse(const std::string& key);  // RosError for one rmw_zenoh would refuse
     };
 
+    // A backend's name or metadata as rmw_zenoh escapes it in a token: % ; : / as %25 %3B %3A %2F (rule 4.8).
+    std::string escape_backend_field(std::string_view field);
+    std::string unescape_backend_field(std::string_view field);
+    // backends:<name>:<metadata>;... sorted by name, each field escaped (rule 4.8).
+    std::string backends_part(const std::map<std::string, std::string>& backends);
+    // The 14th part of a publisher of ours of a volatile buffer type: backends:cpu:;xblick:<PC id> (rule 6.1.5), with
+    // this PC's id (host_id(), ring.hpp). The one place of that part.
+    std::string publisher_backends(const std::string& pc_id);
+    // The PC id in the token of a publisher of ours (its backend "xblick"), empty for another publisher (rule 7.3.1).
+    std::string xblick_pc_of(const Token& token);
+
     // ------------------------------------------------------------------------------------ type hashes (RIHS01)
 
-    // The RIHS01 hash of every type Durchblick carries to ROS: Python's ros.TYPE_HASHES (ROS 2 Jazzy's own, vision_msgs
-    // those of ros-jazzy-vision-msgs 4.1.1), compared by tests/test_cpp_ros.py.
+    // The RIHS01 hash of every type xblick carries: ROS's types (Python's ros.TYPE_HASHES) and xblick_msgs' (the
+    // spec's section 8, computed from its texts by Python's ros.message_hash and ros.service_hash; C++ has no RIHS01
+    // of its own). tests/test_cpp_ros.py compares the table.
     const std::map<std::string, std::string>& type_hashes();
-    std::string hash_of(const std::string& type_name);  // RosError for a type not offered to ROS
+    std::string hash_of(const std::string& type_name);  // RosError for a type without a hash here
 
-    // Every message type of type_hashes(): true when ROS 2 Lyrical's typesupport says it has Buffer fields: Python's
-    // ros.BUFFER_FIELDS, compared by tests/test_cpp_ros.py.
+    // Every message type of type_hashes(): true when ROS 2 Lyrical's typesupport says it has Buffer fields (Python's
+    // ros.BUFFER_FIELDS, rule 6.1), xblick_msgs' by the same rule.
     const std::map<std::string, bool>& buffer_fields();
-    // The 14th token part of an entity of ours: kCpuBackends for a subscription of a buffer type that is not transient
-    // local, else none. RosError for a subscription's message type not in buffer_fields().
-    std::optional<std::string> backends_of(std::string_view kind, const std::string& type_name, const Qos& qos);
-    // <key>/_buf_cpu
-    std::string cpu_group_key(const std::string& key);
+    // True for a volatile entity of a buffer type: its addresses below its key (rule 6.2: never on its key).
+    bool buffered(const std::string& type_name, const Qos& qos);
 
     // ---------------------------------------------------------------------------------- taking part on the wire
 
-    // How a session takes part in ROS 2 (--ros-domain, --ros-node, --ros-params-writable, --ros-clock;
+    // How a session takes part (--ros-domain, --ros-node, --ros-params-writable, --ros-clock, --strict-hash;
     // Options::add_session_options): its node <ns>/<node>; follow_parameters: that name is a default, and the
     // program's first parameters give the node theirs (Ros::parameters_node).
     struct Options
@@ -208,23 +254,22 @@ namespace xblick::ros
         bool params_writable = false;  // ROS clients may set parameters; by default ROS's sets are refused
         std::string ns = "/";
         bool follow_parameters = false;
-        std::string clock{};  // --ros-clock: the key of ours that goes to ROS's /clock (empty: none)
+        std::string clock{};  // --ros-clock: the name of ours whose clock also goes to ROS's /clock (empty: none)
+        bool strict_hash = false;  // --strict-hash: every reader of the program stops at a different type hash
     };
-    // A program's part when nothing is given (Python's session.default_ros_options): ROS_DOMAIN_ID's domain (else 0),
+    // A program's node when nothing is given (Python's session.default_ros_options): ROS_DOMAIN_ID's domain (else 0),
     // the node the program's name (node_name_of; empty program: left empty) in camera's namespace (namespace_of),
-    // renamed after the program's first parameters.
+    // renamed after the program's first parameters. RosError for a ROS_DOMAIN_ID that is not understood.
     Options default_options(const std::string& program, const std::string& camera = "");
-    // SessionOptions::ros by default: none when XBLICK_ROS is 0, else default_options(""). RosError for an XBLICK_ROS
-    // or ROS_DOMAIN_ID that is not understood.
-    std::optional<Options> from_environment();
-    // The options of a command line's values (Python's session.ros_options_from_args); none with --no-ros or
-    // XBLICK_ROS=0 (--ros changes nothing). RosError for --ros-domain, --ros-node, --ros-params-writable or
-    // --ros-clock while ROS is off, a domain that is no integer >= 0, a node name ROS does not take (NAME or
-    // /namespace/NAME). Without --ros-node: default_options(program, camera).
-    std::optional<Options> options_from(bool no_ros, std::optional<std::int64_t> domain,
-                                        const std::optional<std::string>& node, bool params_writable,
-                                        const std::optional<std::string>& clock, const std::string& program,
-                                        const std::string& camera = "");
+    // The line for an option or setting of 0.5 that 0.6 removed (--no-ros, --ros, XBLICK_ROS): every program is a ROS
+    // node (the spec's section 15). default_options and options_from throw it as RosError while XBLICK_ROS is set.
+    std::string removed_option(const std::string& name);
+    // The options of a command line's values (Python's session.ros_options_from_args). RosError for a domain that is
+    // no integer >= 0, a node name ROS does not take (NAME or /namespace/NAME). Without --ros-node:
+    // default_options(program, camera).
+    Options options_from(std::optional<std::int64_t> domain, const std::optional<std::string>& node,
+                         bool params_writable, const std::optional<std::string>& clock, bool strict_hash,
+                         const std::string& program, const std::string& camera = "");
 
     // A ROS node: its name, namespace and id.
     struct NodeName
@@ -246,26 +291,6 @@ namespace xblick::ros
         extern std::atomic<std::int64_t> graph_declarations_dropped_until_ns;
     }
 
-    // The ROS subscriptions on a session's domain, as a liveliness subscriber with history keeps their tokens
-    // (Python's ros.Readers; made by the first Publisher::matched that has a Zenoh match, Ros::readers): reads(topic,
-    // type_name), whether one of them reads the topic in that type. Every ROS subscription has such a token
-    // (rmw_zenoh declares it with its subscriber, ours too, this session's own as well); a Zenoh subscriber on `**`
-    // (a storage, z_sub, a traffic meter) has none, so that a publisher sends its ROS form for ROS's subscribers only.
-    class Readers
-    {
-    public:
-        Readers(zenoh::Session& session, int domain);
-        ~Readers();
-        Readers(const Readers&) = delete;
-        Readers& operator=(const Readers&) = delete;
-        bool reads(const std::string& topic, const std::string& type_name) const;
-
-    private:
-        struct State;
-        std::shared_ptr<State> state_;
-        std::optional<zenoh::Subscriber<void>> subscriber_;
-    };
-
     // A session's part in ROS 2: domain, its program's node, the entity ids (one counter per session, as rmw_zenoh's
     // per context). The program's node carries its publishers, subscribers and its first parameters' services
     // (parameters_node); another node of its fully qualified name in ROS's graph (at the start or later) is said in
@@ -281,12 +306,14 @@ namespace xblick::ros
         const std::string& zid() const { return zid_; }
         bool params_writable() const { return options_.params_writable; }
         bool follow_parameters() const { return options_.follow_parameters; }
-        const std::string& clock() const { return options_.clock; }  // --ros-clock's key, empty without
+        bool strict_hash() const { return options_.strict_hash; }
+        const std::string& clock() const { return options_.clock; }  // --ros-clock's name, empty without
+        const std::string& pc_id() const { return pc_id_; }  // this PC's id (host_id())
         NodeName node() const;  // the program's node, now
         std::string next_id();
         // A new node's name and id (its token: RosNode).
         NodeName add_node(const std::string& name, const std::string& ns = "/");
-        // The program's node for the parameters `name` (their Durchblick name) when they are its first: renamed after
+        // The program's node for the parameters `name` (their xblick name) when they are its first: renamed after
         // them (node_of) when its name is a default (follow_parameters), its entities declared anew. None for further
         // parameters, which make a node of their own (RosNode).
         // `session`: the parameters' (open_session's own may have moved since).
@@ -302,14 +329,14 @@ namespace xblick::ros
         void own(const Gid& gid);  // a gid of this session's entities: its own samples
         // One error line on stderr per frame that this program gives two parents on /tf and /tf_static (tf2 takes
         // one parent per frame), and per static frame that another program sends on /tf_static with another parent
-        // or transform (read while a static publisher of it lives, mirror_tf). The transforms still go out.
+        // or transform (read while a static publisher of it lives, tf_publisher). The transforms still go out.
         void check_tf(std::span<const std::uint8_t> payload, bool is_static);
         // open_session: the node's token and the watch for a second node of its name; detach when the session goes.
         void attach(zenoh::Session& session, const std::string& program);
         void detach();
-        // a sample of ROS's /tf_static (a static Publisher's companion, mirror_tf): compared with this program's
+        // a sample of ROS's /tf_static (a static Publisher's companion, tf_publisher): compared with this program's
         void on_static_sample(std::span<const std::uint8_t> payload, const Attachment& attachment);
-        // --ros-clock: mirror made the clock key's publisher. Without one within kClockWaitS of attach, one warning
+        // --ros-clock: the clock's publisher was made. Without one within kClockWaitS of attach, one warning
         // line says so (a program may still make it later: no error).
         void clock_published() { clock_published_.store(true); }
         // The program node's six services without parameters (Parameters::serve_none): one set per node name (its
@@ -319,13 +346,9 @@ namespace xblick::ros
         std::shared_ptr<void> parameterless(const std::string& node, const std::function<std::shared_ptr<void>()>& make);
         std::size_t parameterless_sets() const;  // how many such sets were made (one per node name)
         // The subscription of ROS's /tf_static that compares other programs' static transforms with this program's
-        // (on_static_sample): one per Ros, as Python's, made by the first static publisher (mirror_tf) and shared by
-        // all of them, so that it goes with the last of them, before the session.
+        // (on_static_sample): one per Ros, as Python's, made by the first static publisher (tf_publisher) and shared
+        // by all of them, so that it goes with the last of them, before the session.
         std::shared_ptr<Subscriber> static_reader(zenoh::Session& session);
-        // The ROS subscriptions on the domain (Readers), as Publisher::matched asks them: one per Ros, made at the
-        // first ask and shared by the publishers that asked, so that it goes with the last of them, before the
-        // session.
-        std::shared_ptr<Readers> readers(zenoh::Session& session);
 
     private:
         struct Duplicates;
@@ -335,6 +358,7 @@ namespace xblick::ros
 
         std::string zid_;
         Options options_;
+        std::string pc_id_;
         NodeName node_;
         std::atomic<std::uint64_t> ids_{0};
         mutable std::recursive_mutex graph_mutex_;  // node_, the tokens, the enrolled entities (a rename)
@@ -357,13 +381,16 @@ namespace xblick::ros
         std::map<std::string, std::shared_ptr<void>> parameterless_;
         std::mutex static_reader_mutex_;  // static_reader_ (taken before graph_mutex_, never inside it)
         std::weak_ptr<Subscriber> static_reader_;
-        std::mutex readers_mutex_;  // readers_ (taken before graph_mutex_, never inside it)
-        std::weak_ptr<Readers> readers_;
         std::jthread clock_check_;  // last: it ends first (it reads the members above)
     };
 
-    // The part in ROS 2 of `session` (opened by open_session with SessionOptions::ros), null when it takes none.
+    // The part in ROS 2 of `session` (opened by open_session); std::logic_error for a session that open_session did
+    // not open (every one of its sessions takes part).
     std::shared_ptr<Ros> of(const zenoh::Session& session);
+    // The part of `session`, or null for a session that open_session did not open.
+    std::shared_ptr<Ros> find(const zenoh::Session& session);
+    // our own key of `rest` on the domain of `session` (own_key)
+    std::string own_key(const zenoh::Session& session, std::string_view rest);
 
     namespace detail
     {
@@ -387,7 +414,7 @@ namespace xblick::ros
     // What a ROS entity is: its token, its data key, its gid.
     struct Entity
     {
-        // backends: the token's 14th part in place of backends_of's
+        // backends: the token's 14th part ("" for none); without it the rules of 6.1.5, 6.2.5 and 6.2.6.
         Entity(const Ros& ros, const NodeName& node, std::string_view kind, const std::string& name,
                const std::string& type_name, const Qos& qos, std::string entity_id,
                std::optional<std::string> backends = std::nullopt);
@@ -399,51 +426,108 @@ namespace xblick::ros
         Gid gid;
     };
 
-    // A ROS publisher: put() sends the CDR bytes on ROS's key with ROS's attachment. Transient local (/tf_static): its
-    // last `depth` samples answered to late subscribers (the header's note).
+    // Which addresses a Publisher of a buffer type declares (section 6.1): the bytes (cpu), the host ring's notes
+    // (shm), the GPU ring's notes (cuda).
+    struct Addresses
+    {
+        bool cpu = true;
+        bool shm = false;
+        bool cuda = false;
+    };
+
+    // A ROS publisher (section 6.1). A type that is no buffer type, or a transient-local one: on its key K. A
+    // volatile buffer type: on the addresses below K that it declares (Addresses), never on K. It puts on an address
+    // only while Zenoh's matching status says that a subscriber exists there (rule 6.1.2; transient local: always,
+    // into its cache). Transient local (/tf_static, rays): its last `depth` samples answered to late subscribers (the
+    // header's note).
+    //
+    // Private readers (probe of 2026-11-29, ros_ak_lyrical_c_probes.md): a reader of a buffer type whose token has a
+    // backends part that is not exactly {cpu} (a stock reader with acceptable_buffer_backends, `backends:cuda:`) listens
+    // only on K and K/_buf/<its gid>. A buffered publisher with the cpu address watches the topic's reader tokens and
+    // puts each message's bytes on such a reader's private address as well (put on Address::Cpu), unless the message
+    // reached it in another form (Message::served: GpuLink's CUDA descriptor). A reader with a 13-part token (Jazzy)
+    // gets nothing.
     class Publisher
     {
     public:
+        // Our JSON object of a sample (section 5.2) made with the source time of its put (rule 5.1.8); empty: none.
+        using Tail = std::function<std::string(std::int64_t source_ns)>;
+
         Publisher(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
-                  const std::string& type_name, const Qos& qos = kStreamQos);
+                  const std::string& type_name, const Qos& qos = kStreamQos, Addresses addresses = {});
         ~Publisher();
         Publisher(const Publisher&) = delete;
         Publisher& operator=(const Publisher&) = delete;
 
-        // A ROS subscription of the topic in its type is known, as Python's RosPublisher.matched: a Zenoh subscriber
-        // of the key (Zenoh's matching status) and a subscription token of the topic and type in ROS's graph
-        // (Ros::readers, made at the first Zenoh match). A Zenoh subscriber without such a token (one on `**`: a
-        // storage, z_sub, a traffic meter) is none. Always true when transient local: its samples go into the cache
-        // for subscribers that come later. False once the session's part in ROS has gone.
+        // A subscriber on that address now (Zenoh's matching status: any Zenoh subscriber, also one on **); false for
+        // an address this publisher does not have. Transient local: always true for Key.
+        bool matched(Address address) const;
+        // A subscriber on the address of its messages: Key, or Cpu for a buffered publisher.
         bool matched() const;
-        void put(std::span<const std::uint8_t> payload);
-        // The attachment of the next message, its sequence number counted: for a message that goes on keys of its
-        // own (GpuLink: the buffer keys of Lyrical's readers), each with this one.
-        std::vector<std::uint8_t> attachment();
-        const std::string& key() const { return entity_.key; }
+        // The address of its messages: Key, or Cpu for a buffered one (also when it declares no cpu address).
+        Address data_address() const;
+        bool buffered() const { return buffered_; }
+
+        // One message (rule 5.1.7): its puts on several addresses share one sequence number, taken at its first put
+        // that goes out. Not thread-safe; one at a time per publisher.
+        class Message
+        {
+        public:
+            // A put on `address` while it has a subscriber: true when it went out.
+            bool put(Address address, std::vector<std::uint8_t>&& payload, const Tail& tail = {});
+            bool put(Address address, std::span<const std::uint8_t> payload, const Tail& tail = {});
+            // The attachment of a put of the caller's own (GpuLink's private addresses), the sequence number taken.
+            std::vector<std::uint8_t> attachment(const Tail& tail = {});
+            bool sent() const { return seq_.has_value(); }
+            // A private reader that got this message in another form (GpuLink: a CUDA descriptor): its bytes are not
+            // sent to it.
+            void served(const Gid& gid) { served_.insert(gid); }
+            // Somebody takes this message's bytes: a subscriber on K/_buf_cpu, or a private reader not served.
+            bool wants_bytes() const;
+
+        private:
+            friend class Publisher;
+            explicit Message(Publisher& publisher) : publisher_(publisher) {}
+            std::int64_t seq();
+            Publisher& publisher_;
+            std::optional<std::int64_t> seq_;
+            std::set<Gid> served_;
+        };
+        Message message() { return Message(*this); }
+        // One message on its data address (while matched; transient local: always). True when it went out.
+        bool put(std::span<const std::uint8_t> payload, const Tail& tail = {});
+        bool put(std::vector<std::uint8_t>&& payload, const Tail& tail = {});
+
+        const std::string& key() const { return entity_.key; }  // K
         const std::string& topic() const { return *entity_.token.topic; }
         const std::string& type_name() const { return *entity_.token.type_name; }
         const Qos& qos() const { return *entity_.token.qos; }
         const Entity& entity() const { return entity_; }
-        // Called with each payload before it goes out (mirror_tf: the frames' parents).
+        // Called with each payload before it goes out (tf_publisher: the frames' parents).
         std::function<void(std::span<const std::uint8_t>)> check;
-        // A subscription kept while this publisher lives (mirror_tf, static: ROS's /tf_static of others,
+        // A subscription kept while this publisher lives (tf_publisher, static: ROS's /tf_static of others,
         // Ros::static_reader, shared by the program's static publishers).
         std::shared_ptr<Subscriber> companion_;
 
+        // The private readers known now (their gids).
+        std::vector<Gid> private_readers() const;
+
     private:
         struct Cache;
+        struct Private;
         void renamed(zenoh::Session& session, const NodeName& node);
+        void send_private(const zenoh::Bytes& payload, std::int64_t seq, const Tail& tail, const std::set<Gid>& served);
+        zenoh::Publisher* out(Address address) const;
+        void send(zenoh::Publisher& out, zenoh::Bytes&& payload, std::int64_t seq, const Tail& tail);
         Entity entity_;
+        bool buffered_ = false;
         std::weak_ptr<Ros> ros_;  // enrolled: on the program's node
         std::uint64_t enrolled_ = 0;
         std::int64_t seq_ = 0;
-        std::mutex mutex_;
-        zenoh::Session& session_;
-        std::weak_ptr<Ros> part_;                   // its Ros, for readers_
-        mutable std::mutex readers_mutex_;
-        mutable std::shared_ptr<Readers> readers_;  // at the first Zenoh match (matched)
-        std::optional<zenoh::Publisher> publisher_;
+        mutable std::mutex mutex_;  // seq_, entity_.gid
+        std::optional<zenoh::Publisher> key_, cpu_, shm_, cuda_;
+        std::shared_ptr<Private> private_;                // buffered with the cpu address: the private readers
+        std::optional<zenoh::Subscriber<void>> readers_;  // their tokens
         std::shared_ptr<Cache> cache_;                    // transient local
         std::optional<zenoh::Queryable<void>> cache_queryable_;
         std::optional<zenoh::LivelinessToken> cache_token_;
@@ -456,10 +540,6 @@ namespace xblick::ros
     // image_transport's <image topic>/compressedDepth (ROS's compressedDepth plugin)
     inline constexpr std::string_view kCompressedDepthTopic = "compressedDepth";
     inline constexpr std::string_view kCameraInfoTopic = "camera_info";  // image_transport's, beside the image topic
-    // What reading a ROS topic needs (Python's ros.NEEDS_ROS).
-    inline constexpr const char* kNeedsRos =
-        "a session that takes part in ROS 2 (the default of open_session and every program; not one opened with "
-        "--no-ros, XBLICK_ROS=0 or SessionOptions::ros = std::nullopt)";
     // True for a ROS topic as ROS's tools write it (/image_raw, /resize/image): a name with a leading '/'. A name
     // without one is one of our stream bases (test/camera/color).
     bool is_topic(const std::string& name);
@@ -471,19 +551,18 @@ namespace xblick::ros
     std::string camera_info_topic(const std::string& image_topic);
 
     // The publishers in ROS's graph on a domain, as a liveliness subscriber with history keeps their tokens (Python's
-    // ros.Graph; here one per subscription that reads or looks for a ROS form). `changed` is called in Zenoh's thread
-    // when a publisher came or went, or a program of ours appeared. by_xblick(zid): whether a publisher's session
-    // declared a program of ours: the ROS topics such a program publishes are copies of its own keys. Known from a
-    // second liveliness subscriber with history, of every program's declaration token, declared before the
-    // publishers' (not from a query per session, which, ended by its timeout under load, said "not ours" for good): a
-    // program declares itself before it takes part in ROS, its tokens arrive in that order, and Zenoh calls the
-    // callbacks of one link one after the other. That order holds for tokens that come live, not for the two
-    // subscribers' histories (each one a query of its own, whose replies come in no fixed order): the publishers'
-    // tokens are held until a liveliness query of every declaration, asked after both subscribers were declared, has
-    // its replies (at most kGraphHistoryTimeoutMs). A publisher in the history had its program's declaration before
-    // it, so that query has it. A query ended by its timeout under load gives the tokens as before: the declarations'
-    // subscriber still brings what it missed, and `changed` is called then. A zid once declared stays ours. No call
-    // of `changed` once the destructor has begun.
+    // ros.Graph; one per subscription that looks for stock publishers). `changed` is called in Zenoh's thread when a
+    // publisher came or went, or a program of ours appeared. by_xblick(zid): whether a publisher's session declared a
+    // program of ours (rule 7.3.1). Known from a second liveliness subscriber with history, of every program's
+    // declaration token, declared before the publishers' (not from a query per session, which, ended by its timeout
+    // under load, said "not ours" for good): a program declares itself before its node's token (rule 4.10), its
+    // tokens arrive in that order, and Zenoh calls the callbacks of one link one after the other. That order holds
+    // for tokens that come live, not for the two subscribers' histories (each one a query of its own, whose replies
+    // come in no fixed order): the publishers' tokens are held until a liveliness query of every declaration, asked
+    // after both subscribers were declared, has its replies (at most kGraphHistoryTimeoutMs). A publisher in the
+    // history had its program's declaration before it, so that query has it. A query ended by its timeout under load
+    // gives the tokens as before: the declarations' subscriber still brings what it missed, and `changed` is called
+    // then. A zid once declared stays ours. No call of `changed` once the destructor has begun.
     class Graph
     {
     public:
@@ -503,12 +582,12 @@ namespace xblick::ros
         std::optional<zenoh::Subscriber<void>> subscriber_;
     };
 
-    // The GPU link of one ROS publisher of images (sensor_msgs/msg/Image), as Python's ros_cuda.GpuLink: a ROS
-    // subscription of its topic that accepts ROS 2's CUDA buffer backend (its token says backends:...cuda:) gets the
-    // frames that are in a CUDA ring as CUDA buffers instead of their bytes (ros_cuda.hpp has the rules, the pool and
-    // the protocol). plan() before each frame (none: everything as before, on the key); send_gpu and send_cpu with
-    // that plan. Not thread-safe apart from the tokens (one publisher). The settings: ros_cuda::kEnableEnv,
-    // kSocketsEnv, kShmEnv.
+    // The GPU link of one publisher of images of ours (sensor_msgs/msg/Image), as Python's ros_cuda.GpuLink: a stock
+    // reader whose token names the backend cuda (rule 6.1.4) gets the frames that are in a CUDA ring as CUDA buffers
+    // on its private address K/_buf/<gid> when every condition of ros_cuda.hpp holds; every other private reader gets
+    // the bytes there from the Publisher (Publisher's note). plan() before each frame (none: no reader gets
+    // descriptors); send_gpu with that plan, which marks the readers served in the message. Not thread-safe apart
+    // from the tokens (one publisher). The settings: ros_cuda::kEnableEnv, kSocketsEnv, kShmEnv.
     class GpuLink
     {
     public:
@@ -520,14 +599,11 @@ namespace xblick::ros
         GpuLink& operator=(const GpuLink&) = delete;
 
         std::optional<ros_cuda::Plan> plan();
-        // The frame in slot `slot` of `ring` to the GPU readers of `plan`, with `attachment` (Publisher::attachment);
-        // the keys it went to (none when every block is held).
+        // The frame in slot `slot` of `ring` to the GPU readers of `plan`, as a part of `message` (its sequence
+        // number; each reader marked served); the addresses it went to (none when every block is held).
         std::vector<std::string> send_gpu(const ros_cuda::Plan& plan, CudaRingWriter& ring, std::uint32_t slot,
                                           std::uint64_t nbytes, const ros_cuda::ImageHeader& header,
-                                          const std::vector<std::uint8_t>& attachment);
-        // The CPU form (the message's CDR) to the readers of `plan` that take it.
-        std::vector<std::string> send_cpu(const ros_cuda::Plan& plan, std::span<const std::uint8_t> payload,
-                                          const std::vector<std::uint8_t>& attachment);
+                                          Publisher::Message& message, const Publisher::Tail& tail = {});
         ros_cuda::LinkStats stats() const;
 
     private:
@@ -538,61 +614,94 @@ namespace xblick::ros
 
         zenoh::Session& session_;
         Publisher& publisher_;
-        std::shared_ptr<State> state_;  // the link and the buffer keys' publishers, shared with the token callback
+        std::shared_ptr<State> state_;  // the link and the private addresses' publishers, shared with the token callback
         std::optional<zenoh::Subscriber<void>> tokens_;
     };
 
-    // A ROS subscription: callback(payload, attachment) for each sample, in Zenoh's thread. A sample without ROS's
-    // attachment is dropped with one warning line, as ROS drops it. Transient local (/tf_static): also the last
-    // `depth` samples of every publisher with a publication cache, those there at the start and those that come
-    // later (zenoh-ext's AdvancedSubscriber's history; a sample can come twice). A buffer type (backends_of): also
-    // <key>/_buf_cpu, where Lyrical's publishers send it.
+    // What a reader reads (section 6.2): the bytes (K*, and K*/_buf_cpu for a buffer type), a host ring's notes
+    // (K*/_buf_xblick_shm only) or a GPU ring's notes (K*/_buf_xblick_cuda only).
+    enum class Reads
+    {
+        Bytes,
+        Shm,
+        Cuda,
+    };
+
+    // A sample as a reader got it: ROS's attachment and our object after it (empty when it is not ours: rule
+    // 5.3.5), its key, the publisher's type hash and whether it differs from the reader's (section 12).
+    struct Received
+    {
+        Attachment attachment;
+        std::string key;
+        std::string hash;
+        bool other_hash = false;
+    };
+
+    // A ROS subscription: callback(payload, received) for each sample, in Zenoh's thread. It subscribes with '*' in
+    // place of the hash (rule 3.6; a transient-local one: the exact key) to the addresses of `reads`. A sample without
+    // ROS's attachment, or with fewer than 33 bytes, is dropped with one warning line per topic (rule 5.3). A sample
+    // of a publisher with another type hash (section 12): one warning line per publisher, and the sample is taken
+    // (marked other_hash); strict (the default for a command topic and with --strict-hash): the first one is
+    // dropped and the subscription stops, error() says why. A callback that throws on a sample of another hash stops
+    // it as well (rule 12.5); on a sample of the same hash one line, and it goes on. Transient local (/tf_static,
+    // rays): also the last `depth` samples of every publisher with a publication cache, those there at the start and
+    // those that come later (zenoh-ext's AdvancedSubscriber's history; a sample can come twice).
     //
     // With a cuda_device (sensor_msgs/msg/Image, volatile; Python's RosSubscriber with cuda_device): it takes frames
-    // that ROS publishers have as CUDA buffers on that GPU without a copy through the CPU (ros_cuda.hpp Receiver): its
-    // token says kCudaBackends and it reads <key>/_buf/<its gid>; gpu_callback gets each sample with the receiver,
-    // which reads a sample in the buffer form (ros_cuda::parse_image_payload) when its frame is taken.
-    inline constexpr std::string_view kCudaBackends = "backends:cuda:";
+    // that stock publishers have as CUDA buffers on that GPU without a copy through the CPU (ros_cuda.hpp Receiver):
+    // its token says kCudaBackends and it reads K* and K*/_buf/<its gid> (rule 6.2.4); gpu_callback gets each sample
+    // with the receiver, which reads a sample in the buffer form (ros_cuda::parse_image_payload) when its frame is
+    // taken.
     class Subscriber
     {
     public:
-        using Callback = std::function<void(std::vector<std::uint8_t>&&, const Attachment&)>;
-        using GpuCallback = std::function<void(std::vector<std::uint8_t>&&, const Attachment&,
+        using Callback = std::function<void(std::vector<std::uint8_t>&&, const Received&)>;
+        using GpuCallback = std::function<void(std::vector<std::uint8_t>&&, const Received&,
                                                const std::shared_ptr<ros_cuda::Receiver>&)>;
+        // strict: none takes the program's --strict-hash; a command topic is always strict.
         Subscriber(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
-                   const std::string& type_name, Callback callback, const Qos& qos = kStreamQos);
+                   const std::string& type_name, Callback callback, const Qos& qos = kStreamQos,
+                   Reads reads = Reads::Bytes, std::optional<bool> strict = std::nullopt);
         // publishers: those of the topic known now (a Graph's): the subscription is entered in the backend's registry
         // for them before its token is announced (ros_cuda::Receiver::enter). RosError for another type than
         // sensor_msgs/msg/Image, a transient-local qos or a shm directory (ros_cuda::kShmEnv) that is none.
         Subscriber(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& topic,
                    const std::string& type_name, GpuCallback gpu_callback, int cuda_device,
-                   const std::vector<Token>& publishers = {}, const Qos& qos = kStreamQos);
+                   const std::vector<Token>& publishers = {}, const Qos& qos = kStreamQos,
+                   std::optional<bool> strict = std::nullopt);
         ~Subscriber();
         Subscriber(const Subscriber&) = delete;
         Subscriber& operator=(const Subscriber&) = delete;
-        const std::string& key() const { return entity_.key; }
+        const std::string& key() const { return entity_.key; }  // K, with this reader's hash
+        const std::string& topic() const { return *entity_.token.topic; }
+        const Entity& entity() const { return entity_; }
+        bool strict() const;
         // The receiver of a subscription with a cuda_device, else null.
         std::shared_ptr<ros_cuda::Receiver> receiver() const;
+        // Why the subscription stopped (a strict reader's different hash, a sample of another hash that its callback
+        // could not take): ProtocolError (camera.hpp) naming the topic and both hashes; null while it reads.
+        std::exception_ptr error() const;
+        // Stops it with `error` (a reader that decodes later, rule 12.5): no further sample is taken.
+        void fail(std::exception_ptr error);
 
     private:
         struct State;
-        void declare(zenoh::Session& session, Ros& ros, const NodeName& node);
+        void declare(zenoh::Session& session, Ros& ros, const NodeName& node, Reads reads);
         Entity entity_;
         std::weak_ptr<Ros> ros_;
         std::uint64_t enrolled_ = 0;
         std::shared_ptr<State> state_;
-        std::optional<zenoh::Subscriber<void>> subscriber_;
+        std::vector<zenoh::Subscriber<void>> subscribers_;
         std::optional<zenoh::Subscriber<void>> history_;  // transient local: the publishers' cache tokens
-        std::optional<zenoh::Subscriber<void>> cpu_group_;  // a buffer type: <key>/_buf_cpu
-        std::optional<zenoh::Subscriber<void>> buffer_;     // cuda_device: <key>/_buf/<gid>
+        std::optional<zenoh::Subscriber<void>> buffer_;     // cuda_device: K*/_buf/<gid>
         std::optional<zenoh::Subscriber<void>> publishers_;  // cuda_device: the topic's publisher tokens
         // (the liveliness token is the State's: with a cuda_device it is announced again from Zenoh's threads)
     };
 
-    // A ROS service: a queryable on ROS's key, declared complete (ROS clients ask with target ALL_COMPLETE), its
-    // queries handed to `handler` (with the service, for its reply) in Zenoh's thread; the query is dropped when the
-    // handler returns. reply() answers
-    // one with ROS's attachment (the request's sequence number and client gid, the reply's time).
+    // A ROS service: a queryable on its exact key (rule 12.9), declared complete (ROS clients ask with target
+    // ALL_COMPLETE), its queries handed to `handler` (with the service, for its reply) in Zenoh's thread; the query is
+    // dropped when the handler returns. reply() answers one with ROS's attachment (the request's sequence number and
+    // client gid, the reply's time) and our reply object after it (rule 5.2.5).
     class Service
     {
     public:
@@ -603,9 +712,11 @@ namespace xblick::ros
         Service(const Service&) = delete;
         Service& operator=(const Service&) = delete;
         const std::string& key() const { return entity_.key; }
-        // The request's (sequence number, source ns, client gid); RosError without a ROS attachment.
+        // The request's (sequence number, source ns, client gid, the rest after the 33 bytes); RosError without ROS's
+        // attachment.
         static Attachment request_of(const zenoh::Query& query);
-        void reply(const zenoh::Query& query, std::vector<std::uint8_t>&& payload, const Attachment& request) const;
+        void reply(const zenoh::Query& query, std::vector<std::uint8_t>&& payload, const Attachment& request,
+                   std::string_view tail = {}) const;
 
     private:
         Entity entity_;
@@ -616,17 +727,78 @@ namespace xblick::ros
     };
 
     // A ROS service's reply on `key` with ROS's attachment: the request's sequence number and client gid, the reply's
-    // time (Service::reply).
+    // time, then `tail` (Service::reply).
     void reply(const zenoh::Query& query, const std::string& key, std::vector<std::uint8_t>&& payload,
-               const Attachment& request);
+               const Attachment& request, std::string_view tail = {});
 
-    // The ROS publisher that mirrors one of our keys (of `type`) on the key's topic when `session` takes part in ROS,
-    // else null; on /clock for the session's clock key (--ros-clock; RosError when its type is not
-    // rosgraph_msgs/msg/Clock). A command key (commanding), a type without a ROS hash and a key that is no ROS name
-    // are not offered: one warning line, null.
-    std::unique_ptr<Publisher> mirror(zenoh::Session& session, const std::string& key,
-                                      const protocol::MessageType& type, const Qos& qos = kStreamQos);
-    // The publisher on ROS's /tf (/tf_static with is_static, transient local) for our key `key` when `session` takes
-    // part, else null (null too for a command key, one warning line). Its put checks the frames (Ros::check_tf).
-    std::unique_ptr<Publisher> mirror_tf(zenoh::Session& session, bool is_static, const std::string& key);
+    // A ROS client of one service (its SC token, its gid): attachment() is the next request's (its own sequence
+    // number and gid, rule 5.1.9; our request object after it). Its queries go to the exact key with target
+    // ALL_COMPLETE (ParameterClient, camera.hpp's replies).
+    class Client
+    {
+    public:
+        Client(zenoh::Session& session, Ros& ros, const NodeName& node, const std::string& name,
+               const std::string& type_name, const Qos& qos = kParametersQos);
+        ~Client();
+        Client(const Client&) = delete;
+        Client& operator=(const Client&) = delete;
+        const std::string& key() const { return entity_.key; }
+        std::vector<std::uint8_t> attachment(std::string_view tail = {});
+
+    private:
+        Entity entity_;
+        std::mutex mutex_;
+        std::int64_t seq_ = 0;
+        std::optional<zenoh::LivelinessToken> token_;
+    };
+
+    // The publisher of one of our names `name` (no leading /) of `type` on the session's node: the ROS topic
+    // /<name> (topic_of); a name of --ros-clock also goes to /clock (clock_publisher). RosError for a name that is no
+    // ROS name or a type without a hash.
+    std::unique_ptr<Publisher> topic_publisher(zenoh::Session& session, const std::string& name,
+                                               const protocol::MessageType& type, const Qos& qos = kStreamQos,
+                                               Addresses addresses = {});
+    // ROS's /clock for the --ros-clock name `name` (decision 4 of the spec's questions: the world's clock stays on
+    // /<world>/clock and goes to /clock too); null for another name. RosError when its type is not
+    // rosgraph_msgs/msg/Clock.
+    std::unique_ptr<Publisher> clock_publisher(zenoh::Session& session, const std::string& name,
+                                               const protocol::MessageType& type);
+    // The publisher on ROS's /tf (/tf_static with is_static, transient local). Its put checks the frames
+    // (Ros::check_tf).
+    std::unique_ptr<Publisher> tf_publisher(zenoh::Session& session, bool is_static);
 }  // namespace xblick::ros
+
+namespace xblick::topics
+{
+    // ROS names from values (rule 14.4), as Python's topics.ros_part and topics.ros_topic: an integer of 0 or more
+    // gives t_ and its lowercase hex digits (16282: t_3f9a); a string that is a valid part stays as it is; in any
+    // other string each character other than a letter, a digit or _ becomes _, then t_ goes before it when it is
+    // empty or starts with a digit.
+    std::string ros_part(std::uint64_t value);
+    std::string ros_part(const std::string& value);
+    // "/" and the parts, each through ros_part, joined by "/", checked by rules 2.1 and 2.2 (ros::RosError).
+    template <typename... Parts>
+    std::string ros_topic(const Parts&... parts);
+    std::string ros_topic_of(const std::vector<std::string>& parts);  // the parts, each already through ros_part
+
+    namespace detail
+    {
+        inline std::string part(std::uint64_t v) { return ros_part(v); }
+        inline std::string part(int v)
+        {
+            if (v < 0)
+            {
+                throw ros::RosError("ros_part: a negative integer " + std::to_string(v));
+            }
+            return ros_part(static_cast<std::uint64_t>(v));
+        }
+        inline std::string part(const std::string& v) { return ros_part(v); }
+        inline std::string part(const char* v) { return ros_part(std::string(v)); }
+    }
+
+    template <typename... Parts>
+    std::string ros_topic(const Parts&... parts)
+    {
+        return ros_topic_of({detail::part(parts)...});
+    }
+}  // namespace xblick::topics

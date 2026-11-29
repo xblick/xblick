@@ -121,31 +121,27 @@ int main()
     expect(refused({"x", "--stream", "a", "--prefer-raw=yes"}, "takes no value"), "a value for a flag");
     expect(refused({"x", "--stream", "a", "--slots"}, "needs a value"), "no value");
     expect(refused({"x", "stray", "--stream", "a"}, "unexpected argument"), "a stray argument");
-    // the ROS options (Python's session.ros_options_from_args): on by default, off with --no-ros
-    expect(refused({"x", "--stream", "a", "--no-ros", "--ros-domain", "3"}, "need ROS 2"), "--ros-domain with --no-ros");
-    expect(refused({"x", "--stream", "a", "--no-ros", "--ros-node", "n"}, "need ROS 2"), "--ros-node with --no-ros");
-    expect(refused({"x", "--stream", "a", "--no-ros", "--ros-params-writable"}, "need ROS 2"),
-           "--ros-params-writable with --no-ros");
+    // the ROS options (Python's session.ros_options_from_args): every program is a ROS node; --no-ros and --ros of
+    // 0.5 are refused with one line
+    expect(refused({"x", "--stream", "a", "--no-ros"}, "is gone since xblick 0.6"), "--no-ros is removed");
+    expect(refused({"x", "--stream", "a", "--ros"}, "is gone since xblick 0.6"), "--ros is removed");
     expect(refused({"x", "--stream", "a", "--ros-domain", "-2"}, "a ROS domain id is an integer from 0"),
            "a negative domain");
     expect(refused({"x", "--stream", "a", "--ros-node", "bad-name"}, "ROS node name"), "a node name with -");
     {
-        auto o = relay_like();
-        const std::vector<const char*> off{"x", "--stream", "a", "--no-ros"};
-        o.parse_or_throw(static_cast<int>(off.size()), off.data());
-        expect(not o.session_options().ros, "--no-ros: the session takes no part in ROS");
         auto d = relay_like();
         const std::vector<const char*> none{"x", "--stream", "a"};
         d.parse_or_throw(static_cast<int>(none.size()), none.data());
         const auto by_default = d.session_options().ros;
-        expect(by_default and by_default->node == "xblick_test" and by_default->follow_parameters,
-               "nothing given: a part, the program's node, renamed after its parameters");
+        expect(by_default.node == "xblick_test" and by_default.follow_parameters and not by_default.strict_hash,
+               "nothing given: the program's node, renamed after its parameters");
         auto r = relay_like();
-        const std::vector<const char*> argv{"x", "--stream", "a", "--ros", "--ros-domain", "7", "--ros-params-writable"};
+        const std::vector<const char*> argv{"x", "--stream", "a", "--ros-domain", "7", "--ros-params-writable",
+                                            "--strict-hash"};
         r.parse_or_throw(static_cast<int>(argv.size()), argv.data());
         const auto ros = r.session_options().ros;
-        expect(ros and ros->domain == 7 and ros->node == "xblick_test" and ros->params_writable,
-               "--ros (nothing): domain given, node name of the program, parameters writable");
+        expect(ros.domain == 7 and ros.node == "xblick_test" and ros.params_writable and ros.strict_hash,
+               "domain given, node name of the program, parameters writable, strict hash");
     }
     {
         auto o = relay_like();

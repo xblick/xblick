@@ -22,20 +22,16 @@ namespace xblick::detail
             .count();
     }
 
-    std::string key(const std::string& base, std::string_view suffix)
+    std::string topic(const std::string& base, std::string_view suffix)
     {
-        return base + "/" + std::string(suffix);
+        std::string b = base;
+        b.erase(0, b.find_first_not_of('/'));
+        return "/" + b + (suffix.empty() ? "" : "/" + std::string(suffix));
     }
 
-    std::string ring_key(const std::string& base, std::string_view suffix, const std::string& host)
+    std::string own(const zenoh::Session& session, const std::string& base, std::string_view suffix)
     {
-        return key(base, suffix) + "/" + host;
-    }
-
-    std::string ring_key(const std::string& base, std::string_view suffix, const std::string& host,
-                         std::string_view gpu)
-    {
-        return ring_key(base, suffix, host) + "/" + std::string(gpu);
+        return ros::own_key(session, base + "/" + std::string(suffix));
     }
 
     namespace
@@ -57,14 +53,14 @@ namespace xblick::detail
         }
     }  // namespace
 
-    std::string alive_key(const std::string& base, const std::string& host)
+    std::string alive_key(const zenoh::Session& session, const std::string& base, const std::string& host)
     {
-        return key(base, p::kInfo) + "/" + host + "/" + random_id();
+        return own(session, base, p::kInfo) + "/" + host + "/" + random_id();
     }
 
-    std::string want_key(const std::string& base, const std::string& host)
+    std::string want_key(const zenoh::Session& session, const std::string& base, const std::string& host)
     {
-        return key(base, p::kWant) + "/" + host + "/" + random_id();
+        return own(session, base, p::kWant) + "/" + host + "/" + random_id();
     }
 
     std::string ring_gpu(const std::string& base, int cuda_device)
@@ -78,60 +74,31 @@ namespace xblick::detail
         return uuid;
     }
 
-    zenoh::Publisher declare(zenoh::Session& session, const std::string& key_expr, const p::MessageType& type)
+    std::string FrameAttachment::json(std::int64_t publish_ns) const
     {
-        zenoh::Session::PublisherOptions options;
-        options.encoding = zenoh::Encoding(type.encoding());
-        options.congestion_control = Z_CONGESTION_CONTROL_DROP;  // latest-value data: drop, never queue
-        return session.declare_publisher(zenoh::KeyExpr(key_expr), std::move(options));
-    }
-
-    bool matching(const std::optional<zenoh::Publisher>& publisher)
-    {
-        return publisher.has_value() and publisher->get_matching_status().matching;
-    }
-
-    void put(zenoh::Publisher& publisher, std::vector<std::uint8_t>&& payload, const std::string& attachment)
-    {
-        zenoh::Publisher::PutOptions options;
-        options.attachment = zenoh::Bytes(attachment);
-        publisher.put(zenoh::Bytes(std::move(payload)), std::move(options));
-    }
-
-    std::string attachment(std::int64_t seq, const std::string& source)
-    {
+        if (not zid.empty())  // diagnostics (rule 5.2.2)
+        {
+            return json::write({{"v", static_cast<std::int64_t>(p::kAttachmentVersion)},
+                                {"seq", seq},
+                                {"publish_ns", publish_ns},
+                                {"source", source},
+                                {"zid", zid}});
+        }
         return json::write({{"v", static_cast<std::int64_t>(p::kAttachmentVersion)},
                             {"seq", seq},
-                            {"publish_ns", now_ns()},
-                            {"source", source}});
-    }
-
-    std::string attachment(std::int64_t seq, const std::string& source, const std::string& zid)
-    {
-        return json::write({{"v", static_cast<std::int64_t>(p::kAttachmentVersion)},
-                            {"seq", seq},
-                            {"publish_ns", now_ns()},
-                            {"source", source},
-                            {"zid", zid}});
-    }
-
-    std::string FrameAttachment::now() const
-    {
-        return json::write({{"v", static_cast<std::int64_t>(p::kAttachmentVersion)},
-                            {"seq", seq},
-                            {"publish_ns", now_ns()},
+                            {"publish_ns", publish_ns},
                             {"source", source},
                             {"publish_called_ns", called_ns}});
     }
 
-    FrameAttachment frame_attachment(std::int64_t seq, const std::string& source)
+    ros::Publisher::Tail FrameAttachment::tail() const
     {
-        return FrameAttachment{seq, source, now_ns()};
+        return [copy = *this](std::int64_t publish_ns) { return copy.json(publish_ns); };
     }
 
-    void put(zenoh::Publisher& publisher, std::vector<std::uint8_t>&& payload, const FrameAttachment& attachment)
+    FrameAttachment frame_attachment(std::int64_t seq, const std::string& source)
     {
-        put(publisher, std::move(payload), attachment.now());
+        return FrameAttachment{seq, source, now_ns(), {}};
     }
 
     // ----------------------------------------------------------------------------------------------- Latest
@@ -166,22 +133,6 @@ namespace xblick::detail
             compare_until = std::chrono::steady_clock::now() + kHandover;
             cv.notify_all();
         }
-    }
-
-    void Latest::put(const zenoh::Sample& sample, Transport transport, int from)
-    {
-        auto made = std::make_shared<Item>();
-        Item& i = *made;
-        i.transport = transport;
-        i.payload = sample.get_payload().as_vector();
-        if (auto a = sample.get_attachment())
-        {
-            i.attachment = a->get().as_string();
-        }
-        i.key = std::string(sample.get_keyexpr().as_string_view());
-        i.encoding = sample.get_encoding().as_string();
-        i.receive_ns = now_ns();
-        offer(std::move(made), from);
     }
 
     void Latest::offer(std::shared_ptr<Item> made, int from)
@@ -263,46 +214,51 @@ namespace xblick::detail
         return item;
     }
 
-    std::unique_ptr<ros::Subscriber> ros_subscriber(zenoh::Session& session, const std::string& topic,
-                                                    const p::MessageType& type, std::shared_ptr<Latest> latest,
-                                                    int route, Transport transport, std::optional<int> cuda_device,
-                                                    const std::vector<ros::Token>& publishers)
+    namespace
+    {
+        std::shared_ptr<Item> item_of(std::vector<std::uint8_t>&& payload, const ros::Received& r, Transport t)
+        {
+            auto made = std::make_shared<Item>();
+            made->payload = std::move(payload);
+            made->tail = r.attachment.tail;
+            made->key = r.key;
+            made->hash = r.hash;
+            made->other_hash = r.other_hash;
+            made->receive_ns = now_ns();
+            made->transport = t;
+            return made;
+        }
+    }  // namespace
+
+    std::unique_ptr<ros::Subscriber> stream_reader(zenoh::Session& session, const std::string& topic,
+                                                   const p::MessageType& type, ros::Reads reads,
+                                                   std::shared_ptr<Latest> latest, int route, Transport transport,
+                                                   std::optional<bool> strict, std::optional<int> cuda_device,
+                                                   const std::vector<ros::Token>& publishers)
     {
         const std::shared_ptr<ros::Ros> part = ros::of(session);
-        if (not part)
-        {
-            throw std::invalid_argument(std::string("transport ros reads the stream's ROS 2 topic: it needs ") +
-                                        ros::kNeedsRos);
-        }
-        const std::string encoding = type.encoding();
+        const std::string reader_hash = ros::hash_of(std::string(type.name));
         if (cuda_device)
         {
             return std::make_unique<ros::Subscriber>(
                 session, *part, part->node(), topic, std::string(type.name),
-                [latest, topic, encoding, route, transport](std::vector<std::uint8_t>&& payload, const ros::Attachment&,
-                                                            const std::shared_ptr<ros_cuda::Receiver>& receiver) {
-                    auto made = std::make_shared<Item>();
-                    made->payload = std::move(payload);
-                    made->key = topic;
-                    made->encoding = encoding;
-                    made->receive_ns = now_ns();
-                    made->transport = transport;
+                [latest, route, transport, reader_hash](std::vector<std::uint8_t>&& payload, const ros::Received& r,
+                                                        const std::shared_ptr<ros_cuda::Receiver>& receiver) {
+                    auto made = item_of(std::move(payload), r, transport);
+                    made->reader_hash = reader_hash;
                     made->receiver = receiver;
                     latest->offer(std::move(made), route);
                 },
-                *cuda_device, publishers);
+                *cuda_device, publishers, ros::kStreamQos, strict);
         }
         return std::make_unique<ros::Subscriber>(
             session, *part, part->node(), topic, std::string(type.name),
-            [latest, topic, encoding, route, transport](std::vector<std::uint8_t>&& payload, const ros::Attachment&) {
-                auto made = std::make_shared<Item>();
-                made->payload = std::move(payload);
-                made->key = topic;
-                made->encoding = encoding;  // a ROS sample is zenoh/bytes: its type is the topic's
-                made->receive_ns = now_ns();
-                made->transport = transport;
+            [latest, route, transport, reader_hash](std::vector<std::uint8_t>&& payload, const ros::Received& r) {
+                auto made = item_of(std::move(payload), r, transport);
+                made->reader_hash = reader_hash;
                 latest->offer(std::move(made), route);
-            });
+            },
+            ros::kStreamQos, reads, strict);
     }
 
     std::optional<int> ros_cuda_device(const p::MessageType& type, std::optional<int> cuda_device)
@@ -315,121 +271,84 @@ namespace xblick::detail
         return cuda_device;
     }
 
-    bool is_ros_form(Transport t)
+    const Form* Forms::of(Transport t) const
     {
-        return t == Transport::Ros or t == Transport::RosCompressed or t == Transport::RosCompressedDepth;
+        const auto found = std::find_if(all.begin(), all.end(), [t](const Form& f) { return f.transport == t; });
+        return found == all.end() ? nullptr : &*found;
     }
 
-    RosSetup ros_setup(zenoh::Session& session, const std::string& base, Transport transport, bool copy,
-                       std::string_view our_suffix, const p::MessageType& type, const p::MessageType* compressed_type)
+    Setup setup_of(const std::string& base, Transport transport, bool copy, bool image)
     {
-        RosSetup s;
+        Setup s;
         s.transport = transport;
-        const std::shared_ptr<ros::Ros> part = ros::of(session);
         s.ros_topic = ros::is_topic(base);
         if (s.ros_topic)
         {
-            if (not part)
+            const std::string t = ros::check_ros_name(base);
+            s.base = t;
+            s.forms.all.push_back({Transport::Raw, t, image ? &p::kImageType : &p::kPointCloud2Type});
+            s.forms.stock.push_back(Transport::Raw);
+            if (image)
             {
-                throw std::invalid_argument(base + ": a ROS 2 topic (a leading /); reading it needs " +
-                                            std::string(ros::kNeedsRos));
+                s.forms.all.push_back({Transport::Compressed, ros::compressed_topic(t), &p::kCompressedImageType});
+                s.forms.all.push_back(
+                    {Transport::CompressedDepth, ros::compressed_depth_topic(t), &p::kCompressedImageType});
+                s.forms.stock.push_back(Transport::Compressed);
+                s.forms.stock.push_back(Transport::CompressedDepth);
             }
-            const std::string topic = ros::check_ros_name(base);
-            if (transport == Transport::Ros or transport == Transport::Raw)
+            if (transport == Transport::Shm or transport == Transport::Cuda or not s.forms.of(transport))
             {
-                s.transport = Transport::Ros;
+                if (transport != Transport::Auto)
+                {
+                    throw std::invalid_argument(t + " is a ROS 2 topic: transport auto, raw" +
+                                                std::string(image ? ", compressed or compressed_depth" : "") +
+                                                ", not " + to_string(transport));
+                }
             }
-            else if (transport == Transport::Compressed and compressed_type != nullptr)
-            {
-                s.transport = Transport::RosCompressed;
-            }
-            else if (transport != Transport::Auto)
-            {
-                throw std::invalid_argument(topic + " is a ROS 2 topic: transport auto, ros, raw" +
-                                            (compressed_type != nullptr ? " or compressed" : "") + ", not " +
-                                            to_string(transport));
-            }
-            s.base = topic;
         }
         else
         {
-            if (transport == Transport::Ros and not part)
-            {
-                throw std::invalid_argument(std::string("transport ros reads the stream's ROS 2 topic: it needs ") +
-                                            ros::kNeedsRos);
-            }
-            if (transport == Transport::RosCompressed)
-            {
-                throw std::invalid_argument("transport ros_compressed is not asked for: transport compressed of a ROS "
-                                            "name (a leading /) reads image_transport's compressed topic");
-            }
-            if (transport == Transport::RosCompressedDepth)
-            {
-                throw std::invalid_argument("transport ros_compressed_depth is not asked for: auto reads "
-                                            "image_transport's compressedDepth topic where it is the only form");
-            }
             s.base = check_name(base);
+            const std::string_view data = image ? p::kImageRaw : p::kCloud;
+            const p::MessageType* type = image ? &p::kImageType : &p::kPointCloud2Type;
+            s.forms.all.push_back({Transport::Raw, topic(s.base, data), type});
+            s.forms.all.push_back({Transport::Shm, topic(s.base, data), type, ros::Reads::Shm});
+            s.forms.all.push_back({Transport::Cuda, topic(s.base, data), type, ros::Reads::Cuda});
+            if (image)
+            {
+                s.forms.all.push_back({Transport::Compressed, topic(s.base, p::kCompressed), &p::kCompressedImageType});
+                s.forms.all.push_back(
+                    {Transport::CompressedDepth, topic(s.base, p::kCompressedDepth), &p::kCompressedImageType});
+                s.forms.stock = {Transport::Raw, Transport::Compressed, Transport::CompressedDepth};
+            }
+            else
+            {
+                s.forms.all.push_back(
+                    {Transport::Compressed, topic(s.base, p::kCloudCompressed), &p::kCompressedPointCloud2Type});
+                s.forms.stock = {Transport::Raw};
+            }
+            if (transport != Transport::Auto and not s.forms.of(transport))
+            {
+                throw std::invalid_argument(std::string("transport ") + to_string(transport) + " is no form of " +
+                                            (image ? "an image" : "a point cloud") + " stream");
+            }
         }
-        if (not copy and (s.transport == Transport::Compressed or s.transport == Transport::Raw or
-                          is_ros_form(s.transport)))
+        if (not copy and transport != Transport::Shm and transport != Transport::Cuda and
+            transport != Transport::Auto)
         {
             throw std::invalid_argument("copy = false is for the shm and cuda transports (and auto)");
         }
-        std::string error;
-        if (part)
-        {
-            try  // a base that is no ROS name ('-' in it): no ROS form
-            {
-                const std::string topic = s.ros_topic ? s.base : ros::topic_of(key(s.base, our_suffix));
-                s.forms.push_back({Transport::Ros, topic, &type});
-                if (compressed_type != nullptr)
-                {
-                    s.forms.push_back({Transport::RosCompressed, ros::compressed_topic(topic), compressed_type});
-                    s.forms.push_back(
-                        {Transport::RosCompressedDepth, ros::compressed_depth_topic(topic), compressed_type});
-                }
-            }
-            catch (const ros::RosError& e)
-            {
-                error = e.what();
-            }
-        }
-        if (is_ros_form(s.transport) and std::none_of(s.forms.begin(), s.forms.end(), [&](const RosForm& f) {
-                return f.transport == s.transport;
-            }))
-        {
-            if (not error.empty())
-            {
-                throw ros::RosError(error);
-            }
-            throw std::invalid_argument(s.base + ": no ROS form " + to_string(s.transport));
-        }
         return s;
-    }
-
-    void check_encoding(const Item& item, const p::MessageType& type)
-    {
-        if (item.encoding != type.encoding())
-        {
-            throw ProtocolError(item.key + ": the publisher sends '" + item.encoding + "', this subscriber reads '" +
-                                type.encoding() + "' (Durchblick " XBLICK_VERSION
-                                "); run the same Durchblick version on both sides");
-        }
     }
 
     Meta parse_attachment(const Item& item)
     {
         Meta meta;
-        if (item.attachment.empty())
+        if (item.tail.empty())
         {
             return meta;
         }
-        const json::Object o = json::parse(item.attachment);
-        if (json::get<std::int64_t>(o, "v") != static_cast<std::int64_t>(p::kAttachmentVersion))
-        {
-            throw ProtocolError(item.key + ": attachment " + item.attachment.substr(0, 80) +
-                                " is not a Durchblick attachment of version " + std::to_string(p::kAttachmentVersion));
-        }
+        const json::Object o = json::parse(item.tail);  // checked by ros::Subscriber (tail_is_ours)
         meta.seq = json::get<std::int64_t>(o, "seq");
         meta.publish_ns = json::get<std::int64_t>(o, "publish_ns");
         meta.source = json::get<std::string>(o, "source").value_or("");
@@ -443,41 +362,32 @@ namespace xblick::detail
         constexpr int kSettleRounds = 3;  // info queries after a publisher came or went (its queryable can lag)
     }
 
-    Subscription::Subscription(zenoh::Session& session, std::string base, std::string kind, Transport requested,
-                               Transport local, Transport remote, Suffix suffix, std::optional<int> cuda_device,
-                               std::optional<Transport> remote_else, std::vector<RosForm> ros_forms, bool ros_topic,
-                               Used used)
+    Subscription::Subscription(zenoh::Session& session, std::string kind, Setup setup, Transport local,
+                               Transport remote, std::optional<int> cuda_device, std::optional<Transport> remote_else,
+                               std::optional<bool> strict, Used used)
         : session_(session),
-          base_(std::move(base)),
+          base_(std::move(setup.base)),
           kind_(std::move(kind)),
-          requested_(requested),
+          requested_(setup.transport),
           local_(local),
           remote_(remote),
           remote_else_(remote_else),
-          suffix_(std::move(suffix)),
           cuda_device_(cuda_device),
+          strict_(strict),
           host_(host_id())
     {
-        ros_forms_ = std::move(ros_forms);
-        ros_topic_ = ros_topic;
+        forms_ = std::move(setup.forms);
+        ros_topic_ = setup.ros_topic;
         used_ = std::move(used);
-        if (not ros_forms_.empty())
+        const int domain = ros::of(session_)->domain();
+        if (ros_topic_)
         {
-            const std::shared_ptr<ros::Ros> part = ros::of(session_);
-            if (not part)
-            {
-                throw std::logic_error("ROS forms without a part in ROS 2");
-            }
-            ros_domain_ = part->domain();
-            if (ros_topic_ or is_ros_form(requested_))
-            {
-                // made now, so that it knows the publishers when it is asked; Auto on a ROS name chooses again
-                // whenever a publisher comes or goes
-                graph_ = std::make_shared<ros::Graph>(session_, ros_domain_,
-                                                      ros_topic_ and requested_ == Transport::Auto
-                                                          ? std::function<void()>([this] { recheck(); })
-                                                          : std::function<void()>());
-            }
+            // made now, so that it knows the publishers when it is asked; Auto on a ROS name chooses again whenever
+            // a publisher comes or goes
+            graph_ = std::make_shared<ros::Graph>(session_, domain,
+                                                  requested_ == Transport::Auto
+                                                      ? std::function<void()>([this] { recheck(); })
+                                                      : std::function<void()>());
         }
         if (requested_ == Transport::Auto)
         {
@@ -486,14 +396,15 @@ namespace xblick::detail
                 zenoh::Session::LivelinessSubscriberOptions options;
                 options.history = true;
                 alive_.emplace(session_.liveliness_declare_subscriber(
-                    zenoh::KeyExpr(key(base_, p::kInfo) + "/**"), [this](const zenoh::Sample&) { recheck(); },
+                    zenoh::KeyExpr(own(session_, base_, p::kInfo) + "/**"), [this](const zenoh::Sample&) { recheck(); },
                     zenoh::closures::none, std::move(options)));
             }
             chooser_ = std::thread([this] { choose(); });
         }
         else
         {
-            use(requested_, std::string(p::kAnyGpu));
+            // a ROS name's forms are a stock publisher's (its CUDA buffers too)
+            use(requested_, ros_topic_);
         }
     }
 
@@ -510,8 +421,7 @@ namespace xblick::detail
         std::shared_ptr<ros::Graph> graph;
         {
             std::lock_guard lock(mutex_);
-            subscriber_.reset();
-            ros_subscriber_.reset();
+            reader_.reset();
             graph = std::move(graph_);
         }
         graph.reset();  // its listener (recheck) ends with it
@@ -530,7 +440,7 @@ namespace xblick::detail
     std::shared_ptr<ros_cuda::Receiver> Subscription::ros_receiver() const
     {
         std::lock_guard lock(mutex_);
-        return ros_subscriber_ ? ros_subscriber_->receiver() : nullptr;
+        return reader_ ? reader_->receiver() : nullptr;
     }
 
     void Subscription::recheck()
@@ -542,64 +452,47 @@ namespace xblick::detail
         recheck_cv_.notify_all();
     }
 
-    std::string Subscription::key_of(Transport t, std::string_view gpu) const
+    void Subscription::fail(std::exception_ptr error)
     {
-        if (t == Transport::Shm)
+        std::lock_guard lock(mutex_);
+        if (not error_)
         {
-            return ring_key(base_, suffix_(t), host_);
+            error_ = std::move(error);
         }
-        if (t == Transport::Cuda)
-        {
-            return ring_key(base_, suffix_(t), host_, gpu);
-        }
-        return key(base_, suffix_(t));
+        chosen_cv_.notify_all();
     }
 
-    // Reads the stream by `t` from now on. With a transport in use already, both are read until the new one delivered
-    // its first frame (at most kHandover: a stream that sends nothing loses nothing), each frame handed out once.
-    void Subscription::use(Transport t, const std::string& gpu)
+    // Reads the stream by `t` from now on (`stock`: a stock publisher's form, whose images a reader with a GPU takes
+    // as CUDA buffers). With a form in use already, both are read until the new one delivered its first frame (at
+    // most kHandover: a stream that sends nothing loses nothing), each frame handed out once.
+    void Subscription::use(Transport t, bool stock)
     {
-        std::optional<zenoh::Subscriber<void>> old;
-        std::unique_ptr<ros::Subscriber> old_ros;
-        int route = 0;
+        std::unique_ptr<ros::Subscriber> old;
         {
             std::lock_guard lock(mutex_);
-            route = ++route_;
-            if (subscriber_)
+            const Form* form = forms_.of(t);
+            if (form == nullptr)
             {
-                old.emplace(std::move(*subscriber_));
-                subscriber_.reset();
+                throw std::logic_error(base_ + ": no form " + to_string(t));
             }
-            old_ros = std::move(ros_subscriber_);
+            const int route = ++route_;
+            old = std::move(reader_);
             latest_->move(route);
-            auto target = latest_;
-            if (is_ros_form(t))
-            {
-                const auto form = std::find_if(ros_forms_.begin(), ros_forms_.end(),
-                                               [t](const RosForm& f) { return f.transport == t; });
-                if (form == ros_forms_.end())
-                {
-                    throw std::logic_error(base_ + ": no ROS form " + to_string(t));
-                }
-                ros_subscriber_ = ros_subscriber(session_, form->topic, *form->type, target, route, t,
-                                                 ros_cuda_device(*form->type, cuda_device_),
-                                                 graph_ ? graph_->publishers(form->topic) : std::vector<ros::Token>{});
-            }
-            else
-            {
-                subscriber_.emplace(session_.declare_subscriber(
-                    zenoh::KeyExpr(key_of(t, gpu)),
-                    [target, t, route](const zenoh::Sample& s) { target->put(s, t, route); }, zenoh::closures::none));
-            }
+            reader_ = stream_reader(session_, form->topic, *form->type, form->reads, latest_, route, t, strict_,
+                                    stock and form->reads == ros::Reads::Bytes
+                                        ? ros_cuda_device(*form->type, cuda_device_)
+                                        : std::nullopt,
+                                    graph_ ? graph_->publishers(form->topic) : std::vector<ros::Token>{});
             transport_ = t;
-            using_ = std::make_pair(t, gpu);
+            using_ = std::make_pair(t, stock);
+            stock_.store(stock);
         }
         chosen_cv_.notify_all();
         if (used_)
         {
             used_(t);
         }
-        if (not old and not old_ros)
+        if (not old)
         {
             return;
         }
@@ -611,13 +504,11 @@ namespace xblick::detail
         // before the subscriber goes: Zenoh can still hand over a sample of the old one while it is undeclared
         latest_->leave_old();
         old.reset();
-        old_ros.reset();
     }
 
-    // Takes the ROS form a ROS publisher offers now (of the form's type; foreign_only: of another program than ours,
-    // so that the ROS copies of a stream of ours are never read in place of its own forms) when it is not the one in
-    // use. True when one is offered.
-    bool Subscription::choose_ros(bool foreign_only, const std::string& why)
+    // Takes the form a stock publisher offers now (of the form's type; never a program of ours, whose forms its info
+    // record names), in the order of forms_.stock, when it is not the one in use. True when one is offered.
+    bool Subscription::choose_stock(const std::string& why)
     {
         std::shared_ptr<ros::Graph> graph;
         {
@@ -625,14 +516,14 @@ namespace xblick::detail
             graph = graph_;
         }
         std::optional<Transport> chosen;
-        for (const RosForm& form : ros_forms_)
+        for (const Transport t : forms_.stock)
         {
+            const Form& form = *forms_.of(t);
             for (const ros::Token& token : graph->publishers(form.topic))
             {
-                if (token.type_name == std::string(form.type->name) and
-                    not(foreign_only and graph->by_xblick(token.zid)))
+                if (token.type_name == std::string(form.type->name) and not graph->by_xblick(token.zid))
                 {
-                    chosen = form.transport;
+                    chosen = t;
                     break;
                 }
             }
@@ -645,24 +536,24 @@ namespace xblick::detail
         {
             return false;
         }
-        const std::string gpu(p::kAnyGpu);
-        if (not using_ or *using_ != std::make_pair(*chosen, gpu))
+        if (not using_ or *using_ != std::make_pair(*chosen, true))
         {
             {
                 std::lock_guard lock(mutex_);
-                reason_ = std::string(to_string(*chosen)) + " (" + (why.empty() ? "a ROS publisher" : why) + ")";
+                reason_ = std::string(to_string(*chosen)) + " (" + (why.empty() ? "a stock publisher" : why) + ")";
             }
-            use(*chosen, gpu);
+            use(*chosen, true);
         }
         return true;
     }
 
-    // Once, kWaitHint after the start without a sample, for a subscription that reads or looks for a ROS form: a ROS
-    // publisher of its topic with another type is a ProtocolError, a ROS name that is no topic but has topics of the
-    // kind below it a std::invalid_argument naming them; both kept and thrown by take() (Python's _check_ros).
+    // Once, kWaitHint after the start without a sample, for a subscription that reads or looks for a stock
+    // publisher's form: a stock publisher of its topic with another type is a ProtocolError, a ROS name that is no
+    // topic but has topics of the kind below it a std::invalid_argument naming them; both kept and thrown by take()
+    // (Python's _check_ros).
     void Subscription::check_ros()
     {
-        if (ros_checked_.load() or ros_forms_.empty() or std::chrono::steady_clock::now() - started_ < kWaitHint)
+        if (ros_checked_.load() or std::chrono::steady_clock::now() - started_ < kWaitHint)
         {
             return;
         }
@@ -678,8 +569,8 @@ namespace xblick::detail
             graph = graph_;
             in_use = transport_;
         }
-        const bool in_form = in_use and is_ros_form(*in_use);
-        if (not(ros_topic_ or in_form) or not graph)
+        const bool in_stock = in_use and stock_.load();
+        if (not(ros_topic_ or in_stock) or not graph)
         {
             return;
         }
@@ -693,13 +584,14 @@ namespace xblick::detail
             return out;
         };
         std::set<std::string> kinds;
-        for (const RosForm& form : ros_forms_)
+        for (const Transport t : forms_.stock)
         {
-            kinds.insert(std::string(form.type->name));
+            kinds.insert(std::string(forms_.of(t)->type->name));
         }
-        for (const RosForm& form : ros_forms_)
+        for (const Transport t : forms_.stock)
         {
-            if (in_form and form.transport != *in_use)
+            const Form& form = *forms_.of(t);
+            if (in_use and form.transport != *in_use)
             {
                 continue;
             }
@@ -729,7 +621,7 @@ namespace xblick::detail
                 else if (compressed_only and ends_with(ros::kCompressedDepthTopic))
                 {
                     hint = ": image_transport's compressedDepth topic of " +
-                           form.topic.substr(0, form.topic.rfind('/')) + ", which auto reads where it is the only form";
+                           form.topic.substr(0, form.topic.rfind('/')) + ", which transport compressed_depth reads";
                 }
                 const ProtocolError error(form.topic + ": its ROS publishers send " + join(other) +
                                           ", this subscriber reads " + reads + hint);
@@ -738,8 +630,8 @@ namespace xblick::detail
                 throw error;
             }
         }
-        if (ros_topic_ and std::none_of(ros_forms_.begin(), ros_forms_.end(), [&](const RosForm& f) {
-                return not graph->publishers(f.topic).empty();
+        if (ros_topic_ and std::none_of(forms_.stock.begin(), forms_.stock.end(), [&](Transport t) {
+                return not graph->publishers(forms_.of(t)->topic).empty();
             }))
         {
             std::set<std::string> below;
@@ -775,9 +667,9 @@ namespace xblick::detail
                     std::lock_guard lock(recheck_mutex_);
                     recheck_ = false;
                 }
-                if (ros_topic_)  // a ROS name: ROS's publishers only, told by the graph's listener
+                if (ros_topic_)  // a ROS name: stock publishers only, told by the graph's listener
                 {
-                    choose_ros(false, "");
+                    choose_stock("");
                     std::unique_lock lock(recheck_mutex_);
                     recheck_cv_.wait_for(lock, kRosRecheck, [this] { return recheck_ or closed_.load(); });
                     continue;
@@ -786,7 +678,8 @@ namespace xblick::detail
                 bool local = false;
                 bool cuda = false;
                 bool remote_missing = false;  // a source (not a relay) offers no `remote_` form
-                bool source_ring_here = false;  // a source (not a relay) has a ring on this host
+                bool source_ring_here = false;  // a source (not a relay) has a ring on this PC
+                bool depth_only = true;         // every source offers compressed_depth and no compressed
                 std::string remote_host;
                 std::string ring_uuid;  // the GPU of the publisher's CUDA ring
                 for (const std::string& text : query_info(session_, base_))
@@ -796,7 +689,7 @@ namespace xblick::detail
                     {
                         throw ProtocolError(base_ + ": info record " + text.substr(0, 120) + " is not of version " +
                                             std::to_string(p::kInfoVersion) +
-                                            "; run the same Durchblick version on both sides");
+                                            "; run the same xblick version on both sides");
                     }
                     const auto kind = json::get<std::string>(record, "kind");
                     if (kind != kind_)
@@ -818,21 +711,29 @@ namespace xblick::detail
                         source_ring_here =
                             source_ring_here or json::get<std::string>(record, "relayed_from").value_or("").empty();
                     }
-                    // a relay (xblick-relay) offers only its own host's rings: the network forms are the source's
-                    if (json::get<std::string>(record, "relayed_from").value_or("").empty() and
-                        not offers(to_string(remote_)))
+                    // a relay (xblick-relay) offers only its own PC's rings: the network forms are the source's
+                    if (json::get<std::string>(record, "relayed_from").value_or("").empty())
                     {
-                        remote_missing = true;
-                        remote_host = json::get<std::string>(record, "host").value_or("");
+                        const bool depth = offers("compressed_depth") and not offers("compressed");
+                        depth_only = depth_only and depth;
+                        // a reader with remote compressed takes compressed_depth where the record offers it alone
+                        const bool has = remote_ == Transport::Compressed ? offers("compressed") or depth
+                                                                          : offers(to_string(remote_));
+                        if (not has)
+                        {
+                            remote_missing = true;
+                            remote_host = json::get<std::string>(record, "host").value_or("");
+                        }
                     }
                 }
                 if (found and not closed_.load())
                 {
-                    // the want token while the stream has no source with a ring on this host: this host's relay
+                    // the want token while the stream has no source with a ring on this PC: this PC's relay
                     // (xblick-relay, where one runs) then brings the stream into rings here
                     if (not source_ring_here and not want_)
                     {
-                        want_.emplace(session_.liveliness_declare_token(zenoh::KeyExpr(want_key(base_, host_))));
+                        want_.emplace(
+                            session_.liveliness_declare_token(zenoh::KeyExpr(want_key(session_, base_, host_))));
                     }
                     else if (source_ring_here and want_)
                     {
@@ -849,12 +750,16 @@ namespace xblick::detail
                         else if (remote_missing)
                         {
                             // as Python's ImageSubscriber: say so instead of waiting for frames that never come
-                            throw ProtocolError(base_ + ": its publisher on host " + remote_host.substr(0, 8) +
+                            throw ProtocolError(base_ + ": its publisher on PC " + remote_host.substr(0, 8) +
                                                 " offers no " + to_string(remote_) + " transport (a stream without "
                                                 "that form: subscribe with " +
                                                 (remote_ == Transport::Compressed ? "raw" : "compressed") + ")");
                         }
-                        why = "publisher on another host";
+                        else if (t == Transport::Compressed and depth_only and forms_.of(Transport::CompressedDepth))
+                        {
+                            t = Transport::CompressedDepth;
+                        }
+                        why = "publisher on another PC";
                     }
                     else if (local_ == Transport::Shm)
                     {
@@ -868,7 +773,7 @@ namespace xblick::detail
                     else  // Auto: the CUDA ring if this process sees its GPU
                     {
                         const std::string mine = cuda and cuda_device_ ? cuda_device_uuid(*cuda_device_) : "";
-                        // the ring on another GPU of this host: copied from GPU to GPU if this process sees that GPU
+                        // the ring on another GPU of this PC: copied from GPU to GPU if this process sees that GPU
                         const bool same = not mine.empty() and mine == ring_uuid;
                         const bool reachable = not mine.empty() and (same or cuda_device_ordinal(ring_uuid) >= 0);
                         t = cuda and reachable ? Transport::Cuda : Transport::Shm;
@@ -881,30 +786,28 @@ namespace xblick::detail
                                                 : "the CUDA ring is on GPU " + ring_uuid.substr(0, 8) +
                                                       ", which this process does not see";
                     }
-                    const std::string gpu =
-                        t == Transport::Cuda and not ring_uuid.empty() ? ring_uuid : std::string(p::kAnyGpu);
-                    if (not using_ or *using_ != std::make_pair(t, gpu))
+                    if (not using_ or *using_ != std::make_pair(t, false))
                     {
                         {
                             std::lock_guard lock(mutex_);
                             reason_ = std::string(to_string(t)) + " (" + why + ")";
                         }
-                        use(t, gpu);
+                        use(t, false);
                     }
                 }
-                else if (not found and not closed_.load() and not ros_forms_.empty())
+                else if (not found and not closed_.load())
                 {
-                    // no publisher of ours answers: the stream's ROS form when a ROS publisher of another program
-                    // offers it (a ROS camera, ros2 bag play); ours keep priority, the next round with an answer
-                    // takes them. The graph is made at the first need: a stream of ours that answers never needs it
+                    // no publisher of ours answers: a stock publisher's form (a ROS camera, ros2 bag play); ours keep
+                    // priority, the next round with an answer takes them. The graph is made at the first need: a
+                    // stream of ours that answers never needs it
                     {
                         std::lock_guard lock(mutex_);
                         if (not graph_)
                         {
-                            graph_ = std::make_shared<ros::Graph>(session_, ros_domain_);
+                            graph_ = std::make_shared<ros::Graph>(session_, ros::of(session_)->domain());
                         }
                     }
-                    choose_ros(true, "only a ROS publisher offers it");
+                    choose_stock("only a stock publisher offers it");
                 }
                 std::unique_lock lock(recheck_mutex_);
                 const auto woken = [this] { return recheck_ or closed_.load(); };
@@ -944,6 +847,14 @@ namespace xblick::detail
             if (error_)
             {
                 std::rethrow_exception(error_);
+            }
+            if (reader_)
+            {
+                if (const std::exception_ptr stopped = reader_->error())  // a strict reader's different hash
+                {
+                    error_ = stopped;
+                    std::rethrow_exception(error_);
+                }
             }
         }
         check_ros();
@@ -985,7 +896,7 @@ namespace xblick::detail
                 if (last_period_ == period)
                 {
                     ++skipped_max_hz_;  // not decoded, its ring not read: the next within the timeout
-                    // stamps that do not advance (a ROS publisher's zero or fixed header.stamp; ours always stamp):
+                    // stamps that do not advance (a stock publisher's zero or fixed header.stamp; ours always stamp):
                     // all in one period, none handed out after the first; said once, as Python's Subscription
                     stuck_ = stamp == last_stamp_ ? stuck_ + 1 : 0;
                     if (stuck_ == kStuckFrames and not stuck_said_)
@@ -1041,17 +952,6 @@ namespace xblick::detail
         }
         max_hz_ = max_hz;
         period_ns_ = max_hz > 0 ? static_cast<std::int64_t>(std::llround(1e9 / max_hz)) : 0;
-    }
-
-    bool Subscription::moved(const std::string& host, Transport transport)
-    {
-        if (requested_ == Transport::Auto)  // cannot be by the rings' keys (they name the host): choose again
-        {
-            recheck();
-            return true;
-        }
-        throw std::runtime_error(base_ + ": the data is in a ring on host " + host + ", this is " + host_ + "; the " +
-                                 to_string(transport) + " transport works on one host only");
     }
 
     std::optional<Transport> Subscription::transport() const

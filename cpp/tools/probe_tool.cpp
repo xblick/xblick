@@ -18,7 +18,9 @@
 // --connect, --listen, --zenoh-mode peer|client: the Zenoh session (SessionOptions); none of them: the PC's router.
 #include <chrono>
 #include <csignal>
+#include <fstream>
 #include <map>
+#include <mutex>
 #include <thread>
 
 #include "xblick/camera.hpp"
@@ -230,9 +232,121 @@ namespace
                 {
                     out = ros::Qos::parse(f.at(1)).key();
                 }
+                else if (op == "attachment_tail")  // seq source_ns gid tail: the 33 bytes and the tail
+                {
+                    ros::Gid gid{};
+                    const std::vector<std::uint8_t> g = unhex(f.at(3));
+                    std::copy(g.begin(), g.end(), gid.begin());
+                    out = hex(ros::encode_attachment(std::stoll(f.at(1)), std::stoll(f.at(2)), gid, f.at(4)));
+                }
+                else if (op == "decode_tail")  // hex: seq, source_ns, gid, tail as the reader keeps it (rule 5.3)
+                {
+                    const ros::Attachment a = ros::decode_attachment(unhex(f.at(1)));
+                    out = std::to_string(a.seq) + "\t" + std::to_string(a.source_ns) + "\t" +
+                          hex(std::vector<std::uint8_t>(a.gid.begin(), a.gid.end())) + "\t" +
+                          (ros::tail_is_ours(a.tail) ? a.tail : std::string());
+                }
+                else if (op == "frame_meta")  // tail: seq, publish_ns, source (rule 5.3.4)
+                {
+                    const xblick::FrameMeta m = xblick::parse_frame_attachment(f.at(1));
+                    out = (m.seq ? std::to_string(*m.seq) : std::string("-")) + "\t" +
+                          (m.publish_ns ? std::to_string(*m.publish_ns) : std::string("-")) + "\t" + m.source;
+                }
+                else if (op == "data_pattern")  // domain topic type
+                {
+                    out = ros::data_pattern(std::stoi(f.at(1)), f.at(2), f.at(3));
+                }
+                else if (op == "hash_in_key")
+                {
+                    out = ros::hash_in_key(f.at(1));
+                }
+                else if (op == "addresses")  // domain topic type: K, its four addresses and the private one of gid
+                {
+                    const std::string k = ros::data_key(std::stoi(f.at(1)), f.at(2), f.at(3), ros::hash_of(f.at(3)));
+                    ros::Gid gid{};
+                    const std::vector<std::uint8_t> g = unhex(f.size() > 4 ? f.at(4) : std::string(32, '0'));
+                    std::copy(g.begin(), g.end(), gid.begin());
+                    out = k + "\t" + ros::address_key(k, ros::Address::Cpu) + "\t" +
+                          ros::address_key(k, ros::Address::Shm) + "\t" + ros::address_key(k, ros::Address::Cuda) +
+                          "\t" + ros::private_address(k, gid) + "\t" + (ros::buffered(f.at(3), ros::kStreamQos) ? "1" : "0");
+                }
+                else if (op == "escape")
+                {
+                    out = ros::escape_backend_field(f.at(1));
+                }
+                else if (op == "unescape")
+                {
+                    out = ros::unescape_backend_field(f.at(1));
+                }
+                else if (op == "publisher_backends")  // PC id
+                {
+                    out = ros::publisher_backends(f.at(1));
+                }
+                else if (op == "backends")  // a token key: its backends, name=meta;...
+                {
+                    for (const auto& [name, meta] : ros::Token::parse(f.at(1)).backends_map())
+                    {
+                        out += (out.empty() ? "" : ";") + name + "=" + meta;
+                    }
+                }
+                else if (op == "entity_pc")  // as entity, then PC id: a buffered publisher's token names it
+                {
+                    ros::Options options;
+                    options.domain = std::stoi(f.at(1));
+                    ros::Ros part(f.at(2), options);
+                    const ros::NodeName node{f.at(7), f.at(6), f.at(3)};
+                    const ros::Qos qos{.reliability = std::stoi(f.at(10)), .durability = std::stoi(f.at(11)),
+                                       .history = std::stoi(f.at(12)), .depth = std::stoi(f.at(13))};
+                    const std::string backends = f.at(5) == ros::kPublisher and ros::buffered(f.at(9), qos)
+                                                     ? ros::publisher_backends(f.at(14))
+                                                     : f.at(5) == ros::kSubscription and ros::buffered(f.at(9), qos)
+                                                           ? std::string(ros::kCpuBackends)
+                                                           : std::string();
+                    const ros::Entity e(part, node, f.at(5), f.at(8), f.at(9), qos, f.at(4), backends);
+                    out = e.token_key + "\t" + e.key + "\t" + hex(std::vector<std::uint8_t>(e.gid.begin(), e.gid.end()));
+                }
+                else if (op == "qos_defaults")  // the QoS parts of section 13.2, name=part;...
+                {
+                    for (const auto& [name, q] :
+                         std::vector<std::pair<std::string, ros::Qos>>{{"stream", ros::kStreamQos},
+                                                                       {"tf", ros::kTfQos},
+                                                                       {"tf_static", ros::kTfStaticQos},
+                                                                       {"tf_static_read", ros::kTfStaticReadQos},
+                                                                       {"rays", ros::kRaysQos},
+                                                                       {"parameters", ros::kParametersQos},
+                                                                       {"blocking", ros::kStreamQos.blocking()}})
+                    {
+                        out += (out.empty() ? "" : ";") + name + "=" + q.key();
+                    }
+                }
+                else if (op == "own_key")  // domain rest
+                {
+                    out = ros::own_key(std::stoi(f.at(1)), f.at(2));
+                }
+                else if (op == "ros_part")  // an integer (i:<n>) or a string
+                {
+                    const std::string& v = f.at(1);
+                    out = v.rfind("i:", 0) == 0 ? xblick::topics::ros_part(static_cast<std::uint64_t>(std::stoull(v.substr(2))))
+                                                : xblick::topics::ros_part(v);
+                }
+                else if (op == "ros_topic")  // parts, each i:<n> or a string
+                {
+                    std::vector<std::string> parts;
+                    for (std::size_t i = 1; i < f.size(); ++i)
+                    {
+                        parts.push_back(f[i].rfind("i:", 0) == 0
+                                            ? xblick::topics::ros_part(static_cast<std::uint64_t>(std::stoull(f[i].substr(2))))
+                                            : xblick::topics::ros_part(f[i]));
+                    }
+                    out = xblick::topics::ros_topic_of(parts);
+                }
                 else if (op == "commanding")
                 {
                     out = ros::commanding(f.at(1)) ? "1" : "0";
+                }
+                else if (op == "refuses_without_tail")
+                {
+                    out = ros::refuses_without_tail(f.at(1)) ? "1" : "0";
                 }
                 else if (op == "domain")  // the option's value, or empty: ROS_DOMAIN_ID
                 {
@@ -254,15 +368,14 @@ namespace
         return 0;
     }
 
-    // --tf-static CAMERA: the camera's fixed transforms (with --via-ros: ROS's /tf_static, CAMERA unused), one line per
-    // transform once they came, within --timeout
+    // --tf-static CAMERA: ROS's /tf_static (every transform there, CAMERA checked as a name), one line per transform
+    // once they came, within --timeout
     int probe_tf_static(zenoh::Session& session, const xblick::tools::Args& args)
     {
         using namespace xblick;
         const auto timeout = std::chrono::duration<double>(std::stod(args.get("timeout", "10")));
         StaticTransformSubscriber fixed(session, args.get("tf-static", ""),
-                                        std::chrono::duration_cast<std::chrono::milliseconds>(timeout),
-                                        args.flag("via-ros"));
+                                        std::chrono::duration_cast<std::chrono::milliseconds>(timeout));
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline and fixed.received() == 0)
         {
@@ -271,7 +384,7 @@ namespace
         const auto got = fixed.latest();
         for (const TransformStamped& t : got ? got->transforms : std::vector<TransformStamped>{})
         {
-            std::cout << "{\"parent\":" << quoted(t.header.frame_id) << ",\"child\":" << quoted(t.child_frame_id)
+            std::cout << "{\"parent\":" << ::quoted(t.header.frame_id) << ",\"child\":" << ::quoted(t.child_frame_id)
                       << ",\"x\":" << t.transform.translation.x << "}" << std::endl;
         }
         return got ? 0 : 2;
@@ -289,9 +402,9 @@ namespace
             const auto types = client.types({name});
             const auto result = client.set({Parameter{name, parameter_from_text(types.types.at(0),
                                                                                 assignment.substr(sep + 2))}});
-            std::cout << "{\"set\":" << quoted(name) << ",\"successful\":"
+            std::cout << "{\"set\":" << ::quoted(name) << ",\"successful\":"
                       << (result.results.at(0).successful ? "true" : "false")
-                      << ",\"reason\":" << quoted(result.results.at(0).reason)
+                      << ",\"reason\":" << ::quoted(result.results.at(0).reason)
                       << ",\"checked\":" << (client.last_checked() ? "true" : "false") << "}" << std::endl;
         }
         const auto names = client.list().names;
@@ -300,11 +413,287 @@ namespace
         for (std::size_t i = 0; i < names.size(); ++i)
         {
             const ParameterDescriptor& d = descriptors[i];
-            std::cout << "{\"name\":" << quoted(names[i]) << ",\"type\":" << int(d.type)
-                      << ",\"value\":" << quoted(parameter_text(values[i]))
+            std::cout << "{\"name\":" << ::quoted(names[i]) << ",\"type\":" << int(d.type)
+                      << ",\"value\":" << ::quoted(parameter_text(values[i]))
                       << ",\"read_only\":" << (d.read_only ? "true" : "false")
-                      << ",\"constraints\":" << quoted(d.additional_constraints) << "}" << std::endl;
+                      << ",\"constraints\":" << ::quoted(d.additional_constraints) << "}" << std::endl;
         }
+        return 0;
+    }
+
+    // ---------------------------------------------------------------- the C++ half of the interop tests (spec 16.4)
+
+    std::string hex_of(const std::vector<std::uint8_t>& bytes)
+    {
+        static const char* digits = "0123456789abcdef";
+        std::string out;
+        for (const std::uint8_t b : bytes)
+        {
+            out += digits[b >> 4];
+            out += digits[b & 15];
+        }
+        return out;
+    }
+
+    std::vector<std::uint8_t> bytes_of(const std::string& h)
+    {
+        std::vector<std::uint8_t> out;
+        for (std::size_t i = 0; i + 1 < h.size(); i += 2)
+        {
+            out.push_back(static_cast<std::uint8_t>(std::stoi(h.substr(i, 2), nullptr, 16)));
+        }
+        return out;
+    }
+
+    // --capture FILE [--seconds N]: what a plain Zenoh subscriber on ** and a liveliness subscriber on ** see (spec
+    // 16.4), one JSON line each in FILE: {"kind":"sample","key":...,"payload":"<hex>","attachment":"<hex>"|null},
+    // {"kind":"token","key":...} and {"kind":"token_gone","key":...}. This session declares no program and no node of
+    // its own: its tokens are none of the captured ones. The other side's half reads the file.
+    int capture(const xblick::tools::Args& args)
+    {
+        const std::string path = args.get("capture", "");
+        std::ofstream file(path);
+        if (not file)
+        {
+            throw std::invalid_argument("--capture " + path + ": cannot be written");
+        }
+        zenoh::Config config = zenoh::Config::create_default();
+        config.insert_json5("mode", "\"" + args.get("zenoh-mode", "peer") + "\"");
+        config.insert_json5("scouting/multicast/enabled", "false");
+        std::string connect;
+        for (const std::string& c : args.list("connect"))
+        {
+            connect += (connect.empty() ? "\"" : ",\"") + xblick::endpoint(c) + "\"";
+        }
+        config.insert_json5("connect/endpoints", "[" + connect + "]");
+        if (args.get("zenoh-mode", "peer") == "peer")
+        {
+            config.insert_json5("listen/endpoints", "[\"tcp/127.0.0.1:0\"]");
+        }
+        zenoh::Session session = zenoh::Session::open(std::move(config));
+        std::mutex mutex;
+        const auto line = [&](const std::string& text) {
+            std::lock_guard lock(mutex);
+            file << text << "\n";
+            file.flush();
+        };
+        auto samples = session.declare_subscriber(
+            zenoh::KeyExpr("**"),
+            [&](const zenoh::Sample& s) {
+                const auto a = s.get_attachment();
+                line("{\"kind\":\"sample\",\"key\":" + ::quoted(std::string(s.get_keyexpr().as_string_view())) +
+                     ",\"payload\":\"" + hex_of(s.get_payload().as_vector()) + "\",\"attachment\":" +
+                     (a ? "\"" + hex_of(a->get().as_vector()) + "\"" : std::string("null")) + "}");
+            },
+            zenoh::closures::none);
+        zenoh::Session::LivelinessSubscriberOptions options;
+        options.history = true;
+        auto tokens = session.liveliness_declare_subscriber(
+            zenoh::KeyExpr("**"),
+            [&](const zenoh::Sample& s) {
+                line(std::string("{\"kind\":\"") + (s.get_kind() == Z_SAMPLE_KIND_PUT ? "token" : "token_gone") +
+                     "\",\"key\":" + ::quoted(std::string(s.get_keyexpr().as_string_view())) + "}");
+            },
+            zenoh::closures::none, std::move(options));
+        std::cout << "ready" << std::endl;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(std::stod(args.get("seconds", "5")));
+        while (std::chrono::steady_clock::now() < end)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return 0;
+    }
+
+    // A value of a captured line: "key", "payload", "attachment", "kind" (strings or null; the capture's own format).
+    std::optional<std::string> field_of(const std::string& line, const std::string& name)
+    {
+        const std::string tag = "\"" + name + "\":";
+        const std::size_t at = line.find(tag);
+        if (at == std::string::npos)
+        {
+            return std::nullopt;
+        }
+        std::size_t i = at + tag.size();
+        if (line.compare(i, 4, "null") == 0)
+        {
+            return std::nullopt;
+        }
+        std::string out;
+        for (++i; i < line.size() and line[i] != '"'; ++i)
+        {
+            if (line[i] == '\\' and i + 1 < line.size())
+            {
+                ++i;
+            }
+            out += line[i];
+        }
+        return out;
+    }
+
+    // --read-capture FILE: each line of a capture (of either language) as this side reads it, one JSON line each:
+    // a sample's key, its type (from the DDS type in the key), the hash in the key against ours, ROS's attachment
+    // (seq, source_ns, gid) and our part (rules 5.3.1 to 5.3.5: dropped, or the object this side keeps), and a summary
+    // of the message (sizes, encoding, a ring note's place, the checksum of an image's bytes); a token's parts.
+    int read_capture(const xblick::tools::Args& args)
+    {
+        namespace ros = xblick::ros;
+        using namespace xblick;
+        std::ifstream file(args.get("read-capture", ""));
+        if (not file)
+        {
+            throw std::invalid_argument("--read-capture: cannot be read");
+        }
+        std::string text;
+        while (std::getline(file, text))
+        {
+            const std::string kind = field_of(text, "kind").value_or("");
+            const std::string key = field_of(text, "key").value_or("");
+            if (kind == "token" or kind == "token_gone")
+            {
+                std::string out = "{\"kind\":" + ::quoted(kind) + ",\"key\":" + ::quoted(key);
+                try
+                {
+                    const ros::Token t = ros::Token::parse(key);
+                    out += ",\"entity\":" + ::quoted(t.kind) + ",\"node\":" + ::quoted(t.fully_qualified_node()) +
+                           ",\"topic\":" + ::quoted(t.topic.value_or("")) + ",\"type\":" + ::quoted(t.type_name.value_or("")) +
+                           ",\"qos\":" + ::quoted(t.qos ? t.qos->key() : "") + ",\"backends\":" +
+                           ::quoted(t.backends.value_or("")) + ",\"xblick_pc\":" + ::quoted(ros::xblick_pc_of(t)) +
+                           ",\"gid\":\"" + [&] {
+                               const ros::Gid g = ros::gid(key);
+                               return hex_of(std::vector<std::uint8_t>(g.begin(), g.end()));
+                           }() + "\"";
+                }
+                catch (const ros::RosError&)
+                {
+                    out += ",\"entity\":null";  // one of our own keys, or another program's
+                }
+                std::cout << out << "}\n";
+                continue;
+            }
+            if (kind != "sample")
+            {
+                continue;
+            }
+            std::string out = "{\"kind\":\"sample\",\"key\":" + ::quoted(key);
+            const std::string hash = ros::hash_in_key(key);
+            std::string type;
+            {
+                // the DDS type: the chunk with "::"
+                std::size_t start = 0;
+                while (start < key.size())
+                {
+                    std::size_t end = key.find('/', start);
+                    end = end == std::string::npos ? key.size() : end;
+                    const std::string chunk = key.substr(start, end - start);
+                    if (chunk.find("::") != std::string::npos)
+                    {
+                        try
+                        {
+                            type = ros::type_of_dds(chunk);
+                        }
+                        catch (const ros::RosError&)
+                        {
+                        }
+                        break;
+                    }
+                    start = end + 1;
+                }
+            }
+            out += ",\"type\":" + ::quoted(type) + ",\"hash\":" + ::quoted(hash);
+            if (not type.empty() and ros::type_hashes().contains(type))
+            {
+                out += std::string(",\"hash_equal\":") + (ros::hash_of(type) == hash ? "true" : "false");
+            }
+            const std::optional<std::string> a = field_of(text, "attachment");
+            if (not a)
+            {
+                out += ",\"attachment\":\"dropped: none\"";  // rule 5.3.1
+            }
+            else
+            {
+                try
+                {
+                    const ros::Attachment att = ros::decode_attachment(bytes_of(*a));
+                    const bool ours = ros::tail_is_ours(att.tail);
+                    out += ",\"seq\":" + std::to_string(att.seq) + ",\"source_ns\":" + std::to_string(att.source_ns) +
+                           ",\"gid\":\"" + hex_of(std::vector<std::uint8_t>(att.gid.begin(), att.gid.end())) +
+                           "\",\"tail_bytes\":" + std::to_string(att.tail.size()) + ",\"tail\":" +
+                           (ours ? ::quoted(att.tail) : std::string("null"));
+                    if (ours)
+                    {
+                        const FrameMeta m = parse_frame_attachment(att.tail);
+                        out += ",\"frame_seq\":" + (m.seq ? std::to_string(*m.seq) : std::string("null")) +
+                               ",\"publish_ns\":" + (m.publish_ns ? std::to_string(*m.publish_ns) : std::string("null")) +
+                               ",\"source\":" + ::quoted(m.source);
+                    }
+                }
+                catch (const ros::RosError& e)
+                {
+                    out += ",\"attachment\":" + ::quoted(std::string("dropped: ") + e.what());  // rule 5.3.2
+                }
+            }
+            const std::vector<std::uint8_t> payload = bytes_of(field_of(text, "payload").value_or(""));
+            const bool shm = key.ends_with("/" + std::string(protocol::kBufShm));
+            const bool cuda = key.ends_with("/" + std::string(protocol::kBufCuda));
+            try
+            {
+                if (type == "sensor_msgs/msg/Image" and shm)
+                {
+                    const ShmImage d = ShmImage::deserialize(payload);
+                    out += ",\"note\":\"shm\",\"host\":" + ::quoted(d.host) + ",\"segment\":" + ::quoted(d.segment) +
+                           ",\"slot\":" + std::to_string(d.slot) + ",\"ring_seq\":" + std::to_string(d.seq) +
+                           ",\"width\":" + std::to_string(d.width) + ",\"height\":" + std::to_string(d.height);
+                }
+                else if (type == "sensor_msgs/msg/Image" and cuda)
+                {
+                    const CudaImage d = CudaImage::deserialize(payload);
+                    out += ",\"note\":\"cuda\",\"host\":" + ::quoted(d.host) + ",\"endpoint\":" + ::quoted(d.endpoint) +
+                           ",\"device_uuid\":" + ::quoted(d.device_uuid) + ",\"slot\":" + std::to_string(d.slot) +
+                           ",\"width\":" + std::to_string(d.width) + ",\"height\":" + std::to_string(d.height);
+                }
+                else if (type == "sensor_msgs/msg/PointCloud2" and (shm or cuda))
+                {
+                    const ShmPointCloud2 d = ShmPointCloud2::deserialize(payload);
+                    out += std::string(",\"note\":\"") + (shm ? "shm" : "cuda") + "\",\"host\":" + ::quoted(d.host) +
+                           ",\"width\":" + std::to_string(d.width) + ",\"height\":" + std::to_string(d.height);
+                }
+                else if (type == "sensor_msgs/msg/Image")
+                {
+                    const Image m = Image::deserialize(payload);
+                    const std::uint32_t row = m.width * static_cast<std::uint32_t>(encoding_info(m.encoding).pixel_bytes());
+                    out += ",\"width\":" + std::to_string(m.width) + ",\"height\":" + std::to_string(m.height) +
+                           ",\"encoding\":" + ::quoted(m.encoding) + ",\"frame_id\":" + ::quoted(m.header.frame_id) +
+                           ",\"checksum\":" + std::to_string(tools::checksum(m.data.data(), m.height, row, m.step));
+                }
+                else if (type == "sensor_msgs/msg/CompressedImage")
+                {
+                    const CompressedImage m = CompressedImage::deserialize(payload);
+                    out += ",\"format\":" + ::quoted(m.format) + ",\"bytes\":" + std::to_string(m.data.size());
+                }
+                else if (type == "sensor_msgs/msg/CameraInfo")
+                {
+                    const CameraInfo m = CameraInfo::deserialize(payload);
+                    out += ",\"width\":" + std::to_string(m.width) + ",\"height\":" + std::to_string(m.height) +
+                           ",\"frame_id\":" + ::quoted(m.header.frame_id);
+                }
+                else if (type == "sensor_msgs/msg/PointCloud2")
+                {
+                    const PointCloud2 m = PointCloud2::deserialize(payload);
+                    out += ",\"width\":" + std::to_string(m.width) + ",\"height\":" + std::to_string(m.height) +
+                           ",\"point_step\":" + std::to_string(m.point_step);
+                }
+                else if (type == "tf2_msgs/msg/TFMessage")
+                {
+                    out += ",\"transforms\":" + std::to_string(TFMessage::deserialize(payload).transforms.size());
+                }
+            }
+            catch (const std::exception& e)
+            {
+                out += ",\"decode_error\":" + ::quoted(e.what());
+            }
+            std::cout << out << "}\n";
+        }
+        std::cout << std::flush;
         return 0;
     }
 }  // namespace
@@ -318,6 +707,14 @@ int main(int argc, char** argv)
     tools::Args args(argc, argv);
     try
     {
+        if (args.flag("capture"))
+        {
+            return capture(args);
+        }
+        if (args.flag("read-capture"))
+        {
+            return read_capture(args);
+        }
         if (args.flag("ros-wire"))
         {
             return ros_wire();
@@ -330,7 +727,7 @@ int main(int argc, char** argv)
         const std::map<std::string, Transport> transports = {{"auto", Transport::Auto}, {"raw", Transport::Raw},
                                                              {"compressed", Transport::Compressed},
                                                              {"shm", Transport::Shm}, {"cuda", Transport::Cuda},
-                                                             {"ros", Transport::Ros}};
+                                                             {"compressed_depth", Transport::CompressedDepth}};
         if (not transports.count(name))
         {
             throw std::invalid_argument("--transport " + name);

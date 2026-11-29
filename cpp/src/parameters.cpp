@@ -858,25 +858,6 @@ namespace xblick
     void Parameters::declare_services(zenoh::Session& session)
     {
         zid_ = session.get_zid().to_string();
-        zenoh::Session::PublisherOptions options;
-        options.encoding = zenoh::Encoding(p::kParameterEventType.encoding());
-        events_.emplace(session.declare_publisher(zenoh::KeyExpr(std::string(p::kParameterEvents)),
-                                                  std::move(options)));
-        for (const std::string_view service : services())
-        {
-            const std::string s(service);
-            queryables_.push_back(session.declare_queryable(
-                zenoh::KeyExpr(key_ + "/" + s),
-                [this, s, calls = calls_](const zenoh::Query& query) {
-                    const CallGuard::Call call(*calls);
-                    if (call)
-                    {
-                        answer(s, query);
-                    }
-                },
-                zenoh::closures::none));
-        }
-        token_.emplace(session.liveliness_declare_token(zenoh::KeyExpr(key_ + "/" + std::string(p::kParametersToken))));
         if (const std::shared_ptr<ros::Ros> part = ros::of(session))
         {
             // the program's ROS node (Python's Parameters with session.ros, ros::Ros::parameters_node), else one of
@@ -936,6 +917,7 @@ namespace xblick
             auto made = std::make_shared<State>(node.name, ns);
             made->parameters.ros_params_writable_ = part->params_writable();
             made->parameters.ros_name_ = node.fully_qualified();
+            made->parameters.zid_ = session.get_zid().to_string();
             for (const std::string_view service : services())
             {
                 const std::string s(service);
@@ -977,9 +959,6 @@ namespace xblick
     {
         calls_->close();  // first: no call runs on the members below while they go
         release_ros();
-        token_.reset();
-        queryables_.clear();
-        events_.reset();
     }
 
     void Parameters::configure(const ParameterStartup& startup)
@@ -1346,7 +1325,7 @@ namespace xblick
 
     void Parameters::publish_event(const std::vector<Parameter>& added, const std::vector<Parameter>& changed)
     {
-        if (not events_)
+        if (not ros_events_ or not ros_events_->matched())
         {
             return;
         }
@@ -1354,24 +1333,10 @@ namespace xblick
         e.stamp = Time::from_ns(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count());
-        e.node = name_;
+        e.node = ros_name_;  // the event names the ROS node
         e.new_parameters = added;
         e.changed_parameters = changed;
-        std::vector<std::uint8_t> payload = e.serialize();
-        if (ros_events_ and ros_events_->matched())
-        {
-            if (ros_name_ != name_)  // ROS's event names the ROS node
-            {
-                ParameterEvent r = e;
-                r.node = ros_name_;
-                ros_events_->put(r.serialize());
-            }
-            else
-            {
-                ros_events_->put(payload);
-            }
-        }
-        events_->put(zenoh::Bytes(std::move(payload)));
+        ros_events_->put(e.serialize());
     }
 
     ListParametersResponse Parameters::list(const ListParametersRequest& request) const
@@ -1449,103 +1414,28 @@ namespace xblick
         return SetParametersAtomicallyResponse{set_all(request.parameters, true, false).front()};
     }
 
-    void Parameters::answer(const std::string& service, const zenoh::Query& query)
-    {
-        // a set (a command) is checked twice (CommandQuery): the node it is meant for on receipt, before anything
-        // else, so that a node it is not meant for never answers in its own name; the deadline just before its first
-        // change (set_all). Every reply names this node and its clock (answer_attachment), so that a sender can
-        // address a command to it. Whatever the query holds, it gets a reply.
-        const bool is_set = service == p::kSetParameters or service == p::kSetParametersAtomically;
-        std::optional<CommandQuery> received;
-        const std::function<void()> gate = [&] { received->check_deadline(); };
-        try
-        {
-            if (is_set)
-            {
-                received.emplace(query, zid_, key_ + "/" + service);
-                received->check_node();
-            }
-            std::vector<std::uint8_t> request;
-            if (const auto payload = query.get_payload())
-            {
-                request = payload->get().as_vector();
-            }
-            std::vector<std::uint8_t> response;
-            p::MessageType type = p::kListParametersResponseType;
-            const auto names = [&] { return request.empty() ? NamesRequest{} : NamesRequest::deserialize(request); };
-            const auto parameters = [&] {
-                return request.empty() ? ParametersRequest{} : ParametersRequest::deserialize(request);
-            };
-            if (service == p::kListParameters)
-            {
-                const ListParametersRequest r =
-                    request.empty() ? ListParametersRequest{} : ListParametersRequest::deserialize(request);
-                response = list(r).serialize();
-            }
-            else if (service == p::kDescribeParameters)
-            {
-                response = describe(names()).serialize();
-                type = p::kDescribeParametersResponseType;
-            }
-            else if (service == p::kGetParameters)
-            {
-                response = get_parameters(names()).serialize();
-                type = p::kGetParametersResponseType;
-            }
-            else if (service == p::kGetParameterTypes)
-            {
-                response = types(names()).serialize();
-                type = p::kGetParameterTypesResponseType;
-            }
-            else if (service == p::kSetParameters)
-            {
-                response = SetParametersResponse{set_all(parameters().parameters, false, false, gate)}.serialize();
-                type = p::kSetParametersResponseType;
-            }
-            else
-            {
-                response = SetParametersAtomicallyResponse{set_all(parameters().parameters, true, false, gate).front()}
-                               .serialize();
-                type = p::kSetParametersAtomicallyResponseType;
-            }
-            zenoh::Query::ReplyOptions options;
-            options.encoding = zenoh::Encoding(type.encoding());
-            options.attachment =
-                zenoh::Bytes(answer_attachment(zid_, received ? received->checked() : std::vector<std::string>{}));
-            query.reply(query.get_keyexpr(), zenoh::Bytes(std::move(response)), std::move(options));
-        }
-        catch (const CommandRefused& refused)
-        {
-            std::fprintf(stderr, "xblick: %s\n", refused.what());
-            refuse(query, refused);
-        }
-        catch (const std::exception& e)
-        {
-            query.reply_err(zenoh::Bytes(name_ + "/" + service + ": " + e.what()));
-        }
-        catch (...)
-        {
-            query.reply_err(zenoh::Bytes(name_ + "/" + service + ": an unknown error"));
-        }
-    }
-
     void Parameters::answer_ros(const std::string& service, const std::string& key, const zenoh::Query& query)
     {
-        // A ROS client's call on ROS's key (Python's Parameters._answer_ros), in Zenoh's thread, whatever it holds:
-        // nothing it holds escapes into Zenoh's thread, and the query is dropped when this returns (replied to or
-        // not). It carries ROS's attachment (sequence number, client gid), no node and no deadline:
+        // A call on the service's key, in Zenoh's thread, whatever it holds: nothing it holds escapes into Zenoh's
+        // thread, and the query is dropped when this returns (replied to or not). It carries ROS's attachment
+        // (sequence number, client gid) and after it, from a sender of ours, our request object (rule 5.2.4):
         // - without ROS's attachment (or with one that cannot be read): an error reply, nothing done;
-        // - a set while sets through ROS are off (the default, no --ros-params-writable): refused before its
-        //   parameters are decoded (only their count is read, bounded by kParameterMinBytes), every parameter with
-        //   kRosSetsOff, nothing changed;
-        // - describe while sets through ROS are off: every parameter read_only, as every ROS set is refused;
-        // - a set with --ros-params-writable: executed without a node check and without a deadline (no gate) and
-        //   uncounted (every node of the name gets it from a ROS client and executes it); read-only access
-        //   (--params-read-only), read-only parameters, types, ranges and choices apply as always (set_all, not
-        //   local); a writer that blocks holds the parameters' lock, for our own calls too, as any set does;
+        // - a set with our command object: a command (CommandQuery): its node checked on receipt, before anything
+        //   else, so that a node it is not meant for never answers in its own name; its deadline just before its
+        //   first change (set_all's gate); refused with an error reply otherwise;
+        // - a set without one (a ROS client's) while sets through ROS are off (the default, no
+        //   --ros-params-writable): refused before its parameters are decoded (only their count is read, bounded by
+        //   kParameterMinBytes), every parameter with kRosSetsOff, nothing changed;
+        // - describe without our object while sets through ROS are off: every parameter read_only, as every ROS set
+        //   is refused;
+        // - a set without our object with --ros-params-writable: executed without a node check and without a deadline
+        //   (no gate) and uncounted (every node of the name gets it from a ROS client and executes it); read-only
+        //   access (--params-read-only), read-only parameters, types, ranges and choices apply as always (set_all,
+        //   not local); a writer that blocks holds the parameters' lock, for our own calls too, as any set does;
         // - a request that does not decode, or a failure while answering: an error reply with the reason;
         // - a reply that cannot go out (the session closing): one line on stderr.
-        // The reply carries the request's sequence number and client gid with the reply's own time, as rmw_zenoh's.
+        // Every reply carries the request's sequence number and client gid with the reply's own time, as rmw_zenoh's,
+        // and our reply object (answer_attachment: this node's zid, its clock, what it checked).
         try
         {
             ros::Attachment request_id;
@@ -1558,9 +1448,18 @@ namespace xblick
                 query.reply_err(zenoh::Bytes(name_ + "/" + service + ": " + error.what()));
                 return;
             }
+            const bool ours = request_id.tail.find("\"" + std::string(p::kCommandField) + "\"") != std::string::npos;
+            const bool is_set = service == p::kSetParameters or service == p::kSetParametersAtomically;
+            std::optional<CommandQuery> received;
+            const std::function<void()> gate = [&] { received->check_deadline(); };
             std::vector<std::uint8_t> response;
             try
             {
+                if (is_set and ours)
+                {
+                    received.emplace(query, zid_, ros_name_ + "/" + service);
+                    received->check_node();
+                }
                 // as Python: a query without a payload asks with the default request; a payload, also an empty one,
                 // is decoded (an empty one does not decode: an error reply)
                 std::optional<std::vector<std::uint8_t>> request;
@@ -1572,7 +1471,7 @@ namespace xblick
                 const auto parameters = [&] {
                     return request ? ParametersRequest::deserialize(*request) : ParametersRequest{};
                 };
-                const bool is_set = service == p::kSetParameters or service == p::kSetParametersAtomically;
+                const bool sets_off = not ours and not ros_params_writable_;
                 if (service == p::kListParameters)
                 {
                     response =
@@ -1581,7 +1480,7 @@ namespace xblick
                 else if (service == p::kDescribeParameters)
                 {
                     DescribeParametersResponse described = describe(names());
-                    if (not ros_params_writable_)  // a ROS tool shows no field editable that refuses every set
+                    if (sets_off)  // a ROS tool shows no field editable that refuses every set
                     {
                         for (ParameterDescriptor& d : described.descriptors)
                         {
@@ -1598,7 +1497,7 @@ namespace xblick
                 {
                     response = types(names()).serialize();
                 }
-                else if (is_set and not ros_params_writable_)
+                else if (is_set and sets_off)
                 {
                     // refused before the parameters are decoded: only their count is read (one refusal each), bounded
                     // by the smallest wire size of a Parameter (48 bytes), so a forged count allocates nothing large
@@ -1620,47 +1519,79 @@ namespace xblick
                 }
                 else if (service == p::kSetParameters)
                 {
-                    response = SetParametersResponse{set_all(parameters().parameters, false, false)}.serialize();
+                    response = SetParametersResponse{set_all(parameters().parameters, false, false,
+                                                             received ? gate : std::function<void()>{})}
+                                   .serialize();
                 }
                 else if (service == p::kSetParametersAtomically)
                 {
-                    response =
-                        SetParametersAtomicallyResponse{set_all(parameters().parameters, true, false).front()}.serialize();
+                    response = SetParametersAtomicallyResponse{
+                        set_all(parameters().parameters, true, false, received ? gate : std::function<void()>{})
+                            .front()}
+                                   .serialize();
                 }
                 else
                 {
                     throw std::logic_error("no service " + service);
                 }
             }
+            catch (const CommandRefused& refused)
+            {
+                std::fprintf(stderr, "xblick: %s\n", refused.what());
+                refuse(query, refused);
+                return;
+            }
             catch (const std::exception& e)  // the asker gets the reason
             {
                 query.reply_err(zenoh::Bytes(name_ + "/" + service + ": " + e.what()));
                 return;
             }
-            ros::reply(query, key, std::move(response), request_id);
+            ros::reply(query, key, std::move(response), request_id,
+                       answer_attachment(zid_, received ? received->checked() : std::vector<std::string>{}));
         }
         catch (const std::exception& e)  // a reply that cannot go out: said, not raised
         {
-            std::fprintf(stderr, "xblick: %s/%s: a ROS call not answered: %s\n", name_.c_str(), service.c_str(), e.what());
+            std::fprintf(stderr, "xblick: %s/%s: a call not answered: %s\n", name_.c_str(), service.c_str(), e.what());
         }
         catch (...)
         {
-            std::fprintf(stderr, "xblick: %s/%s: a ROS call not answered: an unknown error\n", name_.c_str(),
+            std::fprintf(stderr, "xblick: %s/%s: a call not answered: an unknown error\n", name_.c_str(),
                          service.c_str());
         }
     }
 
+
     // ------------------------------------------------------------------------------------------------ the client
 
     ParameterClient::ParameterClient(zenoh::Session& session, std::string key, std::uint32_t timeout_ms)
-        : session_(session), key_(check_name(std::move(key))), timeout_ms_(timeout_ms)
+        : session_(session), timeout_ms_(timeout_ms)
     {
+        node_ = ros::is_topic(key) ? ros::check_ros_name(key, "node") : "/" + check_name(key);
+    }
+
+    ParameterClient::~ParameterClient() = default;
+
+    ros::Client& ParameterClient::client(const std::string& service)
+    {
+        std::unique_ptr<ros::Client>& found = clients_[service];
+        if (not found)
+        {
+            const std::shared_ptr<ros::Ros> part = ros::of(session_);
+            found = std::make_unique<ros::Client>(session_, *part, part->node(), node_ + "/" + service,
+                                                  ros_service_type(service));
+        }
+        return *found;
     }
 
     std::vector<std::uint8_t> ParameterClient::call(const std::string& service,
                                                     const std::vector<std::uint8_t>& request)
     {
-        const std::string key = key_ + "/" + service;
+        const std::string key = node_ + "/" + service;  // the service, as the lines name it
+        const std::string selector = client(service).key();
+        const auto attach = [this](const std::string& s) -> Attach {
+            ros::Client* c = &client(s);
+            return [c](std::string_view tail) { return c->attachment(tail); };
+        };
         const auto timeout = std::chrono::milliseconds(static_cast<std::int64_t>(timeout_ms_));
         if (service == p::kSetParameters or service == p::kSetParametersAtomically)
         {
@@ -1674,11 +1605,12 @@ namespace xblick
             // the set goes to the node that answered (with a deadline: CommandTarget, target_of), and a receiver of
             // 0.5.13 that is not that node refuses it
             last_checked_ = false;
-            const std::string list_key = key_ + "/" + std::string(p::kListParameters);
+            const std::string list_key = node_ + "/" + std::string(p::kListParameters);
             std::size_t answered = 0;
             bool still_open = false;
             const std::vector<zenoh::Reply> read =
-                ask(session_, list_key, timeout, ListParametersRequest{}.serialize());
+                ask(session_, client(std::string(p::kListParameters)).key(), timeout, ListParametersRequest{}.serialize(),
+                    attach(std::string(p::kListParameters)));
             const std::int64_t answered_ns = command_clock_ns();
             const zenoh::Reply* answer = nullptr;
             for (const auto& reply : read)
@@ -1725,7 +1657,7 @@ namespace xblick
             std::size_t others = 0;
             bool unanswered = false;
             bool confirmed = false;
-            for (const auto& reply : ask_once(session_, key, timeout, request, to))
+            for (const auto& reply : ask_once(session_, selector, timeout, request, to, attach(service)))
             {
                 if (not reply.is_ok())
                 {
@@ -1801,7 +1733,7 @@ namespace xblick
             return ok.front();
         }
         std::vector<std::vector<std::uint8_t>> ok;
-        for (const auto& reply : ask(session_, key, timeout, request))
+        for (const auto& reply : ask(session_, selector, timeout, request, attach(service)))
         {
             if (not reply.is_ok())
             {
