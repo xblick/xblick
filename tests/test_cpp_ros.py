@@ -1228,8 +1228,19 @@ def test_cpp_camera_routes_gpu_frames_to_a_cuda_reader(tmp_path):
                 assert got["desc"] and got["cpu"] and got["key"] == [] and got["jazzy"] == [], {
                     k: len(v) for k, v in got.items()}
                 payload = got["desc"][-1]
-                assert b"\xff\xff\xff\xff2SOR" in payload and len(payload) < 400  # the marker words and
-                # the header (its frame named after the stream), no pixels (the bytes form, below, has them)
+                # the marker words, the header (its frame named after the stream) and the descriptor, no pixels (the
+                # bytes form, below, has them): the note is exactly the message of its own fields, whose size is a
+                # fixed part (the message of the same fields with empty names) and its names with their padding
+                assert b"\xff\xff\xff\xff2SOR" in payload
+                note = _core.ros_cuda_parse_image(payload)
+                assert note is not None and note["frame_id"] == "gpulink_cpp_color", note
+                fields = [note[k] for k in ("sec", "nanosec", "frame_id", "height", "width", "encoding",
+                                            "is_bigendian", "step")]
+                assert _core.ros_cuda_image_payload(*fields, note["descriptor"]) == payload
+                names = [note["frame_id"], note["encoding"], note["descriptor"]["socket_path"]]
+                fixed = len(_core.ros_cuda_image_payload(*[("" if isinstance(f, str) else f) for f in fields],
+                                                         dict(note["descriptor"], socket_path="")))
+                assert len(payload) <= fixed + sum(len(n) + 3 for n in names), (len(payload), fixed, names)
                 assert len(got["cpu"][-1]) > W * H * 3
                 for t in live_tokens:
                     t.undeclare()
@@ -1391,12 +1402,12 @@ def test_cpp_probe_reads_a_ros_image(ros_env, rosprobe):
 # ------------------------------------------------------------------------------- C++ forms to stock Lyrical readers
 
 @pytest.mark.parametrize("codec, encoding, extra, topic_end, type_name, field, expected", [
-    ("jpeg", "rgb8", (), "image_raw", "sensor_msgs/msg/Image", "header.frame_id", "live_cpp_color"),
+    ("jpeg", "rgb8", (), "image_raw", "sensor_msgs/msg/Image", "header.frame_id", "lyr_cppforms_jpeg"),
     ("jpeg", "rgb8", (), "image_raw/compressed", "sensor_msgs/msg/CompressedImage", "format", "jpeg"),
     ("png", "rgb8", (), "image_raw/compressed", "sensor_msgs/msg/CompressedImage", "format", "png"),
     ("rvl", "16UC1", (), "image_raw/compressedDepth", "sensor_msgs/msg/CompressedImage", "format", "rvl"),
-    ("jpeg", "rgb8", (), "camera_info", "sensor_msgs/msg/CameraInfo", "header.frame_id", "live_cpp_color"),
-    ("jpeg", "rgb8", ("--points",), "cloud", "sensor_msgs/msg/PointCloud2", "header.frame_id", "live_cpp_color")])
+    ("jpeg", "rgb8", (), "camera_info", "sensor_msgs/msg/CameraInfo", "header.frame_id", "lyr_cppforms_jpeg"),
+    ("jpeg", "rgb8", ("--points",), "cloud", "sensor_msgs/msg/PointCloud2", "header.frame_id", "lyr_cppforms_jpeg")])
 def test_stock_lyrical_readers_take_every_form_of_a_cpp_camera(tmp_path_factory, codec, encoding, extra, topic_end,
                                                                 type_name, field, expected):
     """Interop case 12, C++ half (spec 16.4): each form of xblick-cpp-camera reaches a stock Lyrical subscriber
