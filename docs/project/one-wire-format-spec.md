@@ -608,8 +608,13 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
 3. A command sample or request without our object after the 33 bytes, as a stock node or `ros2 topic pub` sends it,
    is refused with one line. **Decided 2026-11-29:** the object of a sample of a command topic is the object of rule
    5.2.2, with `v` 1, and the command object of section 9.10 in it. A sample's rest that has only the command field
-   is no object of a topic (rule 5.3.5), so a command sample with it is refused too. For a command service
-   (`CommandQuery` with `command=True`: torque step, controller manager), the refusal is an error reply.
+   is no object of a topic (rule 5.3.5), so a command sample with it is refused too. For a command service (torque
+   step, controller manager, a node's own command services), the refusal is an error reply. **Decided 2026-11-29:**
+   `CommandQuery` is a command service's by default in both languages: `ros_head` and `command` on, in this order,
+   keyword-only in Python (`CommandQuery(query, zid, what, *, ros_head=True, command=True)`, C++
+   `CommandQuery(query, zid, what, ros_head = true, command = true)`). With `ros_head`, a request without ROS's
+   attachment (also one with none) is refused as invalid in both languages. A server that executes requests without
+   our object must say so with `command=False` (the plain mode); a key of ours says `ros_head=False`.
    **Decided 2026-11-29.** A parameter set of a stock client is refused as ROS's parameter services refuse a set: a
    reply whose results are all unsuccessful with the reason
    `ROS_SETS_OFF`, so that `ros2 param set` shows it; the server writes one line. An option to accept such commands
@@ -625,46 +630,86 @@ request does. The rules below replace rule 9.9.3's object of a command sample.
 
 1. After the 33 bytes comes one JSON object that is both the object of rule 5.2.2 and a command object:
    `{"v":1,"seq":<n>,"publish_ns":<ns>,"source":"","xblick_command":1,"node":"<zid>","deadline_ns":<ns>,
-   "count":<n>,"zid":"<zid>"}`. Its fields:
+   "count":<n>,"start":"<16 hex digits>","zid":"<zid>"}`. Its fields:
    - `node`: the Zenoh id of the reader's session that the command is meant for;
    - `deadline_ns`: the last moment of the command's effect, on that reader's `CLOCK_BOOTTIME`;
-   - `count`: an integer of 1 or more, which counts the commands of one publisher entity (the gid in the 33 bytes),
-     one more per command put;
+   - `count`: an integer of 1 or more, which counts the commands of one publisher entity (the gid in the 33 bytes)
+     since its `start`, one more per command put;
+   - `start`: 64 random bits that the sender draws once when it starts, as exactly 16 lowercase hex digits
+     (`[0-9a-f]{16}`). **Decided 2026-11-29** (N8 of the second review): a sender started again with the same gid
+     (a Zenoh configuration with a fixed `id`, and a token that the reader never saw go) has a new start, so its
+     counts from 1 are taken;
    - `zid`: the Zenoh id of the sending session.
 
    **Choice of the spec:** the field names, types and limits are those of the service command
    ([protocol](../concepts/protocol.md#a-commands-node-and-deadline)): 64 KiB, depth 16, integers within int64,
    `true` and `1.0` no integer. `zid` has the meaning of the reply object's: the session that wrote the object.
-   `count` is the one new field. `seq` holds the count too.
+   `count` and `start` are the new fields. `seq` holds the count too.
 2. One parser reads every command object: `session.parse_command_bytes` and `parse_command_object` in C++. On a
    topic it reads the whole object with the rules of rule 1, also where the bytes `"xblick_command"` are missing.
 3. A reader of a command topic refuses a sample in each of these cases, in this order. Each case has a name, which the
    refusal's reason and the one line per publisher and case carry. Every refused sample is counted (`refused` and
-   `on_refused` in Python, `Subscriber::refused()` and `Subscriber::on_refused` in C++).
+   `on_refused` in Python, `Subscriber::refused()` and `Subscriber::on_refused` in C++, `CommandReader::refused()`).
 
+   - `stopped`: the reader takes no more commands, because its callback or application failed (rule 5);
    - `hash`: from a publisher of another type hash (rule 12.8);
    - `plain`: ROS's 33 bytes only, or a rest that is no object with the integer `v` 1 from its first byte;
    - `no_command`: an object without `xblick_command`, such as `{"v":1}`;
    - `malformed`: a command object that the parser refuses, of another version, or without a non-empty `node` and
-     `zid`, a `deadline_ns` of 0 or more and a `count` of 1 or more;
+     `zid`, a `deadline_ns` of 0 or more, a `count` of 1 or more and a `start` of 16 lowercase hex digits;
    - `not_target`: meant for another session's reader (`node`);
    - `unknown_publisher`: a gid that no publisher token of the topic in ROS's graph names, or an object whose `zid`
      is not that token's session;
    - `expired`: a deadline at or before the reader's clock;
    - `ahead`: a deadline more than the reader's limit ahead, 1 s by default (`max_ahead`,
      `Subscriber::max_ahead_ns`);
-   - `count`: a count that is not above the last count taken from the same publisher gid.
+   - `count`: a count that is not above the last count taken from the same chain, the publisher gid and `start`, or
+     one more than 2^20 above it (`MAX_COUNT_STEP`, `kTopicMaxCountStep`).
 
-   **Choice of the spec:** the reader keeps a publisher's last count from its first command on and forgets it with
-   the publisher's token. A count is taken only when the sample passes every case. The publisher check uses the
-   reader's own liveliness subscriber of the topic's publisher tokens, which runs in Zenoh's thread, so that a token
-   is known when it comes. A publisher declares its token before its first command (rule 4.11).
+   **Choice of the spec:** the reader keeps, per publisher gid, the last count of each chain (gid, `start`) from its
+   first command on; the first count of a chain is taken as it is, since a reader may start long after its sender.
+   It keeps at most four chains per gid (`MAX_STARTS`, `kMaxStarts`), and drops the one taken from least recently.
+   Everything it keeps of a publisher (chains, refusals, the lines said once) goes with the publisher's token. A
+   count is taken only when the sample passes every case, and the token is looked at again under the same lock. The
+   publisher check uses the reader's own liveliness subscriber of the topic's publisher tokens, which runs in Zenoh's
+   thread, so that a token is known when it comes. A publisher declares its token before its first command (rule
+   4.11).
+
+   **Decided 2026-11-29** (N3 of the second review): the bound of 2^20 per sample taken. A sender sends only while
+   it has a fresh clock of its reader, so its count runs ahead of what the reader took only by the samples dropped
+   within 2 s: 2^20 is above any sender's rate times that window (500 kHz). A forged sample with a count far ahead,
+   the review's 2^63-1 among them, is refused, so it cannot block the real sender for good. A forged count within
+   the bound still blocks the real sender until it passes that count; rule 10 says what remains.
+
+   **Decided 2026-11-29** (N8): an old command cannot come back through a new `start`, since its deadline has passed:
+   a deadline lies at most the reader's limit ahead (`ahead`), and a sender's lead is at most 1 s.
+
+   **Rules, not changed** (minor findings of the second review):
+   - The count is used up when the sample passes the cases of this rule and its payload is then refused (rule 4), as
+     the check of the payload comes after. With honest senders this changes nothing.
+   - A rename of the sender's node changes its gid. Commands in flight, and commands sent before the new token
+     arrives, are refused `unknown_publisher`. This fails safe; the sender learns it from the reader's status (rule 6).
+   - The "said once" sets of a reader hold at most 256 entries (`MAX_SAID`, `kMaxSaid`); later publishers and cases
+     are counted without a line, which is said once.
 4. The payload's stamp checks of 0.5 stay as a second check: a stamp that does not advance per publisher, a
    wall-clock stamp more than `max_age` off the reader's clock.
-5. The deadline is checked again right before the effect: Python's `CommandSubscriber` before each callback, a C++
-   program with `ros::command_late(received)` before it acts.
+5. The deadline is checked again right before the effect: Python's `CommandSubscriber` before each callback, C++'s
+   `ros::CommandReader` when the application takes the command (`take()`, `execute()`); a C++ program on a plain
+   `ros::Subscriber` calls `ros::command_late(received)` before it acts. **Decided 2026-11-29** (N4 of the second
+   review): a callback that raises (Python), or an application that throws in `CommandReader::execute` (C++), stops
+   the reader for good, visibly. `check()` raises the error; the commands still waiting and every later one are
+   refused `stopped` and counted; nothing is queued any more; the reader's status values say `commands_stopped` with
+   the error (rule 6). The subscription stays, so the sender stays matched and reads the refusals of its gid. A new
+   reader takes commands again. `CommandReader` holds at most `depth` commands (64 by default); a command that finds
+   the queue full is refused `full`.
 6. A sample of a command topic that passes reaches the callback with its command object (`Sample.command` in
-   Python, `Received::command` in C++).
+   Python, `Received::command` in C++). **Decided 2026-11-29** (N3): the reader's values in its controller's status,
+   besides the clock of rule 7: per publisher gid that it refused, `refused/<gid as 32 lowercase hex digits>` with
+   the value `<count> <last case>` (for the 16 publishers refused last), and `commands_stopped` with the error once
+   it stopped. Python's `ControllerPublisher.status` adds the values of the session's command readers of its command
+   topic (`Ros.command_status`); C++ takes them from `CommandReader::status_values()`. A sender reads the value of
+   its own gid in the status of its reader and says it in one warning line per reader and case, and in its status
+   (`refused_by_reader`: `<count> <case> (reader session <zid>)`).
 7. The sender learns the reader's clock from the controller's status. **Choice of the spec:** a command reader's
    program puts two values into each status on `/<X>/status`, the status topic of the command topic
    `/<X>/command`: `zid`, the reader's session, and `clock_ns`, its `CLOCK_BOOTTIME` when the status is put
@@ -673,21 +718,38 @@ request does. The rules below replace rule 9.9.3's object of a command sample.
    (`CLOCK_FRESH_S`, `kClockFresh`), and makes the deadline with the largest of them: `now + lead + offset`. Each
    offset is at most the true offset, because the status was stamped before it came, so the deadline is early,
    never late, but for the clocks' rate difference over 2 s (1 ms at 0.05 %). The default lead is 0.25 s
-   (`MAX_COMMAND_AGE`).
+   (`MAX_COMMAND_AGE`). A clock of which no status came for 2 s is forgotten.
+
+   **Decided 2026-11-29** (N2 of the second review): a sender takes a clock only from a status whose publisher is
+   announced in ROS's graph on that status topic with the session that the status names: the gid of the sample's
+   33 bytes is named by a publisher token of the status topic, and that token's zid equals the status's `zid`. Any
+   other status (a raw put, `xblick play` of a recorded status, a publisher of another session that names a zid
+   not its own) is ignored, counted (`ignored_statuses`) and said in one line per publisher. **Rule, not changed:**
+   the status must therefore come from the command reader's own session. A bridge that publishes the status from
+   another process gives a clock of its own session, and every command is refused `not_target`; this fails safe.
 8. A sender does not send, counts the command in `unsent` and writes one warning line at most every 5 s
    (`UNSENT_LINE_S`, `kUnsentLine`) with the number of commands not sent, when no reader is matched (Zenoh's matching
-   status), when no reader's clock came within 2 s, or when the clocks of more than one reader came and the sender
-   names none (`node`, `target`). `send()` and `put()` do not fail for these. **Choice of the spec:** with two
+   status), when no reader's clock came within 2 s, when the clocks of more than one reader came and the sender
+   names none (`node`, `target`), when the deadline is out of range (below 0 or above int64), or when the put found
+   no subscriber in that instant. `send()` and `put()` do not raise for these. **Decided 2026-11-29** (N2): they say
+   it: Python's `CommandPublisher.send()` returns None in place of the stamp, `CommandSender.put()` and C++'s
+   `CommandSender::put()` return false, and the sender's status names the reason of the last unsent command
+   (`last_unsent`). `sent` counts only the commands that went to a subscriber. **Choice of the spec:** with two
    readers' clocks and no named one, nothing is sent, the safer of the two choices. TODO(David): confirm, or pick a
    rule by which the sender chooses one reader.
 9. Delivery stays as in 0.5: the newest value, dropped when the network is full (keep last 1, congestion control
    drop). One warning line names the readers' nodes when more than one reader announces a subscription to the
    command topic (their tokens), once per set of readers. The sender's status (`CommandPublisher.status()`,
-   `CommandSender`) gives `matched`, the readers, `sent`, `unsent` and the last reason.
-10. The object gives no authentication. Any program on the network can read a sender's samples, copy its gid and
-    session id, and put commands that a reader takes, with a count above the sender's. Such a count also makes the
-    real sender's later commands fail the `count` case until it passes that count. The object stops what is stale,
-    repeated, meant for another reader, or not announced in ROS's graph.
+   `CommandSender`) gives `matched`, the readers, `sent`, `unsent`, the last reason, its `start`,
+   `ignored_statuses` and `refused_by_reader`. Two threads may send at once: the count and the put of one command go
+   together under one lock, so the counts go out in order.
+10. The object gives no authentication. Any program on the network can read a sender's samples, copy its gid,
+    session id and start, and put commands that a reader takes, with a count above the sender's, at most 2^20 above
+    it. Such a count also makes the real sender's later commands fail the `count` case until it passes that count;
+    the reader's status says so and the sender sees it (`refused_by_reader`). A forged sample with another start is
+    taken as a chain of its own and blocks nobody. A forged status can likewise give a second clock, which stops the
+    sender while it names no reader, or a fake one, which makes deadlines up to the reader's limit later. The object
+    stops what is stale, repeated, meant for another reader, or not announced in ROS's graph.
 11. `/<robot>/command/joints` and `/<robot>/command/tf` have no status topic and no sender of ours: a simulation
     publishes on them what it told its own controller, without a command object. A reader of ours refuses those
     samples (`no_command`); a recorder reads them with plain Zenoh subscribers and records them. TODO(David): do
@@ -768,7 +830,8 @@ The rings keep their names of 0.5 (`random_name` in `cpp/src/ring.cpp`). A host 
    command intake. A command topic has a part `command` (`ros.commanding`): `/<ctl>/command`,
    `/<robot>/command/joints` and `/<robot>/command/tf` (section 9.9). **Decided 2026-11-29.** The refusals of the
    command object (section 9.10) are counted per publisher in the same way, and a refused publisher never stops
-   the reader.
+   the reader. The refusals of a publisher of another hash are case `hash` in the reader's status values (rule
+   9.10.6). Only a failed callback or application stops a reader's command intake (rule 9.10.5).
 9. Services and clients use the exact key. A different hash reaches nothing. This holds for every service,
    among them the commands `set_parameters`, `set_parameters_atomically`, `torque_step`, `switch_controller`,
    `unload_controller` and `create_controller`.
