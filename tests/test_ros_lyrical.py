@@ -412,7 +412,8 @@ from type_description_interfaces.msg import FieldType
 from visualization_msgs.msg import MarkerArray
 from example_interfaces.msg import WString
 TYPES = {"/lyrhash/pose_cov": PoseWithCovarianceStamped, "/lyrhash/grid": OccupancyGrid,
-         "/lyrhash/entities": NodeEntitiesInfo, "/lyrhash/solid": SolidPrimitive, "/lyrhash/trajectory": JointTrajectory,
+         "/lyrhash/entities": NodeEntitiesInfo, "/lyrhash/solid": SolidPrimitive,
+         "/lyrhash/trajectory": JointTrajectory,
          "/lyrhash/field_type": FieldType, "/lyrhash/markers": MarkerArray, "/lyrhash/wstring": WString}
 rclpy.init()
 node = rclpy.create_node("lyrhash")
