@@ -92,52 +92,45 @@ ROS's tools show both nodes and reach only one of them. Give each program a name
 
 ### What ROS 2 receives
 
-The fixed transforms on `/tf_static` are the
-exception to the rule that a publisher sends only to a ROS subscriber. A publisher puts them into its cache whether or
-not a subscriber is there. Our rings and compressed forms
-keep working between our programs.
+ROS 2 receives every topic of ours as it is, because every topic is on ROS's keys. The fixed transforms on
+`/tf_static` stay in their publisher's cache for readers that start later.
 
-| Our key | ROS topic | ROS type |
-| --- | --- | --- |
-| `<stream>/image_raw` | `/<stream>/image_raw` | `sensor_msgs/msg/Image` |
-| `<stream>/camera_info` | `/<stream>/camera_info`, one per frame with the image's header | `sensor_msgs/msg/CameraInfo` |
-| `<stream>/image_raw/compressed` with JPEG or PNG | `/<stream>/image_raw/compressed` | `sensor_msgs/msg/CompressedImage` |
-| `<stream>/cloud` and its compressed and ring forms | `/<stream>/cloud`, always the plain cloud | `sensor_msgs/msg/PointCloud2` |
-| `<camera>/<node>/<name>` | `/<camera>/<node>/<name>` | `vision_msgs/msg/Detection2DArray`, `Detection3DArray`, `Classification` |
-| `<camera>/diagnostics` | `/<camera>/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` |
-| `<camera>/tf`, `<robot>/tf`, `<world>/tf` | `/tf` | `tf2_msgs/msg/TFMessage` |
-| `<camera>/tf_static` | `/tf_static`, transient local | `tf2_msgs/msg/TFMessage` |
-| a robot's `joint_states`, `odom`, `wrench/<sensor>`, a world's `clock`, a controller's `record` and `status` | `/<key>` | their ROS types |
-| the clock key of `--ros-clock` | `/clock` | `rosgraph_msgs/msg/Clock` |
-| a node's parameter events | `/parameter_events` | `rcl_interfaces/msg/ParameterEvent` |
+| Topic | ROS type |
+| --- | --- |
+| `/<stream>/image_raw` | `sensor_msgs/msg/Image` |
+| `/<stream>/camera_info`, one per frame with the image's header | `sensor_msgs/msg/CameraInfo` |
+| `/<stream>/image_raw/compressed`, JPEG or PNG | `sensor_msgs/msg/CompressedImage` |
+| `/<stream>/image_raw/compressedDepth`, RVL | `sensor_msgs/msg/CompressedImage` (image_transport's `compressedDepth`) |
+| `/<stream>/cloud` | `sensor_msgs/msg/PointCloud2` |
+| `/<stream>/cloud/compressed`, `/<stream>/cloud/rays` | `xblick_msgs`, readable for a ROS node once a package `xblick_msgs` exists |
+| `/<camera>/<node>/<name>` | `vision_msgs/msg/Detection2DArray`, `Detection3DArray`, `Classification` |
+| `/diagnostics`, the camera or controller in `hardware_id` | `diagnostic_msgs/msg/DiagnosticArray` |
+| `/tf`, `/tf_static` (transient local) | `tf2_msgs/msg/TFMessage` |
+| a robot's `joint_states`, `odom`, `wrench/<sensor>`, a world's `clock`, a controller's `record` and `status` | their ROS types |
+| the commands of a robot and of a controller | their ROS types: see [Commands](#commands) |
+| `/clock` with `--ros-clock` | `rosgraph_msgs/msg/Clock` |
+| a node's parameter events | `/parameter_events`, `rcl_interfaces/msg/ParameterEvent` |
 
-Some keys have no ROS type, and ROS does not get them. These are the ring descriptors, the RVL depth form, the
-ray-table clouds and JSON keys. Each such key gives one warning line at the start.
-
-A key that tells a robot what to do never goes to ROS, whatever its type. Every key with a part `command` counts as
-such a key: a controller's `<robot>/controller/<instance>/command`, and a simulated robot's `<robot>/command/joints`
-and `<robot>/command/tf`. This holds for the live publishers and for `xblick play`. Each such key gives one warning
-line.
+The ring notes travel on addresses that stock readers never listen on. JSON keys, such as the info records, stay on
+our own keys.
 
 ### What a program reads from ROS 2
 
-A reader needs a session in ROS 2 to read a ROS topic, which every session is by default. It reads one in three
-cases: you name a ROS topic, you ask for the transport `ros`, or the transport `auto` finds only a ROS publisher.
+Every reader reads ROS's keys. A stock ROS publisher of a topic is read as one of ours, without our fields.
 
 | Reader | ROS topic |
 | --- | --- |
 | `ImageSubscriber(session, "/T")`, `xblick hz /T`, `xblick snapshot /T` | an image topic `/T` of any name, such as `/image_raw` or `/resize/image`, with `camera_info=True` also its camera_info. See [Read a ROS camera](#read-a-ros-camera). |
 | `PointCloudSubscriber(session, "/T")` | a point cloud topic `/T` of any name |
-| `ImageSubscriber(..., transport="ros")`, `xblick hz --transport ros`, `xblick snapshot --transport ros` | `/<stream>/image_raw`, with `camera_info=True` also `/<stream>/camera_info` |
-| `ImageSubscriber(..., transport="auto")` and every node and command that reads with `auto` | `/<stream>/image_raw` when only a ROS node publishes the stream. See [Streams that only ROS publishes](#streams-that-only-ros-publishes). |
-| `PointCloudSubscriber(..., transport="ros")`, and with `auto` as above | `/<stream>/cloud` |
+| `ImageSubscriber(..., transport="raw")`, `xblick hz --transport raw` | `/<stream>/image_raw`, with `camera_info=True` also `/<stream>/camera_info` |
+| `ImageSubscriber(..., transport="auto")` and every node and command that reads with `auto` | `/<stream>/image_raw` when only a stock node publishes the stream. See [Streams that only ROS publishes](#streams-that-only-ros-publishes). |
 | C++: `ImageSubscriber` and `PointCloudSubscriber` with the same base, transport and camera_info, `xblick-cpp-probe --base /T` | as in Python, by the rows above. `SubscriberOptions::camera_info_topic` names another camera_info topic. |
-| C++: `StaticTransformSubscriber(..., ros = true)`, `xblick-cpp-probe --tf-static --via-ros` | `/tf_static`, also of publishers that started before it |
 | `DetectionSubscriber(..., ros_type=Detection3DArray)` | `/<key>` of that type |
-| `TransformBuffer(..., ros=True)`, `TransformSubscriber(..., ros=True)`, `StaticTransformSubscriber(..., ros=True)` | `/tf` and `/tf_static` |
-| `ParameterClient(..., ros=True)`, `xblick param --via-ros` | the parameter services of a ROS node |
+| `TransformBuffer`, `TransformSubscriber`, `StaticTransformSubscriber` | `/tf` and `/tf_static`, every transform, as a tf buffer keeps them |
+| `ParameterClient(session, "talker")`, `xblick param --node talker` | the parameter services of the ROS node `/talker` |
 
-A ROS sample carries no attachment of ours. Its frames therefore have no `seq`, `source` or publish time.
+A stock ROS sample carries no object of ours after the 33 bytes. Its frames therefore have no `seq`, `source` or
+publish time.
 
 ### Read a ROS camera
 
@@ -158,17 +151,14 @@ has `/camera_info`, and `/resize/image` has `/resize/camera_info`. Name another 
 `<image topic>/compressed`, and so do the frames of its `compressedDepth` plugin, `<image topic>/compressedDepth`.
 
 In C++, `ImageSubscriber(session, "/resize/image", {.camera_info = true})` reads the same topics.
-`SubscriberOptions::camera_info_topic` names another camera_info topic. The compressed topic's transport is
-`Transport::RosCompressed`, the compressedDepth topic's `Transport::RosCompressedDepth`.
+`SubscriberOptions::camera_info_topic` names another camera_info topic.
 
 | `transport` | Image topic `/T` |
 | --- | --- |
 | `auto` | `/T`. Else `/T/compressed`, else `/T/compressedDepth`: the first that the publishers offer. |
-| `ros` or `raw` | `/T` |
+| `raw` | `/T` |
 | `compressed` | `/T/compressed` |
-
-The `transport` of a subscriber that reads `/T/compressedDepth` says `ros_compressed_depth`. No transport asks for it
-by name: `auto` takes it when it is the only form.
+| `compressed_depth` | `/T/compressedDepth` |
 
 A compressedDepth frame has the format `<encoding>; compressedDepth png` or `<encoding>; compressedDepth rvl`.
 `<encoding>; compressedDepth` alone, as older versions of the plugin write it, is PNG. Its data is ROS's 12-byte
@@ -190,13 +180,13 @@ In C++, `latest()` throws these errors, `ProtocolError` and `std::invalid_argume
 ### Streams that only ROS publishes
 
 A subscriber with the transport `auto` waits for a publisher of its stream. When no program of ours answers, a ROS
-node that publishes the stream's ROS topic counts as well. The subscriber then reads `/<stream>/image_raw`, else
+node that publishes the stream's topics counts as well. The subscriber then reads `/<stream>/image_raw`, else
 `/<stream>/image_raw/compressed`, else `/<stream>/image_raw/compressedDepth`, with `camera_info` beside it. A cloud's
-topic is `/<stream>/cloud`. Its `transport` then says `ros`, `ros_compressed` or `ros_compressed_depth`. A publisher of
-ours has priority: once one answers, the subscriber moves to it.
+topic is `/<stream>/cloud`. Its `transport` then says `raw`, `compressed` or `compressed_depth`. A publisher of ours
+has priority: once one answers, the subscriber moves to it and takes its ring on the same PC.
 
-The ROS copies that our programs publish never count. A ROS publisher belongs to a program of ours when its session
-declares a program ([protocol](../concepts/protocol.md)). So a camera of ours is read in its own forms, as before.
+A publisher belongs to a program of ours when its session declares a program ([protocol](../concepts/protocol.md)).
+Such a publisher answers its stream's info record, so its stream is read in the form that `auto` selects.
 Each session's ROS graph learns which sessions declare a program from their declaration tokens, which it follows as
 it follows ROS's publisher tokens. A program declares itself before it takes part in ROS, so its declaration arrives
 first, also under heavy load.
@@ -205,7 +195,7 @@ first, also under heavy load.
 `/lab/cam/color/image_raw` when only a ROS node publishes it. `RGBDInputs` pairs a ROS camera's `/<camera>/color/image_raw` and
 `/<camera>/depth/image_raw` ([pairing](../guides/pairing-streams.md)). `xblick list` shows the ROS topics of the types
 Image, CompressedImage, PointCloud2 and CameraInfo after our streams, with `ros` in the transports column and the
-publishing nodes. It leaves out the ROS copies of our streams.
+publishing nodes. It leaves out the publishers of our programs, which it lists as streams.
 
 ### Show and record a ROS camera
 
@@ -284,7 +274,7 @@ A program checks its transforms in two ways and writes one error line per frame:
 The transforms still go out, so tf2 shows the clash too. A clash on `/tf` between two programs is not checked.
 
 A camera publishes its fixed transforms once. On ROS's `/tf_static` they stay in the cache of its publisher, so a ROS
-subscriber that starts later gets them. Our reader with `ros=True` gets the transforms of ROS publishers that started
+subscriber that starts later gets them. Our reader gets the transforms of ROS publishers that started
 before it in the same way.
 
 ## The clock
@@ -303,7 +293,7 @@ parameter services of ROS 2. `ros2 param
 list`, `get` and `describe` work on it. Its ROS services refuse every set with a reason, unless the node was started
 with `--ros-params-writable`.
 
-A set is a command. Our own callers send it on our keys with the node and the deadline in the attachment, and the
+A set is a command. Our own callers send it with node and deadline after ROS's 33 bytes, and the
 node checks both ([protocol](../concepts/protocol.md#a-commands-node-and-deadline)). Our callers also count the nodes
 of the name first and send nothing when more than one answers. A ROS client does none of this. With
 `--ros-params-writable` a ROS client's set is therefore unchecked and uncounted:
@@ -318,7 +308,7 @@ calls per ROS service, so a ROS client that floods it does not starve our own ca
 at once, [C++ and ROS 2](#c-and-ros-2)). While sets through ROS are off, a ROS client's describe shows every parameter
 read-only, so that a ROS tool offers no field that every set refuses.
 
-`ParameterClient(..., ros=True)` and `xblick param --via-ros --node <ROS node>` read and set the parameters of
+`ParameterClient(session, <ROS node>)` and `xblick param --node <ROS node>` read and set the parameters of
 any ROS node. A set goes out only after exactly one node answered a list_parameters read. This check is best effort.
 The set then goes out once and carries no deadline.
 
@@ -384,8 +374,8 @@ no `--no-daemon` option and works without it. `ros2 node list`, `ros2 topic list
 
    ```bash
    ros2 run demo_nodes_cpp parameter_blackboard
-   xblick param --via-ros --node parameter_blackboard
-   xblick param --via-ros --node parameter_blackboard --set use_sim_time:=true
+   xblick param --node parameter_blackboard
+   xblick param --node parameter_blackboard --set use_sim_time:=true
    ```
 
 6. Read a ROS camera from Durchblick:

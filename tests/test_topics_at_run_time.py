@@ -78,7 +78,7 @@ def test_another_type_hash_warns_strict_stops(caplog):
     with open_session(listen=[f"tcp/127.0.0.1:{port}"], program="hash-a") as a, \
             open_session(connect=[f"tcp/127.0.0.1:{port}"], program="hash-b") as b:
         got, strict_got = [], []
-        lax = b.ros.node.subscriber("/hash/state", JS.TYPE, lambda p, s: got.append(s))
+        b.ros.node.subscriber("/hash/state", JS.TYPE, lambda p, s: got.append(s))
         strict = b.ros.node.subscriber("/hash/state", JS.TYPE, lambda p, s: strict_got.append(s), strict_hash=True)
         time.sleep(1.0)
         _put_raw(a, "/hash/state", JS.TYPE, payload, other)
