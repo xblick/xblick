@@ -41,22 +41,21 @@ accepts these options. [Durchblick and ROS 2](../integrations/ros2.md) explains 
 
 | Option | Meaning |
 | --- | --- |
-| `--no-ros` | Take no part in ROS 2. The program is no ROS node and sends nothing on ROS's keys. |
-| `--ros` | Accepted and does nothing. ROS 2 is on by default. |
 | `--ros-domain ID` | The ROS domain id. The default is `ROS_DOMAIN_ID`, else 0. |
 | `--ros-node NAME` | The program's ROS node, as `NAME` or `/namespace/NAME`. The default is the name of the program's parameters, such as `/test/camera/yolox`. A program without parameters takes its own name in the namespace of its `--camera`, such as `/test/camera/xblick_test_camera`. Every character other than a letter, digit or `_` is written as `_`. |
 | `--ros-params-writable` | ROS clients may set the program's parameters. Without it the ROS parameter services answer reads only and refuse sets. A ROS set is unchecked and uncounted: two nodes of one name both execute it, and the ROS client shows one success. |
-| `--ros-clock KEY` | The program's clock key `KEY` (`rosgraph_msgs/Clock`, such as `sim/clock`) goes to ROS's global `/clock` instead of `/KEY`. ROS nodes with `use_sim_time` read it. The default is no key. A program that has made no publisher of `KEY` after 1 s prints one warning line and goes on. |
+| `--ros-clock KEY` | The program's clock topic `/KEY` (`rosgraph_msgs/Clock`, such as `sim/clock`) also goes to ROS's global `/clock`, for ROS nodes with `use_sim_time`. |
+| `--strict-hash` | Every reader of the program stops at a sample of another type hash. Without it a reader says it in one line and decodes the samples. |
 
 | Variable | Meaning |
 | --- | --- |
-| `XBLICK_ROS` | `0`: no part in ROS 2, as `--no-ros`. `1` or unset: a part. Any other value ends the program with one line. |
+| `XBLICK_ROS` | removed. A program that finds it set ends with one line. |
 | `XBLICK_ROS_CUDA` | `0`: ROS readers that accept CUDA buffers get the bytes of GPU frames, and our subscribers with a device take the bytes of ROS publishers. `1` or unset: CUDA buffers both ways ([GPU frames for ROS readers](../integrations/ros2.md#gpu-frames-for-ros-readers), [GPU frames from ROS publishers](../integrations/ros2.md#gpu-frames-from-ros-publishers)). A publisher with `cuda_device` and a subscriber with a device refuse any other value with an error. |
 | `XBLICK_ROS_CUDA_SOCKETS` | The directory of the sockets that hand GPU blocks to ROS readers. The default is `/tmp`. |
 | `XBLICK_ROS_CUDA_SHM` | The ROS nodes' `/dev/shm` as our program sees it: the backend's registry and the blocks' records. The default is `/dev/shm`. |
 
-`--ros-domain`, `--ros-node`, `--ros-params-writable` and `--ros-clock` end the program with one line while ROS 2 is
-off. A node also declares these options as read-only parameters. A program prints one line at the start with its ROS
+`--no-ros` and `--ros` are removed and end the program with one line. A node also declares these options as
+read-only parameters. A program prints one line at the start with its ROS
 node and domain. It prints a second line when it takes the name of its parameters.
 
 A client whose `--connect` endpoints do not answer ends with one line and exit code 1. The line names the endpoints
@@ -236,7 +235,6 @@ Reads and changes the parameters of a node. See [parameters](parameters.md).
 | `--atomically` | with `--set`: change all or none |
 | `--dump FILE` | write the parameters as a ROS params file |
 | `--timeout S` | how long to wait for the node |
-| `--via-ros` | the parameters of the ROS node `/<--node>` through ROS 2's keys, such as `--node talker`. A set carries no node and no deadline, because ROS has neither. Refused with `--nodes`, which lists our nodes only. |
 
 ## Record and play
 

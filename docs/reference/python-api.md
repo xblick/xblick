@@ -18,20 +18,20 @@ A script takes the connection options from its command line:
 
 ```python
 from xblick import session as db_session
-db_session.add_arguments(parser)                    # --connect, --listen, --zenoh-mode, --config, --ros, ...
+db_session.add_arguments(parser)                    # --connect, --listen, --zenoh-mode, --config, --ros-domain, ...
 session = db_session.open_from_args(args)
 ```
 
 [Sessions and routers](../concepts/sessions.md) explains the options.
 
-A session takes part in ROS 2 by default and then has `session.ros`. Its publishers also send on ROS's keys, and
-readers take ROS topics where you ask for them. `open_session(ros_options=False)`, `--no-ros` and `XBLICK_ROS=0` turn
-it off. [Durchblick and ROS 2](../integrations/ros2.md) lists both.
+Every session is a ROS 2 node and has `session.ros`. Its publishers and readers use ROS's keys, the only wire
+format ([Durchblick and ROS 2](../integrations/ros2.md)). `ros_options` takes a `RosOptions` or None.
 
 ```python
 session = db_session.open_session(ros_options=db_session.RosOptions(domain=0, node="my_program"))
-images = db.ImageSubscriber(session, "ros/camera", transport="ros")    # /ros/camera/image_raw of a ROS node
-client = ParameterClient(session, "talker", ros=True)                  # the ROS node /talker's parameters
+images = db.ImageSubscriber(session, "/ros/camera/image", transport="auto")  # a ROS topic of any name
+client = ParameterClient(session, "talker")                                 # the ROS node /talker's parameters
+reader = db.ImageSubscriber(session, "test/camera/color", strict_hash=True)  # stops at another type hash
 ```
 
 Each session declares its program on the network: its name, version, host, command line, process id and start time
@@ -90,11 +90,11 @@ frame = images.latest(timeout=1.0)
 
 `latest()` returns the newest frame, or `None` after the timeout.
 
-With `transport="auto"` the subscriber waits for a publisher of its stream. In a session in ROS 2, a ROS node that
-publishes the stream's ROS form also counts: `/<stream>/image_raw`, else `/<stream>/image_raw/compressed`, else
+With `transport="auto"` the subscriber waits for a publisher of its stream. A stock ROS node that publishes the
+stream's topics also counts: `/<stream>/image_raw`, else `/<stream>/image_raw/compressed`, else
 `/<stream>/image_raw/compressedDepth`, and a point cloud's `/<stream>/cloud`. The subscriber then reads that topic,
-and `transport` is `"ros"`, `"ros_compressed"` or `"ros_compressed_depth"`. A publisher of ours has priority, and the subscriber moves to it when it appears. The ROS copies
-that our own programs publish are never read in place of a stream's own forms. After 5 s without a publisher the
+and `transport` is `"raw"`, `"compressed"` or `"compressed_depth"`. A publisher of ours has priority, and the
+subscriber moves to it when it appears. After 5 s without a publisher the
 subscriber logs a single line: the camera may not have started yet, or the name may be wrong. When nobody publishes the stream but the name
 before its last part answers as a stream, `latest()` raises `camera.StreamGivenAsCamera`. This happens to a node that
 was given a stream as its camera, such as `--camera cam/video2/color`. The exception is a `SystemExit` with one line
@@ -110,9 +110,10 @@ that names the camera, so the program ends with exit code 1. The subscriber neve
 
 | Argument of `ImageSubscriber` | Default | Meaning |
 | --- | --- | --- |
-| `transport` | `"compressed"` | `auto`, `compressed`, `raw`, `shm`, `cuda` or `ros`. Use `auto`. |
+| `transport` | `"compressed"` | `auto`, `compressed`, `compressed_depth`, `raw`, `shm` or `cuda`. Use `auto`. |
 | `local` | `"auto"` | with `auto` on the publisher's host: `auto`, `shm` or `cuda` |
-| `remote` | `"compressed"` | with `auto` on another host: `compressed` or `raw` |
+| `remote` | `"compressed"` | with `auto` on another host: `compressed` (compressedDepth for an RVL stream) or `raw` |
+| `strict_hash` | `None` | `True`: stop at a sample of another type hash. `None`: the session's `--strict-hash`. |
 | `device` | `None` | your GPU: an ordinal, `"cuda:N"` or a torch device. Without it the subscriber works on the CPU. |
 | `copy` | `True` | `False` returns views into the ring |
 | `camera_info` | `False` | `True` also receives the calibration. A ROS topic such as `"/cam/calibration"` names the calibration topic of a ROS camera. |

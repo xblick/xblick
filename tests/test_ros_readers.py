@@ -13,7 +13,10 @@ import numpy as np
 import pytest
 
 from xblick import ros, session
-from xblick.camera import ROS, ROS_COMPRESSED, ROS_COMPRESSED_DEPTH, ImageSubscriber
+from xblick.camera import ImageSubscriber
+
+# 0.5's ROS forms are the byte forms of 0.6 (spec 15)
+ROS, ROS_COMPRESSED, ROS_COMPRESSED_DEPTH = "raw", "compressed", "compressed_depth"
 from xblick.codecs import compress
 from xblick.encodings import numpy_to_image
 from xblick.msg import (

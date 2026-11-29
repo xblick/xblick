@@ -11,7 +11,7 @@ of ROS 2, in little-endian byte order with the 4-byte encapsulation header. The 
 ROS 2 writes.
 
 Two other kinds of payload exist. The message types that Durchblick defines, such as the descriptors of the rings,
-are CDR as well ([below](#one-definition-with-versions)). Records and events are JSON. These are the info record of
+are CDR as well ([below](#one-definition-with-hashes)). Records and events are JSON. These are the info record of
 a stream, the program record, the events of a simulation, the send counts of a blocking publisher and the status of
 the recorder.
 
@@ -25,32 +25,28 @@ the C++ messages with the Python bytes.
 ## The attachment
 
 A ROS 2 header has a stamp and a frame id. Durchblick needs three more fields per sample: a sequence number, the publish
-time and the source. These fields travel beside the payload in Zenoh's
-[*attachment*](https://docs.rs/zenoh/1.10.1/zenoh/sample/struct.Sample.html), as a small JSON object:
+time and the source. These fields travel in Zenoh's
+[*attachment*](https://docs.rs/zenoh/1.10.1/zenoh/sample/struct.Sample.html), after the 33 bytes that ROS's
+`rmw_zenoh` puts there ([below](#ros-2-on-rmw_zenoh)), as a small JSON object:
 
 ```json
 {"v": 1, "seq": 4711, "publish_ns": 1794300000000000000, "source": "robot", "publish_called_ns": 1794299999990000000}
 ```
 
-A reader takes the fields that it knows and ignores the others. [Timestamps](timestamps.md) explains each field.
+A reader takes the fields that it knows and ignores the others. A stock ROS reader reads the 33 bytes only.
+[Timestamps](timestamps.md) explains each field.
 
-## One definition, with versions
+## One definition, with hashes
 
-`cpp/include/xblick/protocol.hpp` defines the whole protocol: the topic names, the message types and their
-versions. The Python package reads these values from the C++ core, so both languages always agree.
+`cpp/include/xblick/protocol.hpp` defines the topic names and the message types. The Python package reads these
+values from the C++ core, so both languages always agree.
 
-Every CDR sample names its schema in its Zenoh
-[encoding](https://docs.rs/zenoh/1.10.1/zenoh/bytes/struct.Encoding.html):
-
-```
-application/cdr;sensor_msgs/msg/Image                 a ROS 2 type
-application/cdr;xblick_msgs/msg/ShmImage@1            a Durchblick type, version 1
-```
-
-The types that Durchblick defines are mainly the descriptors for the rings. The others carry compressed point
-clouds, their rays and the services of the controller link. Their version changes whenever their layout changes. A
-subscriber that receives another version raises `ProtocolError` and names both versions. It does not try to read
-the sample. The rings and their handshake carry versions in the same way.
+Every sample's key names its type and the type's hash (RIHS01, as ROS computes it). The types that Durchblick
+defines are in the package `xblick_msgs`: the notes of the rings, compressed point clouds, their rays and the services
+of the controller link. Their hash comes from their definition, so it changes whenever their layout changes. A
+reader that receives another hash says it in one warning line and decodes the sample. A sample that does not decode
+then stops the reader with `ProtocolError`, which names both hashes. With `strict_hash` the first sample of another
+hash stops the reader. The rings and their handshake carry versions of their own.
 
 For you this means: all publishers and subscribers of one setup speak the same protocol. The
 [changelog](../../CHANGELOG.md) states which versions do.
@@ -63,8 +59,8 @@ in `open_session` and `open_from_args`, and a node needs no code of its own for 
 
 | Key | Kind | Content |
 | --- | --- | --- |
-| `xblick/sessions/<zid>/program` | liveliness token | alive while the session is open |
-| `xblick/sessions/<zid>/program` | queryable | the program record, JSON, answered at once |
+| `xblick/<domain>/sessions/<zid>/program` | liveliness token | alive while the session is open |
+| `xblick/<domain>/sessions/<zid>/program` | queryable | the program record, JSON, answered at once |
 
 `<zid>` is the Zenoh id of the session. The token appears and disappears with the session. A process that is killed
 loses its token when its links close, which the kernel does at once for a local process. The record looks like this:
@@ -143,43 +139,40 @@ the same id count as one node. A program older than 0.5.13 sends none of these a
 
 ## ROS 2 on rmw_zenoh
 
-A program in ROS 2 (the default) also sends on the keys of `rmw_zenoh_cpp`: 0.2.13 is the RMW of ROS 2 Jazzy, and 0.10.6 or
-newer are those of ROS 2 Lyrical. The payload stays
-the same CDR bytes. Only the key, the attachment and the announcements differ. `src/xblick/ros.py` implements them,
-and [Durchblick and ROS 2](../integrations/ros2.md) explains what takes part.
+Every program is a ROS 2 node, and the format of `rmw_zenoh_cpp` 0.10.6 or newer (ROS 2 Lyrical) is the only wire
+format. `src/xblick/ros.py` implements it, [the wire specification](../project/one-wire-format-spec.md) fixes every
+byte, and [Durchblick and ROS 2](../integrations/ros2.md) explains what our programs add.
 
 | Part | Format |
 | --- | --- |
-| data key of a topic | `<domain>/<topic without the leading />/<pkg>::msg::dds_::<Name>_/RIHS01_<type hash>` |
-| data key of a service | the same with the service's name, `<pkg>::srv::dds_::<Name>_` and the service type's hash |
-| attachment | 33 bytes: the sequence number (int64), the source time in ns (int64), the length byte 16, the gid (16 bytes) |
+| key of a topic | `<domain>/<topic without the leading />/<pkg>::msg::dds_::<Name>_/RIHS01_<type hash>` |
+| key of a service | the same with the service's name, `<pkg>::srv::dds_::<Name>_` and the service type's hash |
+| attachment | 33 bytes: the sequence number (int64), the source time in ns (int64), the length byte 16, the gid (16 bytes); then our JSON object on our samples |
 | node token | `@ros2_lv/<domain>/<zid>/<node id>/<node id>/NN/<enclave>/<namespace>/<node>` |
-| entity token | `@ros2_lv/<domain>/<zid>/<node id>/<entity id>/<MP\|MS\|SS\|SC>/<enclave>/<namespace>/<node>/<topic>/<type>/RIHS01_<hash>/<qos>`, in Lyrical optionally followed by `/backends:<name>:<meta>;...` |
+| entity token | `@ros2_lv/<domain>/<zid>/<node id>/<entity id>/<MP\|MS\|SS\|SC>/<enclave>/<namespace>/<node>/<topic>/<type>/RIHS01_<hash>/<qos>`, for a buffer type followed by `/backends:<name>:<meta>;...` |
 | QoS in a token | `<reliability>:<durability>:<history>,<depth>:<deadline>:<lifespan>:<liveliness>`, each part empty where it is `rmw_zenoh`'s default |
+| our own keys | JSON records and statuses below `xblick/<domain>/` |
 
-Inside a token every `/` of a name is written as `%`. A ROS subscriber drops a sample without the attachment. A
-service reply carries the request's sequence number and client gid with the reply's own time.
+Inside a token every `/` of a name is written as `%`. A ROS reader drops a sample without the attachment. A service
+reply carries the request's sequence number and client gid with the reply's own time.
 
-Four rules of `rmw_zenoh` decide how a program takes part:
+These rules decide how the parts work together:
 
 - A transient-local publisher, such as one on `/tf_static`, is zenoh-ext's advanced publisher with a cache of `depth`
-  samples. A subscriber that starts later asks it for them.
-- A ROS service is a queryable declared complete. A ROS client queries with the target `ALL_COMPLETE`, which reaches
+  samples. A reader that starts later asks it for them.
+- A ROS service is a queryable declared complete. A client queries with the target `ALL_COMPLETE`, which reaches
   only complete queryables. Our own queryables are never complete, and our keys never match ROS's keys.
-- A type hash (RIHS01) is the SHA-256 of the type's description in a fixed JSON form. Durchblick computes it as
-  ROS does. `tests/test_ros.py` compares the result with every type of a ROS 2 Jazzy installation.
-- In Lyrical, a message type with a `uint8[]` field, its own or one of a type it uses, is a buffer type. Image,
-  CompressedImage and PointCloud2 are the buffer types among ours. A Lyrical publisher of a buffer type sends to a
-  volatile subscription on `<key>/_buf_cpu` when its token ends in `backends:cpu:`. It sends to any other
-  subscription on `<key>/_buf/<the subscription's gid>`. It uses the key itself only while it has not yet seen
-  every subscription, and it sends each message on one of these ways only. Our volatile subscriptions of buffer
-  types therefore end their token in `backends:cpu:` and also read `<key>/_buf_cpu`. The bytes and the attachment
-  there are the same as on the key. Jazzy reads such a token and ignores the last part. An image subscription of ours
-  that works on a GPU ends its token in `backends:cuda:` instead and reads `<key>/_buf/<its gid>`, where a CUDA
-  buffer's descriptor or the bytes arrive ([GPU frames from ROS publishers](../integrations/ros2.md#gpu-frames-from-ros-publishers)).
+- A message type with a `uint8[]` field, its own or one of a type it uses, is a buffer type. Image, CompressedImage,
+  PointCloud2 and our compressed clouds and rays are buffer types. Our publisher of a buffer type puts the bytes on
+  `<key>/_buf_cpu` and its ring notes on `<key>/_buf_xblick_shm` and `<key>/_buf_xblick_cuda`, never on the key
+  itself. Its token ends in `backends:cpu:;xblick:<PC id>`. Our readers of a buffer type end their token in exactly
+  `backends:cpu:`. A byte reader reads the key and `<key>/_buf_cpu`, because a stock publisher uses the key until it
+  has seen every reader. A stock reader with another backends part, such as `backends:cuda:`, gets its data on
+  `<key>/_buf/<its gid>`: a CUDA buffer's descriptor where the GPU link applies, else the bytes
+  ([GPU frames for ROS readers](../integrations/ros2.md#gpu-frames-for-ros-readers)).
 
 ## Related pages
 
-- [Durchblick and ROS 2](../integrations/ros2.md): what is compatible with ROS 2 and what the part in ROS 2 adds.
+- [Durchblick and ROS 2](../integrations/ros2.md): what is compatible with ROS 2 and what our programs add.
 - [Topic reference](../reference/topics.md): which type travels on which topic.
 - [Development](../project/development.md): what you must do when you change a message.

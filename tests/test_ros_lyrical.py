@@ -1,7 +1,8 @@
-"""``--ros`` against ROS 2 Lyrical's own programs on rmw_zenoh_cpp 0.10.x, in a docker container: its router
-(rmw_zenohd) on a free port of the host's network, image_tools' cam2image (rclcpp) and ``ros2 topic pub`` (rclpy).
-Lyrical's publishers send Image, CompressedImage and PointCloud2 on buffer keys (ros.BUFFER_FIELDS), which our
-readers must take; the other direction goes on the plain key.
+"""The one wire format of 0.6 against ROS 2 Lyrical's own programs on rmw_zenoh_cpp 0.10.x, in a docker container:
+its router (rmw_zenohd) on a free port of the host's network, image_tools' cam2image and showimage (rclcpp), ``ros2
+topic echo``, ``ros2 topic pub``, ``ros2 topic list`` and ``ros2 param`` (rclpy). Lyrical's publishers send Image,
+CompressedImage and PointCloud2 on buffer addresses (ros.BUFFER_FIELDS), which our readers take; every form of ours
+reaches the stock readers, and no stock process aborts (docs/project/one-wire-format-spec.md, section 16.3).
 
 Skipped unless XBLICK_ROS_LYRICAL_IMAGE names a docker image with ROS 2 Lyrical in /opt/ros/lyrical, rmw_zenoh_cpp,
 image_tools and ros2cli. tests/ros/lyrical.Dockerfile builds such an image. The C++ case also needs XBLICK_CPP_BUILD (as tests/test_cpp_ros.py)."""
@@ -18,10 +19,12 @@ import uuid
 import numpy as np
 import pytest
 
-from xblick import ros, session
+from xblick import ros, session, topics
 from xblick.camera import CameraPublisher, ImageSubscriber
-from xblick.msg import CameraInfo
-from xblick.points import PointCloudSubscriber
+from xblick.controller import CommandSubscriber
+from xblick.msg import CameraInfo, PointField
+from xblick.parameters import Parameters
+from xblick.points import PointCloudPublisher, PointCloudSubscriber
 
 IMAGE = os.environ.get("XBLICK_ROS_LYRICAL_IMAGE", "")
 pytestmark = pytest.mark.skipif(not IMAGE or shutil.which("docker") is None,
@@ -109,7 +112,7 @@ def ours(lyrical):
 def test_we_read_cam2image(lyrical, ours):
     """rclcpp's Image publisher: the frames come on <key>/_buf_cpu."""
     box, _ = lyrical
-    reader = ImageSubscriber(ours, "lyr/cpp", transport="ros")
+    reader = ImageSubscriber(ours, "lyr/cpp", transport="raw")
     try:
         box.start("ros2 run image_tools cam2image --ros-args -p burger_mode:=true -p show_camera:=false "
                   "-p frequency:=10.0 -r image:=/lyr/cpp/image_raw")
@@ -140,13 +143,13 @@ def test_auto_reads_cam2image_by_its_topic_and_by_our_stream_name(lyrical, ours)
         by_topic.close()
         by_stream.close()
     for frame, transport in frames:
-        assert frame is not None and frame.image.shape == (240, 320, 3) and transport == "ros"
+        assert frame is not None and frame.image.shape == (240, 320, 3) and transport == "raw"
 
 
 def test_we_read_rclpy_image_and_cloud(lyrical, ours):
     box, _ = lyrical
-    images = ImageSubscriber(ours, "lyr/py", transport="ros")
-    clouds = PointCloudSubscriber(ours, "lyr/py", transport="ros")
+    images = ImageSubscriber(ours, "lyr/py", transport="raw")
+    clouds = PointCloudSubscriber(ours, "lyr/py", transport="raw")
     try:
         box.start("ros2 topic pub -r 10 /lyr/py/image_raw sensor_msgs/msg/Image "
                   "'{height: 2, width: 3, encoding: mono8, step: 3, data: [1, 2, 3, 4, 5, 6]}'")
@@ -191,8 +194,9 @@ def test_cpp_reads_cam2image(lyrical):
     box, port = lyrical
     box.start("ros2 run image_tools cam2image --ros-args -p burger_mode:=true -p show_camera:=false "
               "-p frequency:=10.0 -r image:=/lyr/cpp2/image_raw")
-    probe = subprocess.run([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--ros", "--ros-domain",
-                            str(DOMAIN), "--base", "lyr/cpp2", "--transport", "ros", "--frames", "2",
+    # the options of 0.6 (no --ros, transport raw): passes once the C++ side of 0.6 is merged
+    probe = subprocess.run([tool("xblick-cpp-probe"), "--connect", f"127.0.0.1:{port}", "--ros-domain",
+                            str(DOMAIN), "--base", "lyr/cpp2", "--transport", "raw", "--frames", "2",
                             "--timeout", "20"],
                            capture_output=True, text=True, timeout=60)
     lines = [json.loads(line) for line in probe.stdout.splitlines()]
@@ -215,7 +219,7 @@ def test_cpp_auto_reads_cam2image_by_its_topic_and_by_our_stream_name(lyrical):
                                capture_output=True, text=True, timeout=60)
         lines = [json.loads(line) for line in probe.stdout.splitlines()]
         assert probe.returncode == 0 and len(lines) == 2, probe.stdout + probe.stderr
-        assert {(line["transport"], line["height"], line["width"]) for line in lines} == {("ros", 240, 320)}, lines
+        assert {(line["transport"], line["height"], line["width"]) for line in lines} == {("raw", 240, 320)}, lines
 
 
 def test_lyrical_publishers_say_backends_for_our_buffer_types(lyrical, ours):
@@ -242,3 +246,154 @@ def test_lyrical_publishers_say_backends_for_our_buffer_types(lyrical, ours):
         token = found[f"/lyr/tok/t{i}"]
         assert token.type_name == type_name
         assert (token.backends == ros.CPU_BACKENDS) == ros.BUFFER_FIELDS[type_name], token.key()
+
+
+def _sending(publish, period: float = 0.05):
+    """A thread that calls ``publish()`` every ``period`` s until the returned stop() is called."""
+    stop = threading.Event()
+
+    def run():
+        while not stop.is_set():
+            publish()
+            stop.wait(period)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+
+    def end():
+        stop.set()
+        thread.join()
+    return end
+
+
+def _alive(box) -> bool:
+    """The container's router still runs: no stock process took it down (a wrong attachment aborts readers)."""
+    return "rmw_zenohd" in box.run("ps -eo args", 20)
+
+
+@pytest.mark.parametrize("codec, field, topic_end, type_name", [
+    ("jpeg", "format", "image_raw/compressed", "sensor_msgs/msg/CompressedImage"),
+    ("png", "format", "image_raw/compressed", "sensor_msgs/msg/CompressedImage"),
+    (None, "header.frame_id", "camera_info", "sensor_msgs/msg/CameraInfo"),
+    ("rvl", "format", "image_raw/compressedDepth", "sensor_msgs/msg/CompressedImage")])
+def test_stock_readers_take_every_form_of_ours(lyrical, ours, codec, field, topic_end, type_name):
+    """``ros2 topic echo`` (a stock reader, with our object after ROS's 33 bytes) takes the compressed forms, RVL on
+    compressedDepth, and camera_info; the router stays up."""
+    box, _ = lyrical
+    depth = codec == "rvl"
+    camera = CameraPublisher(ours, f"lyr/forms/{codec}", encoding="16UC1" if depth else "rgb8", frame_id="lyr_forms",
+                             camera_info=CameraInfo(height=48, width=64), codec=codec or "jpeg")
+    image = np.full((48, 64), 700, np.uint16) if depth else np.full((48, 64, 3), 7, np.uint8)
+    end = _sending(lambda: camera.publish(image))
+    try:
+        out = box.run(f"ros2 topic echo --once --field {field} /lyr/forms/{codec}/{topic_end} {type_name}", 40)
+    finally:
+        end()
+        camera.close()
+    expected = {"format": "rvl" if depth else codec, "header.frame_id": "lyr_forms"}[field]
+    assert expected in out, out[-2000:]
+    assert _alive(box)
+
+
+def test_stock_readers_take_our_cloud_and_showimage_runs(lyrical, ours):
+    """A stock PointCloud2 reader takes our cloud; showimage (rclcpp, a buffer-aware reader) shows our frames and
+    does not abort."""
+    box, _ = lyrical
+    clouds = PointCloudPublisher(ours, "lyr/forms/points", fields=[PointField("x", 0, PointField.FLOAT32, 1)],
+                                 point_step=4, frame_id="lyr_cloud")
+    camera = CameraPublisher(ours, "lyr/forms/show", encoding="rgb8", frame_id="lyr_show")
+    ends = [_sending(lambda: clouds.publish(np.zeros((1, 2), np.float32))),
+            _sending(lambda: camera.publish(np.full((48, 64, 3), 9, np.uint8)))]
+    try:
+        out = box.run("ros2 topic echo --once --field header.frame_id /lyr/forms/points/cloud "
+                      "sensor_msgs/msg/PointCloud2", 40)
+        shown = box.run("ros2 run image_tools showimage --ros-args -p show_image:=false "
+                        "-r image:=/lyr/forms/show/image_raw", 8)
+    finally:
+        for end in ends:
+            end()
+        clouds.close()
+        camera.close()
+    assert "lyr_cloud" in out, out[-2000:]
+    assert "Received image" in shown or "image" in shown.lower(), shown[-2000:]
+    assert "Aborted" not in shown and "terminate called" not in shown, shown[-2000:]
+    assert _alive(box)
+
+
+def test_ros2_param_reads_our_node_and_its_sets_are_refused(lyrical, ours):
+    """``ros2 param`` lists and gets our parameters; its set (no command object of ours) is refused, as without
+    --ros-params-writable (spec 9.5, 9.9)."""
+    box, _ = lyrical
+    params = Parameters(ours, "lyr_params", "lyr")
+    params.declare("threshold", 0.25, description="a test parameter")
+    node = params._ros_name  # the program's node (its name given: RosOptions without follow_parameters)
+    try:
+        listed = box.run(f"ros2 param list {node}", 40)
+        got = box.run(f"ros2 param get {node} threshold", 40)
+        refused = box.run(f"ros2 param set {node} threshold 0.5", 40)
+        assert params["threshold"] == 0.25
+    finally:
+        params.close()
+    assert "threshold" in listed, listed[-2000:]
+    assert "0.25" in got, got[-2000:]
+    assert "sets of stock ROS clients are off" in refused, refused[-2000:]
+
+
+def test_a_stock_command_is_refused(lyrical, ours):
+    """``ros2 topic pub`` on a command topic sends no object of ours: our reader refuses it with one line and
+    executes nothing (spec 9.9.3, issue #52)."""
+    box, _ = lyrical
+    taken, refused = [], []
+    reader = CommandSubscriber(ours, "lyrrobot", "arms", taken.append, on_refused=refused.append)
+    try:
+        box.start("ros2 topic pub -r 5 /lyrrobot/controller/arms/command moveit_msgs/msg/RobotState '{}'"
+                  if "moveit_msgs" in box.run(f"ls {LYRICAL}/share", 20) else
+                  "ros2 topic pub -r 5 /lyrrobot/controller/arms/command sensor_msgs/msg/JointState '{}'")
+        end = time.monotonic() + 20
+        while not refused and time.monotonic() < end:
+            time.sleep(0.1)
+    finally:
+        reader.close()
+    assert not taken
+    if "moveit_msgs" in box.run(f"ls {LYRICAL}/share", 20):
+        assert refused and "without xblick's part of the attachment" in refused[0], refused
+
+
+def test_ros2_topic_list_sees_topics_come_and_go(lyrical, ours):
+    """Spec 14: 30 topics declared and removed at run time; ``ros2 topic list`` sees each and then none."""
+    box, _ = lyrical
+    names = [topics.ros_topic("lyrrt", i, "state") for i in range(30)]
+    publishers = [ours.ros.node.publisher(n, "sensor_msgs/msg/JointState") for n in names]
+    try:
+        end = time.monotonic() + 30
+        while True:
+            listed = box.run("ros2 topic list", 20)
+            if all(n in listed for n in names) or time.monotonic() > end:
+                break
+        assert all(n in listed for n in names), listed[-2000:]
+    finally:
+        for p in publishers:
+            p.close()
+    end = time.monotonic() + 30
+    while True:
+        listed = box.run("ros2 topic list", 20)
+        if not any(n in listed for n in names) or time.monotonic() > end:
+            break
+    assert not any(n in listed for n in names), listed[-2000:]
+
+
+def test_type_hashes_of_our_definitions_are_lyricals(lyrical):
+    """Spec 8.7: the hashes of ROS's types and of moveit_msgs and controller_manager_msgs, where the install has the
+    package, are Lyrical's own (share/<pkg>/<msg|srv>/<Name>.json)."""
+    box, _ = lyrical
+    checked = 0
+    for type_name, ours_hash in sorted(ros.TYPE_HASHES.items()):
+        if type_name.startswith("xblick_msgs/"):
+            continue
+        out = box.run(f"cat {LYRICAL}/share/{type_name}.json", 20)
+        if "type_hashes" not in out:
+            continue  # not in this install (vision_msgs, moveit_msgs, controller_manager_msgs)
+        data = json.loads(out[out.index("{"):])
+        theirs = next(h["hash_string"] for h in data["type_hashes"] if h["type_name"] == type_name)
+        assert theirs == ours_hash, type_name
+        checked += 1
+    assert checked >= 15

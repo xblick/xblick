@@ -50,40 +50,32 @@ def test_the_default_node_name_is_the_parsers_program(monkeypatch):
 
 
 def test_ros_options(monkeypatch):
-    """ROS is on by default; --ros changes nothing; --no-ros and XBLICK_ROS=0 turn it off, and the ROS options then
-    are errors; XBLICK_ROS takes 0 and 1 only."""
+    """Spec 15: every program is a ROS node; --ros, --no-ros and XBLICK_ROS are removed and end it with one line;
+    --strict-hash sets the session's readers strict."""
     monkeypatch.delenv("ROS_DOMAIN_ID", raising=False)
     monkeypatch.delenv("XBLICK_ROS", raising=False)
     default = session.RosOptions(0, "xblick_cam", follow_parameters=True)
     assert session.ros_options_from_args(parse([]), prog="xblick cam") == default
-    assert session.ros_options_from_args(parse(["--ros"]), prog="xblick cam") == default
-    assert session.ros_options_from_args(parse(["--no-ros"]), prog="xblick cam") is None
-    monkeypatch.setenv("XBLICK_ROS", "1")
-    assert session.ros_options_from_args(parse([]), prog="xblick cam") == default
-    monkeypatch.setenv("XBLICK_ROS", "0")
-    assert session.ros_options_from_args(parse(["--ros"]), prog="xblick cam") is None
-    with pytest.raises(ValueError, match="XBLICK_ROS=0"):
-        session.ros_options_from_args(parse(["--ros-domain", "3"]), prog="x")
-    for value in ("", "yes", "2", " 1"):
+    assert session.ros_options_from_args(parse(["--strict-hash"]), prog="xblick cam").strict_hash
+    for removed in ("--ros", "--no-ros"):
+        with pytest.raises(ValueError, match=f"{removed}: removed in xblick 0.6"):
+            session.ros_options_from_args(parse([removed]), prog="xblick cam")
+    for value in ("0", "1"):
         monkeypatch.setenv("XBLICK_ROS", value)
-        with pytest.raises(ValueError, match="0 .* or 1"):
-            session.ros_options_from_args(parse([]), prog="x")
+        with pytest.raises(ValueError, match="XBLICK_ROS.*removed in xblick 0.6"):
+            session.ros_options_from_args(parse([]), prog="xblick cam")
     monkeypatch.delenv("XBLICK_ROS")
-    monkeypatch.setenv("ROS_DOMAIN_ID", "12")
-    eye = session.ros_options_from_args(parse(["--ros-node", "eye"]), prog="x")
-    assert (eye.domain, eye.namespace, eye.node, eye.follow_parameters) == (12, "/", "eye", False)
-    lab = session.ros_options_from_args(parse(["--ros-node", "/lab/eye"]), prog="x")
-    assert (lab.namespace, lab.node) == ("/lab", "eye")
-    assert session.ros_options_from_args(parse(["--ros-domain", "3"]), prog="x").domain == 3
-    assert not session.ros_options_from_args(parse([]), prog="x").params_writable
-    assert session.ros_options_from_args(parse(["--ros-params-writable"]), prog="x").params_writable
-    assert session.ros_options_from_args(parse(["--ros-clock", "sim/clock"]), prog="x").clock == "sim/clock"
-    for argv in (["--no-ros", "--ros-domain", "3"], ["--no-ros", "--ros-node", "eye"],
-                 ["--no-ros", "--ros-params-writable"], ["--no-ros", "--ros-clock", "sim/clock"],
-                 ["--ros-node", "a-b"], ["--ros-node", "/a-b/c"], ["--ros-domain", "-1"]):
-        with pytest.raises(ValueError):
-            session.ros_options_from_args(parse(argv), prog="x")
+    for given in (False, True):
+        with pytest.raises(ValueError, match="ros_options"):
+            session.open_session(ros_options=given)
 
+
+def test_removed_options_end_a_command_with_one_line(capsys):
+    """Spec 15, 16.3: a command given --no-ros ends with one line and exit code 1."""
+    from xblick import cli
+    with pytest.raises(SystemExit) as ended:
+        cli.main(["list", "--no-ros", "--seconds", "0.1"])
+    assert "--no-ros: removed in xblick 0.6" in str(ended.value)
 
 def test_the_default_node_is_in_the_cameras_namespace(monkeypatch):
     """A program with --camera (a node): its node in the camera's namespace; a name ROS does not take is written as ROS
