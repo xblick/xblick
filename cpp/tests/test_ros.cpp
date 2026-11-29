@@ -694,8 +694,12 @@ int main()
               ros::node_of("/probe") == std::make_pair(std::string("/"), std::string("probe")),
           "node_of");
 
-    // hashes: ROS's, the controller's command and xblick_msgs' (the spec's section 8)
-    check(ros::type_hashes().size() == 35, "35 type hashes");
+    // hashes: ROS's, the controller's command, the controller manager's services and xblick_msgs' (the spec's
+    // section 8; tests/test_cpp_hashes.py compares every value with Python's table)
+    check(ros::type_hashes().size() == 38, "38 type hashes");
+    check(ros::hash_of("controller_manager_msgs/srv/SwitchController") ==
+              "RIHS01_d4ad10aa5da7808bc522d55d4123d8ef79de73d049d165639d7663ac37cc9895",
+          "hash of SwitchController");
     check(ros::hash_of("xblick_msgs/msg/Rays") ==
               "RIHS01_fb27c0a96089442b3cf85289402b194a7a3bd300800eca6ba0be0c8dcf904ddb",
           "the hash of xblick_msgs/msg/Rays");

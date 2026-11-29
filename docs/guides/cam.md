@@ -187,7 +187,7 @@ The rate of the stream is the rate that FFmpeg states for it. A camera that stat
 --list-formats-ext -d /dev/video0` from the package v4l-utils.
 
 A colour camera becomes an `rgb8` stream, a grey camera `mono8`, and a 16-bit grey camera `16UC1`. The stream
-offers `image_raw` with the transports `shm` and `compressed` (JPEG, or RVL for `16UC1`), its `camera_info`, an info
+offers `image_raw` with the transports `shm` and `compressed` (JPEG), or `compressed_depth` (RVL) for `16UC1`, its `camera_info`, an info
 record with the source `cam`, and diagnostics.
 
 ## Camera info
@@ -215,10 +215,10 @@ down. A webcam on a monitor, 1.5 m high and looking slightly down:
 xblick cam /dev/video0 --pose 0 0 1.5 0 10 0
 ```
 
-`xblick cam` publishes the pose once on `<camera>/tf_static` and answers it to every subscriber that starts later.
+`xblick cam` publishes the pose once on `/tf_static` and answers it to every subscriber that starts later.
 The message also holds the step from the body frame to its optical frame (z forward, x right, y down). The frame id
 then names the body frame, and the images are in the optical frame `<frame id>_optical`. Nodes look the pose up with
-`xblick.poses.TransformBuffer`. A moving camera's pose on `<camera>/tf` reaches them through the same lookup.
+`xblick.poses.TransformBuffer`. A moving camera's pose on `/tf` reaches them through the same lookup.
 
 ## Stamps
 
@@ -339,7 +339,7 @@ start, as for every node.
 xblick param --node cam/video0
 ```
 
-`<camera>/diagnostics` contains the status `cam` once per second.
+`/diagnostics` contains the status `cam` once per second, with the camera in `hardware_id`.
 
 | Value | Meaning |
 | --- | --- |
@@ -351,7 +351,7 @@ xblick param --node cam/video0
 ## Status and limits
 
 - A node reads the pose of `--pose` only once it looks the camera's pose up with `TransformBuffer`. A node that
-  reads `<camera>/tf` alone finds no pose.
+  reads `/tf` alone finds no pose.
 - The list does not read the formats of a multi-planar capture node. Such a camera can be started in its own mode.
 - For a name that two codes share, such as `YV12`, the list offers only the first code.
 - A list taller than the terminal is cut at the bottom.

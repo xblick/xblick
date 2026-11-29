@@ -15,7 +15,7 @@ We found no project that combines the following properties of Durchblick in one 
   subscriber chooses.
 - A reader on another GPU of the same host receives the frames by a copy from GPU to GPU.
 - A producer never waits for a reader, and a stream holds a fixed number of frames.
-- The messages are ROS 2 messages, and no ROS is needed.
+- Every program is a ROS 2 node on `rmw_zenoh_cpp`, and no ROS installation is needed.
 - Python and C++ have the same stream API.
 - Camera nodes, a recorder and a viewer belong to it.
 
@@ -73,9 +73,10 @@ Choose Durchblick for perception nodes in Python or C++ that share cameras betwe
 a ROS installation. It fits when each node needs its own Python environment, when subscribers mix GPU, host and
 network transports, or when the memory of a stream must stay fixed.
 
-Durchblick uses the message types of ROS 2. Every program also takes part in ROS 2 on
-`rmw_zenoh_cpp`, and ROS 2 nodes on DDS read its topics through a bridge. ROS 2 nodes receive serialised messages
-on both ways, not the rings. [Durchblick and ROS 2](../integrations/ros2.md) explains both.
+Durchblick uses the wire format of ROS 2 Lyrical on `rmw_zenoh_cpp`, so every program is a ROS 2 node. A stock ROS
+reader receives serialised messages, and a ROS reader with the CUDA backend on the same GPU receives GPU frames. The
+rings serve our own readers. ROS 2 nodes on DDS do not reach our topics.
+[Durchblick and ROS 2](../integrations/ros2.md) explains this.
 
 ## Other projects for ROS 2
 
@@ -114,7 +115,7 @@ socket, [Isaac Lab](https://github.com/isaac-sim/IsaacLab/pull/8410) sends image
 
 We follow two developments: the buffer backends of ROS 2 and the CUDA transport that is proposed for Zenoh.
 
-- A ROS mode of Durchblick could offer its CUDA ring as a `rosidl::Buffer` backend. ROS 2 nodes with that backend
-  installed, Isaac ROS among them, could then read the frames in place. See
-  [Durchblick and ROS 2](../integrations/ros2.md).
-- If Zenoh gains GPU payloads, the descriptors of the ring could use them.
+- A ROS package of ours could offer the rings as a `rosidl::Buffer` backend named `xblick`. A ROS 2 node with that
+  plugin would get our ring notes on its private address and read the frames in place, without a change of its code
+  or of the wire ([Addresses](../concepts/addresses.md)).
+- If Zenoh gains GPU payloads, the ring notes could use them.

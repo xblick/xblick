@@ -27,12 +27,12 @@ xblick mps --pipe-dir /tmp/xblick-mps
 The command runs NVIDIA's MPS control daemon for as long as it runs itself. When you stop the command, it sends the
 daemon `quit`. A wrong `--config` ends the command before the daemon starts.
 
-The command announces itself on Zenoh through the router of the PC:
+The command announces itself on Zenoh through the router of the PC. `<domain>` is `ROS_DOMAIN_ID`, else 0.
 
 | Key | Content |
 | --- | --- |
-| `xblick/mps/<name>` | a liveliness token. `<name>` is the host name, or `--name`. |
-| `xblick/mps/<name>/status` | a queryable with JSON: the pipe and log directories, the PID of the daemon, `CUDA_VISIBLE_DEVICES`, the GPUs of the PC, and its servers with the PIDs and commands of their clients |
+| own key `xblick/<domain>/mps/<name>` | a liveliness token. `<name>` is the host name, or `--name`. |
+| own key `xblick/<domain>/mps/<name>/status` | a queryable with JSON: the pipe and log directories, the PID of the daemon, `CUDA_VISIBLE_DEVICES`, the GPUs of the PC, and its servers with the PIDs and commands of their clients |
 
 The terminal interface shows the daemon under "Nodes". Without a router the command works all the same. It writes
 this to its log, and again when it reaches a router.

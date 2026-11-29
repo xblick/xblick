@@ -12,7 +12,7 @@ that your code contains only your method.
 | Module | What you use | What it does |
 | --- | --- | --- |
 | `xblick.node` | `start(prog)` | It sets up the logging. It makes SIGTERM and SIGINT end the node as Ctrl-C does, through your cleanup, also as a background job of a script. |
-| | `Reporter` | It publishes your counts as diagnostics on `<camera>/diagnostics` about once a second. It writes a log line every ten seconds. |
+| | `Reporter` | It publishes your counts as diagnostics on `/diagnostics`, with the camera in `hardware_id`, about once a second. It writes a log line every ten seconds. |
 | | `state()` | It returns the level and the message of a report. The level is OK, or WARN with the problems or with what the node waits for. |
 | | `add_arguments(parser, ...)` | It adds `--max-hz` and `--local` to your parser. |
 | `xblick.logs` | `setup(prog)` | `start` calls it. Durchblick's and your messages go to stdout. It hides the deprecation warnings of libraries. The log states which publisher a stream found and through which transport. |
@@ -21,7 +21,7 @@ that your code contains only your method.
 | `xblick.rgbd` | `RGBDInputs`, `FramePreparer` | They pair colour, depth and a segmenter's results of one camera by stamp and prepare them on the GPU. See [pairing streams](pairing-streams.md). |
 | `xblick.camera` | `check_local` | It stops a node that was told to keep frames on the GPU (`--local cuda`) when the publisher on its host offers no CUDA ring. |
 | `xblick.parameters` | `node.Parameters`, `declare_options` | Your options become ROS 2 parameters with type, range, step, unit, choices and a read-only flag. It adds `--param NAME:=VALUE`, `--params-file`, `--dump-params` and `--params-read-only`. Other programs change the live parameters over Zenoh. The module checks each change and passes it to your writer. See [options as parameters](#options-as-parameters). |
-| `xblick.poses` | `TransformBuffer`, `RobotPoses` | `TransformBuffer.lookup(target, source, stamp_ns, timeout)` gives the pose of one frame in another at an image's stamp. It merges the camera's `tf_static` (fixed, valid at every stamp) and `tf` (looked up at the stamp), so a node works alike with a fixed camera (`xblick cam --pose`) and a moving one. It raises `TransformError`, one line naming the frames, when there is none. `RobotPoses` gives a robot's frames. `CameraPoses` reads `<camera>/tf` only. The module also has rotations, quaternions, `transform_of` and `pose_of`. |
+| `xblick.poses` | `TransformBuffer`, `RobotPoses` | `TransformBuffer.lookup(target, source, stamp_ns, timeout)` gives the pose of one frame in another at an image's stamp. It merges the camera's `tf_static` (fixed, valid at every stamp) and `tf` (looked up at the stamp), so a node works alike with a fixed camera (`xblick cam --pose`) and a moving one. It raises `TransformError`, one line naming the frames, when there is none. `RobotPoses` gives a robot's frames. `CameraPoses` reads the camera's poses on `/tf` only. TODO: `poses.py` still selects transforms as on the per-camera keys of 0.5; check `CameraPoses` and `RobotPoses` on the global `/tf`. The module also has rotations, quaternions, `transform_of` and `pose_of`. |
 
 A subscriber keeps only the newest frame. [Latest value](../concepts/latest-value.md) explains why. A node that
 looks a frame up by its stamp later therefore needs a `FrameHistory`.
@@ -95,8 +95,8 @@ if score >= params["threshold"]:                          # a live parameter, re
 - Read a live parameter in the thread that applies it, or set the component's attribute at the top of your loop.
   Zenoh's thread calls a `write` function, so use one only to check a value, for example that an object's mesh
   exists.
-- A node that has a key for changes at run time (`<node>/objects`) sets the parameter after each change there, so
-  that both say the same.
+- A node that has a key for changes at run time (the own key `xblick/<domain>/<node>/objects`) sets the parameter
+  after each change there, so that both say the same.
 
 [Parameters](../reference/parameters.md#a-nodes-options-as-parameters) has the rules, and its C++ section shows
 `xblick::Options`.
@@ -108,6 +108,22 @@ session then adds an error reply `Timeout`. A caller takes that reply for a seco
 `node.Parameters` does this right. A node whose queryable executes commands checks each command with
 `xblick.session.CommandQuery`: the node when the command arrives, the deadline just before the effect
 ([Node and deadline](../reference/python-api.md#node-and-deadline)).
+
+## Names of topics and keys
+
+Every publisher and every subscriber of the API is a ROS 2 entity on ROS's keys. Build their names with
+`xblick.topics`, never by hand.
+
+- A name must be a ROS name. Each part has letters, digits and `_` only and does not start with a digit.
+  `topics.ros_topic(*parts)` makes such a name from values, such as `/track/t_3f9a/mask` for a track id. The C++
+  counterpart is `xblick::topics::ros_topic`.
+- A publisher or a subscriber can be created and closed at any time. Each holds a liveliness token, so a temporary
+  topic leaves nothing behind when the node closes it or ends.
+- A key of your own without a message type, such as a JSON status or a command queryable, goes below
+  `topics.own(domain, name)`. That is `xblick/<domain>/<name>`, and `topics.domain_of(session)` gives the domain.
+- A data type that has a ROS message uses that message. Sending CDR on a key of your own makes it invisible to ROS.
+- A plain Zenoh subscriber that reads an image or a cloud of ours listens on `<key>/_buf_cpu` or `<key>/**`
+  ([Addresses](../concepts/addresses.md)).
 
 ## Restarts and changing cameras
 
@@ -225,7 +241,7 @@ if drawn is not None:
    Without the name, `publish` waits for all work of the process on that GPU. In one measurement this wait cost 7 ms,
    and a named CUDA stream cost 0.1 ms. [Frames on the GPU](../concepts/gpu-frames.md) has the details.
 3. **Offer the options as parameters,** with the live ones named in the README ([above](#options-as-parameters)).
-4. **Report diagnostics.** Use `Reporter` and count what you skip. A reader of `<camera>/diagnostics` must see
+4. **Report diagnostics.** Use `Reporter` and count what you skip. A reader of `/diagnostics` must see
    whether the node works, waits or drops frames.
 5. **Fail fast.** Raise with a message that says what to do when the configuration is wrong or an input is missing.
    Do not add a default that hides the mistake. Call `color.check()` in your loop and `camera.check_local` after the

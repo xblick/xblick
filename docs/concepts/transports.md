@@ -4,11 +4,12 @@ A transport is the way in which a frame travels from a publisher to one subscrib
 transports for the same stream, and each subscriber chooses one. This page explains the transports, how `auto`
 chooses, and why a publisher does no work for a transport that nobody uses.
 
-## The five transports
+## The six transports
 
 | Transport | How the frame travels | Use it |
 | --- | --- | --- |
-| `compressed` | JPEG, PNG or RVL over Zenoh ([codecs](#the-codecs-of-compressed)) | between hosts, over Wi-Fi |
+| `compressed` | JPEG or PNG over Zenoh ([codecs](#the-codecs-of-compressed)) | between hosts, over Wi-Fi |
+| `compressed_depth` | RVL for 16-bit depth over Zenoh, as image_transport's `compressedDepth` | depth between hosts |
 | `raw` | uncompressed pixels over Zenoh | between hosts on a fast network |
 | `shm` | a [host ring](rings.md) in shared memory | on the publisher's host, for work on the CPU |
 | `cuda` | a [CUDA ring](gpu-frames.md) in GPU memory | on the publisher's host, for work on a GPU |
@@ -16,7 +17,12 @@ chooses, and why a publisher does no work for a transport that nobody uses.
 
 A frame from a CUDA ring is a device array. A frame from every other transport is a NumPy array.
 
-Point cloud streams have the same transports. Over the network a point cloud travels whole as a `PointCloud2`
+Each transport reads one topic or one [address](addresses.md) of a topic. `raw` reads the bytes of `image_raw`.
+`compressed` and `compressed_depth` read their own topics. `shm` and `cuda` read the ring notes below `image_raw`.
+A stream offers either `compressed` or `compressed_depth`, by its codec. A subscriber with `remote="compressed"`
+takes `compressed_depth` when the stream offers only that.
+
+Point cloud streams have the same transports except `compressed_depth`. Over the network a point cloud travels whole as a `PointCloud2`
 message (`raw`), or as its ranges and colours (`compressed`) where its publisher has
 [rays](#compressed-point-clouds).
 
@@ -25,7 +31,8 @@ message (`raw`), or as its ranges and colours (`compressed`) where its publisher
 
 ## The codecs of `compressed`
 
-The publisher chooses the codec of its stream with `codec`. A subscriber reads all three.
+The publisher chooses the codec of its stream with `codec`. A subscriber reads all three. A stream with the codec
+`rvl` publishes on `image_raw/compressedDepth`, and the others on `image_raw/compressed`.
 
 | Codec | Images | Loss | Use it |
 | --- | --- | --- | --- |
@@ -58,7 +65,8 @@ The `compressed` transport of a point cloud stream sends these 5 bytes as two im
 - the **colour** of each point, as a JPEG of quality 95 by default.
 
 The **rays** are a table with one direction for each point. A point is its ray's direction times its range. The
-publisher sends the table once to each subscriber, which asks for it on `<stream>/cloud/rays`. Every cloud names
+publisher sends the table on the topic `/<stream>/cloud/rays`, which keeps the last table for subscribers that
+start later. Every cloud names
 its table, so a subscriber notices a new one.
 
 The publisher gets the table from its program and knows nothing else about the origin of the cloud:
@@ -106,13 +114,13 @@ The point cloud node passes the rays of its depth camera to its publisher
 
 An RVL message is the message that ROS's `compressedDepth` plugin writes for a `16UC1` image with its format `rvl`:
 the `format` field is `16UC1; compressedDepth rvl`. A stream of ours takes no other form of that plugin. Its readers
-decode every message of it that a ROS camera publishes ([ROS 2](../integrations/ros2.md#read-a-ros-camera)). A
-Durchblick older
-than 0.3.62 does not read RVL and stops with an error on such a stream.
+decode every message of it that a ROS camera publishes ([ROS 2](../integrations/ros2.md#read-a-ros-camera)).
 
 ## How `auto` chooses
 
-Every publisher answers a query on `<stream>/info` with its host, its transports and its GPU. A subscriber with
+Every publisher answers a query on its own key `xblick/<domain>/<stream>/info` with its PC, its transports and its
+GPU. A stock ROS publisher has no such record. A subscriber reads its stream's bytes when only stock publishers
+exist ([streams that only ROS publishes](../integrations/ros2.md#streams-that-only-ros-publishes)). A subscriber with
 `auto` reads these records when it finds a publisher. It reads them again whenever a publisher of the stream starts
 or stops, and changes its transport if the answer is now different.
 
@@ -159,7 +167,8 @@ The start line of a node says first what it reads, for example `reading the host
 
 A subscriber with `auto` keeps its choice up to date while it runs. Each publisher holds a Zenoh [liveliness
 token](https://docs.rs/zenoh/1.10.1/zenoh/liveliness/index.html) for its stream, and Zenoh tells the subscribers when a
-token appears or disappears. This also covers a publisher that crashes.
+token appears or disappears. These are the ROS tokens of its publishers and the token
+`xblick/<domain>/<stream>/info/<PC id>/<id>` of ours. This also covers a publisher that crashes.
 
 Two examples:
 
@@ -183,7 +192,7 @@ A node can therefore receive a NumPy array from one frame and a device array fro
 ## A publisher works only on request
 
 Zenoh's [matching status](https://docs.rs/zenoh/1.10.1/zenoh/matching/index.html) tells a publisher whether a subscriber
-exists for a topic. A Durchblick publisher uses this for every transport separately.
+exists for a key. A Durchblick publisher uses this for every [address](addresses.md) separately.
 
 - It encodes a JPEG only while a subscriber asks for `compressed`.
 - It writes a ring only while a reader has the ring open.
@@ -218,7 +227,7 @@ frame. Its `info` record says `relayed_from: <host>`.
 You do not tell the relay which streams to relay, and you do not change the readers.
 
 1. A subscriber with `auto` reads a stream whose source has no ring on the subscriber's host. It reads the stream
-   over the network and holds a liveliness token `<stream>/want/<host>/<id>`.
+   over the network and holds a liveliness token `xblick/<domain>/<stream>/want/<PC id>/<id>`.
 2. The relay on that host sees the token and starts to relay the stream.
 3. The subscriber sees the relay's rings and moves to them, as described in
    [The order of starting does not matter](#the-order-of-starting-does-not-matter).
@@ -232,6 +241,7 @@ its own host. A relay never relays a stream that is already relayed.
 ## Related pages
 
 - [Rings](rings.md) and [Frames on the GPU](gpu-frames.md): the two local transports in detail.
+- [Addresses](addresses.md): the keys on which each transport travels.
 - [Latest value](latest-value.md): why a stream drops frames.
 - [Sessions](sessions.md): how programs on several PCs find each other.
 
@@ -242,10 +252,7 @@ its own host. A relay never relays a stream that is already relayed.
   relay's `--stream` option.
 - The relay handles image streams. A point cloud from another PC arrives [compressed](#compressed-point-clouds)
   where its publisher has rays, and whole otherwise. Each reader decodes it for itself.
-- A subscriber with a fixed transport (`shm`, `cuda`, `compressed`, `raw`) never changes it.
-- A publisher without a liveliness token is found when a subscriber starts, but a later change of it is not noticed.
-  Every publisher of this library has the token. A camera program
-  outside this library may have none.
+- A subscriber with a fixed transport (`shm`, `cuda`, `compressed`, `compressed_depth`, `raw`) never changes it.
 - After a move, the subscriber leaves out every frame whose stamp equals the newest one it handed out, or lies at
   most 2 s behind it, for up to 2 s. A stream whose frames carry one stamp on purpose therefore pauses for up to
   2 s. So does a stream that restarts less than 2 s of stamp time back.

@@ -17,11 +17,12 @@ Explanations of how Durchblick works and why.
 
 - [Streams and topics](concepts/streams-and-topics.md): how streams are named and where a node puts its results
 - [Transports](concepts/transports.md): how a frame reaches a subscriber, and how `auto` chooses
+- [Addresses](concepts/addresses.md): the keys below an image's or a cloud's topic, and who listens on each
 - [Rings](concepts/rings.md): one copy of a frame for all readers of a host
 - [Frames on the GPU](concepts/gpu-frames.md): GPU memory shared between processes
 - [Latest value](concepts/latest-value.md): why a stream drops frames
 - [Timestamps](concepts/timestamps.md): what each time means and which times you may compare
-- [Protocol](concepts/protocol.md): ROS 2 messages, the attachment, versions
+- [Protocol](concepts/protocol.md): ROS 2 messages, the attachment, type hashes
 - [Sessions and routers](concepts/sessions.md): how programs find each other
 
 ## Guides
@@ -39,6 +40,7 @@ Instructions for one task each.
 - [Viewer](guides/viewer.md)
 - [Streams in a browser or VLC](guides/view.md) with `xblick view`
 - [Terminal interface](guides/tui.md)
+- [Upgrade from 0.5 to 0.6](guides/upgrade-to-0.6.md)
 - [Upgrade from 0.4 to 0.5](guides/upgrade-to-0.5.md)
 
 ## Reference
@@ -62,7 +64,7 @@ Complete lists for lookup.
 
 - [Development](project/development.md)
 - [Alternatives](project/alternatives.md)
-- [ROS 2 by default](project/ros-roadmap.md)
+- [ROS 2: facts behind the wire format](project/ros-roadmap.md)
 - [One wire format](project/one-wire-format.md): the decision for 0.6, ROS 2 Lyrical's format as the only one
 - [Wire specification of 0.6](project/one-wire-format-spec.md): every byte of that format, with the work split
 - [Writing documentation](project/writing-docs.md)

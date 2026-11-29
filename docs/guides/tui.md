@@ -33,7 +33,8 @@ its right it counts the routers, the nodes and the streams.
 ![The Topics tab while it measures every topic](../media/tui/topics.png)
 
 The first column is the key tree. A prefix with a single child and no key of its own joins that child, for example
-`depth_to_color/image_raw/shm/0c9a1f6e`. The last part is the host of the ring, shortened to 8 characters. Enter on a prefix folds it and shows the number of keys below it. Enter again
+`depth_to_color/image_raw/shm`. A topic's name stands without its leading `/`. The ring notes of a topic stand below
+it as `shm` and `cuda`, and a private address of a stock reader as `private`. Enter on a prefix folds it and shows the number of keys below it. Enter again
 unfolds it.
 
 The columns "published by" and "subscribed by" name the nodes. A name stands on the highest row below which
@@ -72,7 +73,7 @@ line is a list. A last group "without a router" holds the nodes that are linked 
 | reads | the streams and keys it subscribes to |
 | publishes | its streams and keys, relative to its name where they are below it, for example `color` or `detections_2d` |
 
-A cell that is too narrow shows the number of topics. The shared keys `<camera>/diagnostics` and
+A cell that is too narrow shows the number of topics. The shared topics `diagnostics` and
 `parameter_events` stand only in the detail.
 
 The detail below the reports belongs to the row under the cursor. For a node it shows the program with its version
@@ -242,7 +243,8 @@ visible to everything that reaches the network.
 off. A second system with its own router on the same PC is therefore invisible until you connect the interface to
 that router (`c`).
 
-**Diagnostics.** The reports of several nodes on one camera share `<camera>/diagnostics`. Each sample names its
+**Diagnostics.** The reports of all nodes share ROS's `/diagnostics`, and each status names its camera in
+`hardware_id`. Each sample names its
 session in the attachment field `zid`, so each report appears under its session. A sample without this field
 appears as "unknown".
 

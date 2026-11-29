@@ -3,7 +3,8 @@
 [![release](https://img.shields.io/github/v/release/xblick/xblick?label=release)](https://github.com/xblick/xblick/releases/latest) [![PyPI](https://img.shields.io/pypi/v/xblick)](https://pypi.org/project/xblick/) [![Python](https://img.shields.io/pypi/pyversions/xblick)](https://pypi.org/project/xblick/) [![CI](https://github.com/xblick/xblick/actions/workflows/ci.yml/badge.svg)](https://github.com/xblick/xblick/actions/workflows/ci.yml) [![licence](https://img.shields.io/badge/licence-Apache--2.0-blue)](https://github.com/xblick/xblick/blob/main/LICENSE) [![platform](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey)](https://github.com/xblick/xblick/blob/main/docs/getting-started/install.md) [![Zenoh](https://img.shields.io/badge/Zenoh-1.10-informational)](https://zenoh.io)
 
 Durchblick is a middleware for camera streams and perception results. It moves frames between programs in shared
-memory and in GPU memory, it is both C++ and Python native and it uses the message types of ROS 2 without depending on a ROS installation.
+memory and in GPU memory, and it is both C++ and Python native. Every program is a ROS 2 node in the wire format of
+ROS 2 Lyrical on Zenoh, and Durchblick needs no ROS installation.
 
 ## Why Durchblick
 
@@ -24,6 +25,9 @@ This takes about 1 ms for any number of readers.
 - **Every consumer uses the same stream.** The subscriber chooses the transport. The topic, the message type and
   the API are the same on one host and across the network, in Python and in C++, on a robot and in a simulation.
   [Streams and topics](https://github.com/xblick/xblick/blob/main/docs/concepts/streams-and-topics.md)
+- **ROS 2 nodes read and write the same topics.** The bytes, keys and announcements are those of `rmw_zenoh_cpp` in
+  ROS 2 Lyrical, so `ros2 topic`, `ros2 param` and rviz2 work with every program.
+  [Durchblick and ROS 2](https://github.com/xblick/xblick/blob/main/docs/integrations/ros2.md)
 
 ## Requirements
 
@@ -131,8 +135,8 @@ the method, the changes that helped in several nodes, and the changes that did n
 | | |
 | --- | --- |
 | **Start** | [Install](https://github.com/xblick/xblick/blob/main/docs/getting-started/install.md) · [Your first stream](https://github.com/xblick/xblick/blob/main/docs/getting-started/first-stream.md) · [Your first node](https://github.com/xblick/xblick/blob/main/docs/getting-started/first-node.md) |
-| **Concepts** | [Streams and topics](https://github.com/xblick/xblick/blob/main/docs/concepts/streams-and-topics.md) · [Transports](https://github.com/xblick/xblick/blob/main/docs/concepts/transports.md) · [Rings](https://github.com/xblick/xblick/blob/main/docs/concepts/rings.md) · [Frames on the GPU](https://github.com/xblick/xblick/blob/main/docs/concepts/gpu-frames.md) · [Latest value](https://github.com/xblick/xblick/blob/main/docs/concepts/latest-value.md) · [Timestamps](https://github.com/xblick/xblick/blob/main/docs/concepts/timestamps.md) · [Protocol](https://github.com/xblick/xblick/blob/main/docs/concepts/protocol.md) · [Sessions and routers](https://github.com/xblick/xblick/blob/main/docs/concepts/sessions.md) |
-| **Guides** | [Writing nodes](https://github.com/xblick/xblick/blob/main/docs/guides/writing-nodes.md) · [Pairing streams](https://github.com/xblick/xblick/blob/main/docs/guides/pairing-streams.md) · [Making a node fast](https://github.com/xblick/xblick/blob/main/docs/guides/making-a-node-fast.md) · [Sharing a GPU](https://github.com/xblick/xblick/blob/main/docs/guides/sharing-a-gpu.md) · [Recording](https://github.com/xblick/xblick/blob/main/docs/guides/recording.md) · [Video](https://github.com/xblick/xblick/blob/main/docs/guides/video.md) · [Live cameras](https://github.com/xblick/xblick/blob/main/docs/guides/cam.md) · [Point clouds](https://github.com/xblick/xblick/blob/main/docs/guides/point-clouds.md) · [Viewer](https://github.com/xblick/xblick/blob/main/docs/guides/viewer.md) · [VLC or a browser](https://github.com/xblick/xblick/blob/main/docs/guides/view.md) · [Terminal interface](https://github.com/xblick/xblick/blob/main/docs/guides/tui.md) |
+| **Concepts** | [Streams and topics](https://github.com/xblick/xblick/blob/main/docs/concepts/streams-and-topics.md) · [Transports](https://github.com/xblick/xblick/blob/main/docs/concepts/transports.md) · [Addresses](https://github.com/xblick/xblick/blob/main/docs/concepts/addresses.md) · [Rings](https://github.com/xblick/xblick/blob/main/docs/concepts/rings.md) · [Frames on the GPU](https://github.com/xblick/xblick/blob/main/docs/concepts/gpu-frames.md) · [Latest value](https://github.com/xblick/xblick/blob/main/docs/concepts/latest-value.md) · [Timestamps](https://github.com/xblick/xblick/blob/main/docs/concepts/timestamps.md) · [Protocol](https://github.com/xblick/xblick/blob/main/docs/concepts/protocol.md) · [Sessions and routers](https://github.com/xblick/xblick/blob/main/docs/concepts/sessions.md) |
+| **Guides** | [Writing nodes](https://github.com/xblick/xblick/blob/main/docs/guides/writing-nodes.md) · [Pairing streams](https://github.com/xblick/xblick/blob/main/docs/guides/pairing-streams.md) · [Making a node fast](https://github.com/xblick/xblick/blob/main/docs/guides/making-a-node-fast.md) · [Sharing a GPU](https://github.com/xblick/xblick/blob/main/docs/guides/sharing-a-gpu.md) · [Recording](https://github.com/xblick/xblick/blob/main/docs/guides/recording.md) · [Video](https://github.com/xblick/xblick/blob/main/docs/guides/video.md) · [Live cameras](https://github.com/xblick/xblick/blob/main/docs/guides/cam.md) · [Point clouds](https://github.com/xblick/xblick/blob/main/docs/guides/point-clouds.md) · [Viewer](https://github.com/xblick/xblick/blob/main/docs/guides/viewer.md) · [VLC or a browser](https://github.com/xblick/xblick/blob/main/docs/guides/view.md) · [Terminal interface](https://github.com/xblick/xblick/blob/main/docs/guides/tui.md) · [Upgrade to 0.6](https://github.com/xblick/xblick/blob/main/docs/guides/upgrade-to-0.6.md) |
 | **Reference** | [Command line](https://github.com/xblick/xblick/blob/main/docs/reference/cli.md) · [Python](https://github.com/xblick/xblick/blob/main/docs/reference/python-api.md) · [C++](https://github.com/xblick/xblick/blob/main/docs/reference/cpp-api.md) · [Topics](https://github.com/xblick/xblick/blob/main/docs/reference/topics.md) · [Parameters](https://github.com/xblick/xblick/blob/main/docs/reference/parameters.md) · [Nodes](https://github.com/xblick/xblick/blob/main/docs/reference/nodes.md) · [Where files are](https://github.com/xblick/xblick/blob/main/docs/reference/files.md) · [Glossary](https://github.com/xblick/xblick/blob/main/docs/reference/glossary.md) |
 | **Integrations** | [ROS 2](https://github.com/xblick/xblick/blob/main/docs/integrations/ros2.md) |
 | **Project** | [Development](https://github.com/xblick/xblick/blob/main/docs/project/development.md) · [Alternatives](https://github.com/xblick/xblick/blob/main/docs/project/alternatives.md) · [Writing documentation](https://github.com/xblick/xblick/blob/main/docs/project/writing-docs.md) · [Changelog](https://github.com/xblick/xblick/blob/main/CHANGELOG.md) |
@@ -143,9 +147,10 @@ Coding agents read [AGENTS.md](https://github.com/xblick/xblick/blob/main/AGENTS
 ## Status
 
 Version 0.5.19. Durchblick is in active development, and a new minor version can change the protocol. All
-programs of one setup speak the same protocol. We now released that version.
+programs of one setup speak the same protocol.
 The [changelog](https://github.com/xblick/xblick/blob/main/CHANGELOG.md) states which versions do. Programs of
-0.5 do not work with programs of 0.3 or 0.4.
+0.6 do not work with programs of 0.5 or older
+([upgrade to 0.6](https://github.com/xblick/xblick/blob/main/docs/guides/upgrade-to-0.6.md)).
 
 ## Origin
 

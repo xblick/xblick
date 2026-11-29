@@ -41,7 +41,7 @@ We checked all nodes against this table on 2026-11-05.
 | `publish_called_ns` | attachment | the publisher, when your code calls `publish()` | the same for all samples of one frame |
 | `publish_ns` | attachment | the publisher, directly before it puts the sample | when this sample left the publisher. Each transport of a frame has its own value. |
 | `source` | attachment | the publisher | `sim`, `robot`, `test`, `video` or `cam` |
-| `zid` | attachment of diagnostics samples | `DiagnosticsPublisher` | the id of the Zenoh session, because several sessions publish on one `<camera>/diagnostics` |
+| `zid` | attachment of diagnostics samples | `DiagnosticsPublisher` | the id of the Zenoh session, because several sessions publish on one `/diagnostics` |
 | `receive_ns` | only in the subscriber | the reader, when the sample arrives | the reader's wall clock at arrival |
 
 The attachment is the small JSON object that travels beside the payload. [Protocol](protocol.md) shows it.
@@ -93,7 +93,7 @@ clock synchronisation of the PCs, for example with chrony or PTP.
 The node repositories describe their stamps in detail. The [recording guide](../guides/recording.md) and the
 [video guide](../guides/video.md) describe the stamps of a playback.
 
-A camera's `<camera>/tf` that comes from a robot's state carries the stamp of the state. It does not carry the
+A camera's transform on `/tf` that comes from a robot's state carries the stamp of the state. It does not carry the
 stamp of an image. A reader interpolates the pose at the stamp of the image. `xblick.poses` does this.
 
 ## What follows for your node

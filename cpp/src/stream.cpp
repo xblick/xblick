@@ -1,5 +1,6 @@
 #include "stream.hpp"
 
+#include <limits>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -164,7 +165,19 @@ namespace xblick::detail
             compare_until.reset();
         }
         newest_stamp = stamp;
-        if (fresh and keep == 0)  // with keep a replaced sample stays in recent, available to at(): not lost
+        if (depth > 1)
+        {
+            queue.push_back(made);
+            while (queue.size() > depth)
+            {
+                queue.pop_front();
+                if (keep == 0)
+                {
+                    ++overwritten;
+                }
+            }
+        }
+        else if (fresh and keep == 0)  // with keep a replaced sample stays in recent, available to at(): not lost
         {
             ++overwritten;
         }
@@ -207,6 +220,13 @@ namespace xblick::detail
         {
             return nullptr;
         }
+        if (consume and depth > 1)
+        {
+            std::shared_ptr<const Item> oldest = std::move(queue.front());
+            queue.pop_front();
+            fresh = not queue.empty();
+            return oldest;
+        }
         if (consume)
         {
             fresh = false;
@@ -234,7 +254,7 @@ namespace xblick::detail
                                                    const p::MessageType& type, ros::Reads reads,
                                                    std::shared_ptr<Latest> latest, int route, Transport transport,
                                                    std::optional<bool> strict, std::optional<int> cuda_device,
-                                                   const std::vector<ros::Token>& publishers)
+                                                   const std::vector<ros::Token>& publishers, const ros::Qos& qos)
     {
         const std::shared_ptr<ros::Ros> part = ros::of(session);
         const std::string reader_hash = ros::hash_of(std::string(type.name));
@@ -249,7 +269,7 @@ namespace xblick::detail
                     made->receiver = receiver;
                     latest->offer(std::move(made), route);
                 },
-                *cuda_device, publishers, ros::kStreamQos, strict);
+                *cuda_device, publishers, qos, strict);
         }
         return std::make_unique<ros::Subscriber>(
             session, *part, part->node(), topic, std::string(type.name),
@@ -258,7 +278,7 @@ namespace xblick::detail
                 made->reader_hash = reader_hash;
                 latest->offer(std::move(made), route);
             },
-            ros::kStreamQos, reads, strict);
+            qos, reads, strict);
     }
 
     std::optional<int> ros_cuda_device(const p::MessageType& type, std::optional<int> cuda_device)
@@ -364,7 +384,7 @@ namespace xblick::detail
 
     Subscription::Subscription(zenoh::Session& session, std::string kind, Setup setup, Transport local,
                                Transport remote, std::optional<int> cuda_device, std::optional<Transport> remote_else,
-                               std::optional<bool> strict, Used used)
+                               std::optional<bool> strict, std::size_t queue_depth, Used used)
         : session_(session),
           base_(std::move(setup.base)),
           kind_(std::move(kind)),
@@ -374,8 +394,15 @@ namespace xblick::detail
           remote_else_(remote_else),
           cuda_device_(cuda_device),
           strict_(strict),
+          queue_depth_(queue_depth),
           host_(host_id())
     {
+        if (queue_depth_ < 1 or queue_depth_ > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        {
+            throw std::invalid_argument(base_ + ": queue_depth " + std::to_string(queue_depth_) +
+                                        ": a reader keeps at least 1 sample");
+        }
+        latest_->depth = queue_depth_;  // before any reader is made
         forms_ = std::move(setup.forms);
         ros_topic_ = setup.ros_topic;
         used_ = std::move(used);
@@ -482,7 +509,8 @@ namespace xblick::detail
                                     stock and form->reads == ros::Reads::Bytes
                                         ? ros_cuda_device(*form->type, cuda_device_)
                                         : std::nullopt,
-                                    graph_ ? graph_->publishers(form->topic) : std::vector<ros::Token>{});
+                                    graph_ ? graph_->publishers(form->topic) : std::vector<ros::Token>{},
+                                    ros::kStreamQos.with_depth(static_cast<int>(queue_depth_)));
             transport_ = t;
             using_ = std::make_pair(t, stock);
             stock_.store(stock);

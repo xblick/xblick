@@ -13,13 +13,13 @@ the next on the same machine.
 ## The idea: write once, tell everyone where
 
 The publisher writes each frame once into memory that all processes on the host can open. It then sends a small
-message, the *descriptor*, which states where the frame is. A reader receives the descriptor and reads the frame in
+message, the *ring note*, which states where the frame is. A reader receives the note and reads the frame in
 place.
 
 ```mermaid
 flowchart LR
   P[Publisher] -- "1. writes the frame" --> R[("Ring: 32 slots")]
-  P -- "2. sends a descriptor (slot 7, counter 41)" --> A[Reader A]
+  P -- "2. sends a ring note (slot 7, counter 41)" --> A[Reader A]
   P -- "2." --> B[Reader B]
   A -- "3. reads slot 7" --> R
   B -- "3. reads slot 7" --> R
@@ -44,7 +44,7 @@ and leaves it on the tray. After 32 frames the publisher reuses the first slot.
 
 The publisher never waits for a reader. A slow reader can therefore find that the publisher has already replaced the
 frame it wanted. Each slot has a counter for this case, a *sequence lock*. The publisher increments the counter when
-it starts to write and again when it has finished. A reader compares the counter with the value in the descriptor
+it starts to write and again when it has finished. A reader compares the counter with the value in the note
 before and after it reads. If the counter changed, the reader discards the frame and counts it as `stale`. A reader
 therefore never returns a frame that mixes two images.
 
@@ -64,11 +64,13 @@ ring and its readers.
 Both rings are Durchblick's own. They do not use [Zenoh's shared
 memory](https://docs.rs/zenoh/1.10.1/zenoh/shm/index.html).
 
-Both kinds use the same slots, counters and descriptors. [Frames on the GPU](gpu-frames.md) explains what is
+Both kinds use the same slots, counters and notes. [Frames on the GPU](gpu-frames.md) explains what is
 different for the CUDA ring.
 
-A ring exists on one host. The topic of its descriptors therefore ends with the id of that host, and a reader
-subscribes to the topic of its own host. A descriptor never travels to another machine.
+A ring exists on one host. Its notes travel on an [address](addresses.md) below the key of the stream's
+`image_raw` or `cloud`, which the ring readers of every PC share. Each note names the PC id of its ring, and a reader
+drops a note of another PC. A stock ROS reader never listens on that address. The note is the message
+`xblick_msgs/msg/ShmImage` or `CudaImage`, and for a cloud `ShmPointCloud2` or `CudaPointCloud2`.
 
 ## Copy or view
 
@@ -98,7 +100,7 @@ periods.
 
 ## What follows for your node
 
-- Read a frame soon after its descriptor arrives. A subscriber does this for you when you call `latest()`.
+- Read a frame soon after its note arrives. A subscriber does this for you when you call `latest()`.
 - A node that pairs two streams reads the partner frame when it takes the primary frame. The
   [pairing guide](../guides/pairing-streams.md) shows the classes for this.
 - A stale frame is normal under load. A reader reports the count in its statistics, and the node goes on.
@@ -126,7 +128,7 @@ creates the ring, and does nothing with it per frame.
 | --- | --- | --- |
 | creator living | the recorded creator runs and holds the lock | keeps the ring |
 | creator gone | the lock is free, and the recorded creator has ended | removes the ring if no process maps it |
-| unknown | the ring has no creator record. Programs of 0.5.11 and older write such rings. | keeps the ring |
+| unknown | the ring has no creator record. Old programs write such rings. | keeps the ring |
 | lock held | a process other than the recorded creator holds the lock | keeps the ring |
 | another user's | the ring belongs to another user | keeps the ring |
 
@@ -154,6 +156,7 @@ such a subscriber as a process that maps the ring. End or restart that subscribe
 ## Related pages
 
 - [Transports](transports.md): how a subscriber chooses between a ring and the network.
+- [Addresses](addresses.md): where the ring notes travel.
 - [Frames on the GPU](gpu-frames.md): the CUDA ring.
 - `cpp/include/xblick/ring.hpp`: the layout of a host ring, the creator record, the creator lock and the sequence lock.
 - [Command line](../reference/cli.md#xblick-clean-rings-): `xblick clean`.

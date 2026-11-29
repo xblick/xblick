@@ -10,7 +10,7 @@ Images, point clouds, detections, transforms, diagnostics and parameters travel 
 of ROS 2, in little-endian byte order with the 4-byte encapsulation header. The bytes are identical to the bytes that
 ROS 2 writes.
 
-Two other kinds of payload exist. The message types that Durchblick defines, such as the descriptors of the rings,
+Two other kinds of payload exist. The message types that Durchblick defines, such as the notes of the rings,
 are CDR as well ([below](#one-definition-with-hashes)). Records and events are JSON. These are the info record of
 a stream, the program record, the events of a simulation, the send counts of a blocking publisher and the status of
 the recorder.
@@ -86,13 +86,14 @@ the program. It never contains the environment. Durchblick's programs take secre
 pass a secret as an argument.
 
 `xblick router` writes the same record into its Zenoh metadata. The admin space of the router shows it under
-`metadata`. A program of Durchblick 0.5.8 or older and any other Zenoh program declare nothing. They keep working,
-and the terminal interface shows `–` as their program.
+`metadata`. A stock ROS node and any other Zenoh program declare nothing. They keep working, and the terminal
+interface shows `–` as their program. Our readers tell a publisher of ours from a stock one by this record.
 
 ## A command's node and deadline
 
-A command is a query that makes a node act: a parameter set, a controller manager's command, a torque step or a
-command to the record and play node. Before a command, the caller reads the same node, and the command goes to the
+A command is a request that makes a node act: a parameter set, a controller manager's command, a torque step or a
+command to the record and play node. The first three are ROS services, and the attachments below follow ROS's 33
+bytes. The record and play node's commands are queries on its own key. Before a command, the caller reads the same node, and the command goes to the
 node that answered. Three attachments carry what the node and the caller need for that. Each JSON object has the
 field `xblick_command`, which holds the version 1.
 
@@ -134,7 +135,7 @@ These rules decide how a receiver reads an attachment, the same in Python and C+
 
 A read answer without the reply attachment means only that its receiver does not take part, whatever its version.
 The identity is the session's Zenoh id, which is random unless a Zenoh configuration sets `id`. Two programs given
-the same id count as one node. A program older than 0.5.13 sends none of these attachments and reads none. The
+the same id count as one node. The
 [Python reference](../reference/python-api.md#node-and-deadline) explains the clocks and what the caller may claim.
 
 ## ROS 2 on rmw_zenoh
@@ -169,10 +170,12 @@ These rules decide how the parts work together:
   `backends:cpu:`. A byte reader reads the key and `<key>/_buf_cpu`, because a stock publisher uses the key until it
   has seen every reader. A stock reader with another backends part, such as `backends:cuda:`, gets its data on
   `<key>/_buf/<its gid>`: a CUDA buffer's descriptor where the GPU link applies, else the bytes
-  ([GPU frames for ROS readers](../integrations/ros2.md#gpu-frames-for-ros-readers)).
+  ([GPU frames for ROS readers](../integrations/ros2.md#gpu-frames-for-ros-readers)). [Addresses](addresses.md)
+  explains these keys.
 
 ## Related pages
 
 - [Durchblick and ROS 2](../integrations/ros2.md): what is compatible with ROS 2 and what our programs add.
 - [Topic reference](../reference/topics.md): which type travels on which topic.
+- [Addresses](addresses.md): the keys below a topic of a buffer type.
 - [Development](../project/development.md): what you must do when you change a message.

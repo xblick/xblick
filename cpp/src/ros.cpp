@@ -697,9 +697,15 @@ namespace xblick::ros
              "RIHS01_5e93a401067be8f1b67f6bffaba5189d62a727933f619978e2973ea3e3bbf8f1"},
             {"xblick_msgs/srv/GetConfigFile",
              "RIHS01_f72d342dc0d297c924ad249fc0dee0315aab43b39c09ef0fd91cf626e9a8eb7e"},
-            // TODO: controller_manager_msgs/srv/ListControllers, SwitchController, UnloadController: their hashes are
-            // computed from our definitions (David's decision 2), which the repository does not hold yet (C++ has no
-            // controller manager; Python's table will have them).
+            // controller_manager_msgs: Python's ros.service_hash of our definitions in msgdefs.py (the spec's rule
+            // 8.7); C++ has no controller manager, the robot bridge serves these services. tests/test_cpp_hashes.py
+            // compares every constant of this table with Python's ros.TYPE_HASHES
+            {"controller_manager_msgs/srv/ListControllers",
+             "RIHS01_4f8e36bb1fa5afdeba45c2d56ae6a2097b1493a253f961dd6290c085033bd189"},
+            {"controller_manager_msgs/srv/SwitchController",
+             "RIHS01_d4ad10aa5da7808bc522d55d4123d8ef79de73d049d165639d7663ac37cc9895"},
+            {"controller_manager_msgs/srv/UnloadController",
+             "RIHS01_4055728e84c041348648d7f808c6681562000e3a9ce9fbb42c3350df25773f16"},
         };
         return table;
     }
