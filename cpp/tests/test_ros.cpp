@@ -345,12 +345,12 @@ namespace
             return std::string();
         });
         const std::string type = "rcl_interfaces/srv/SetParameters";
-        zenoh::Session::QueryableOptions options;
-        options.complete = true;  // as a ROS service
+        zenoh::Session::QueryableOptions qoptions;
+        qoptions.complete = true;  // a ROS service (ros::data_key), as ros::Service
         auto other = session.declare_queryable(
             zenoh::KeyExpr(ros::data_key(kDomain, "/i6/probe/set_parameters", type, ros::hash_of(type))),
             [](const zenoh::Query& query) { query.reply_err(zenoh::Bytes(std::string("a second node: an error"))); },
-            zenoh::closures::none, std::move(options));
+            zenoh::closures::none, std::move(qoptions));
         xblick::ParameterClient client(session, "i6/probe");
         bool several = false;
         std::string what;
