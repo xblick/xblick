@@ -737,6 +737,9 @@ _START = re.compile(r"[0-9a-f]{16}")
 PLAIN, NO_COMMAND, MALFORMED, NOT_TARGET_CASE = "plain", "no_command", "malformed", "not_target"
 UNKNOWN_PUBLISHER, EXPIRED_CASE, AHEAD, COUNT, OTHER_HASH = "unknown_publisher", "expired", "ahead", "count", "hash"
 STOPPED = "stopped"  # the reader stopped taking commands: its callback failed (spec 9.10.5; C++ kTopicStopped)
+# the reader holds another publisher: one publisher's commands at a time (spec 9.10.4 rule 3; C++ kTopicBusy)
+BUSY = "busy"
+COMMAND_HOLD_NS = 3 * 10**9  # a reader's hold of a publisher that sent nothing it took for this long ends (9.10.4)
 # a command reader's own cases (spec 9.10.4, 9.10.5; C++ kTopicPayload, kTopicAge, kTopicStale, kTopicLate,
 # kTopicOverrun, kTopicClosed): the payload does not decode, its stamp is too old or does not advance, its deadline
 # when the command is called, the oldest command dropped from a full queue, the reader closed with it queued

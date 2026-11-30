@@ -286,14 +286,31 @@ clock (`zid`, `clock_ns`), the refusals per publisher (`refused/<gid>` = `<count
 Publish them from the reader's own session: a sender takes a clock only from a status whose publisher ROS's graph
 announces with that `zid`.
 
+A reader takes the commands of one sender at a time. The first sender whose command it takes holds it; the commands
+of every other sender are refused `busy` (`kTopicBusy`), until the holder's publisher token goes or no command of it
+was taken for 3 s (`kCommandHoldNs`). One session has one reader of a topic: a second `CommandReader` of the topic is
+refused (`RosError`) while the first takes commands.
+
+The duties of the application that owns a `CommandReader`:
+
+- Publish `status_values()` in the controller's status more often than every 2 s (`kClockFresh`), from the reader's
+  session, and from the place where the commands are consumed, the control loop. The status tells senders that the
+  reader takes commands: a status thread that goes on while the control loop stalls keeps senders sending, and their
+  commands then pile up and are refused `overrun` and `late`.
+- A program that takes with `take()` instead of `execute()` runs the command itself. When its own code fails, it
+  calls `stop(why)`; otherwise the reader never stops and its senders go on.
+- Take one command per control cycle. `while (reader.execute(...)) {}` would run every waiting command in one cycle,
+  the older ones first. A controller that wants only the newest command takes until `take()` gives none and acts on
+  the last one; the ones before it were taken and had no effect, which is then its own choice.
+
 ```cpp
 ros::CommandReader reader(session, *part, part->node(), "/robot/controller/arms/command",
                           "moveit_msgs/msg/RobotState");
-// in the control loop: each command still within its deadline, in arrival order, decoded and checked
-while (reader.execute([&](const ros::Command& c) { act(c.message); }))
-{
-}
-// at the status rate: the status on /robot/controller/arms/status
+// in the control loop, once per cycle: the next command still within its deadline, in arrival order, decoded and
+// checked; an exception of the lambda stops the reader and is rethrown
+reader.execute([&](const ros::Command& c) { set_target(c.message); });
+step_controller();
+// in the same loop, at the status rate (more often than every 2 s): the status on /robot/controller/arms/status
 for (const auto& [key, value] : reader.status_values())
 {
     status.values.push_back({key, value});
@@ -306,10 +323,23 @@ passed. It must put `ros::clock_values(zid)` and `Subscriber::status_values()` i
 
 `ros::CommandSender` sends such commands. It follows the reader's clock in the status of `ros::status_topic_of(topic)`
 and puts the object with a deadline `lead` ahead and its `start()`. `put()` returns false when it sends nothing:
-while no reader is matched, no reader's clock came within 2 s, several readers' clocks came and `target` names none,
-the deadline is out of range, or the put found no subscriber. It then counts the command in `unsent()`, says why in
-`last_unsent()` and writes one line at most every 5 s. A status whose publisher is not announced with its `zid` gives
-no clock (`ignored_statuses()`). `refused_by_reader()` gives the reader's last word on this sender's refused commands.
+- no reader is matched (the reason says when the session is connected to no router and no peer);
+- no reader's clock came within 2 s;
+- the reader's session announces no subscription token on the command topic;
+- the reader's status says `commands_stopped`;
+- several readers' clocks came and `target` names none, or the sender names none and saw two clocks at once before;
+- the sender's binding ended (below);
+- the deadline is out of range, or the put found no subscriber.
+
+It then counts the command in `unsent()`, says why in `last_unsent()` and writes one line at most every 5 s. A status
+whose publisher is not announced with its `zid` gives no clock (`ignored_statuses()`). `refused_by_reader()` gives the
+reader's last word on this sender's refused commands.
+
+A sender is bound to one reader: to `target` from the start, else to the reader its first command went to
+(`bound()`, `bound_node()`). It never moves to another reader by itself. When that reader's subscription token goes,
+its status says `commands_stopped`, or it refuses this sender as `busy` (another sender holds it), the binding ends
+(`binding_ended()`, one line) and every later `put()` returns false with a reason that names the bound session and
+how to go on: a new sender that names the reader meant, or `rebind(node)` on purpose.
 `put()` may be called from several threads. One line names the readers when more than one subscribes. The object
 proves nothing about the sender ([Commands](../integrations/ros2.md#commands)).
 

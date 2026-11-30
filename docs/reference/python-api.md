@@ -249,12 +249,38 @@ one it took, so an older command never follows a newer one. `send` stamps with t
 `stamp_ns`.
 
 The deadline lies `lead` s ahead (default 0.25 s) on the controller's clock, which the publisher reads from the
-controller's status. `send` sends nothing while no controller is matched, or while no status with its clock came
-within 2 s; it then returns None in place of the stamp, counts the command in `unsent` and says it in one warning
-line at most every 5 s. `ready(timeout)` waits until commands can go out. `status()` gives `matched`, the readers'
-nodes, `sent`, `unsent`, the last reason (`last_unsent`), the publisher's `start`, `ignored_statuses` and
-`refused_by_reader`. When two controllers' statuses come on one topic, name the one meant with `node` (its session's
-Zenoh id); without it nothing is sent. A status counts only when its publisher is announced in ROS's graph with the
+controller's status. `send` returns None in place of the stamp, counts the command in `unsent` and says it in one
+warning line at most every 5 s, in each of these cases:
+
+- no controller is matched (the reason says when the session is connected to no router and no peer);
+- no status with the controller's clock came within 2 s;
+- the controller's session announces no subscription to the command topic (a recorder or a tap does not count);
+- the controller's reader stopped taking commands (`commands_stopped` in its status);
+- two controllers' clocks come and `node` names neither, or the publisher names no `node` and saw two clocks at
+  once before;
+- the publisher's binding to its controller ended (below);
+- the deadline is out of range, or the controller went in the instant of the put.
+
+`ready(timeout)` waits until commands can go out. `status()` gives `matched`, the readers' nodes, `sent`, `unsent`,
+the last reason (`last_unsent`), the publisher's `start`, `ignored_statuses`, `refused_by_reader`, and the binding:
+`bound` (the controller's session), `bound_node` and `binding_ended`. When two controllers' statuses come on one
+topic, name the one meant with `node` (its session's Zenoh id); without it nothing is sent.
+
+A publisher is bound to one controller: to `node` from the start, else to the controller its first command went to.
+It never moves to another controller by itself. When that controller's command reader goes (it closed, or its
+program ended), stops taking commands, or refuses this publisher as `busy`, every later `send` returns None with a
+reason that names the controller's session and how to go on: make a new publisher that names the controller meant,
+or call `rebind(node)` on purpose. A simulation and a robot that run one robot and controller name on one domain
+therefore never swap under a running client. A publisher without `node` that has seen two controllers' clocks at
+once never binds by itself, also when one of them goes.
+
+A controller takes the commands of one publisher at a time. The first publisher whose command it takes holds it;
+the commands of any other publisher are refused `busy`, and that publisher says so in one warning line and sends no
+more (its `send` returns None). The hold ends when the holder's publisher goes or when it sent nothing for 3 s. Two
+users who start the same sending program, or an old instance left in a terminal, never have their commands
+interleaved: the second one's `send` returns None.
+
+A status counts only when its publisher is announced in ROS's graph with the
 session that the status names: a raw put, a playback of a recorded status or a status that names another session is
 ignored, counted in `ignored_statuses` and said in one line per publisher. The controller's refusals of this
 publisher's commands, which its status carries, show in `refused_by_reader` (`<count> <case> (reader session
@@ -275,7 +301,8 @@ What the command object adds to each class:
   newest target. `close()` refuses the commands still waiting as `closed`, counted and said in one line. Each
   refusal's reason names its case and publisher, `(<case>, publisher <8 hex digits>)`; the payload's cases are
   `payload`, `age` and `stale` on receipt, and `late` and `age` right before the callback. C++'s
-  `ros::CommandReader` gives each sample the same case.
+  `ros::CommandReader` gives each sample the same case. A second `CommandSubscriber` of one controller in one
+  session is refused (`RosError`) while the first takes commands: both would run every command.
 - `ControllerPublisher.status(values)`: puts `zid` and `clock_ns` into the status, the clock that senders follow,
   and the session's command readers' refusals per publisher (`refused/<gid>`) and `commands_stopped`.
 

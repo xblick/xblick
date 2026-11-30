@@ -147,6 +147,16 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
   newest commands as `full`); Python's queue has the same bound (`depth`, 64; it had none), and an exception of
   `on_refused` no longer stops the Python reader. Destroying a C++ reader is safe against a refusal in Zenoh's thread,
   refuses the waiting commands as `closed`, and `execute()` runs one command at a time.
+- A command sender is bound to the reader of its first command, or the one it names, and never moves to another by
+  itself: it moved to a second controller on the domain when the first one stopped or ended. When its reader goes,
+  stops, or refuses it as `busy`, its commands are not sent until a new sender or `rebind(node)`; a sender that saw
+  two readers' clocks at once never binds by itself (Python and C++; `status()` and C++ `bound()` report the binding).
+- A command reader takes the commands of one sender at a time and refuses the others `busy` (`kTopicBusy`) until the
+  holder's publisher goes or it sent nothing for 3 s; it took two senders' commands interleaved. A second command
+  reader of one topic in one session is refused.
+- A sender's clock of its reader is fresh on `CLOCK_BOOTTIME`, the deadline's clock (a status from before a suspend
+  counted as fresh), and its line for an unmatched topic says when the session has no router and no peer instead of
+  naming `ROS_DOMAIN_ID`.
 - `xblick play` of a rosbag2 refuses, with the reason, a service's event topic and an action's topics, whose schema rosbag2 writes as the service's or action's definition, and a schema without a field of its own; a full type name in a schema part keeps its `srv` or `action`.
 
 ### Known limit
