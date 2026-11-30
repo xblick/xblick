@@ -2211,6 +2211,10 @@ namespace xblick::ros
         Refusals unannounced;  // the refusals of gids that no publisher token names: one total (spec 9.10.6)
         std::map<Gid, std::chrono::steady_clock::time_point> taken_at;  // when a command of the gid was last taken
         std::optional<std::string> stopped;  // why the reader takes no more commands (stop_commands)
+        // the publisher this reader holds (spec 9.10.4 rule 3) and when a command of it was last taken (command
+        // clock); every other publisher's commands are refused kTopicBusy meanwhile
+        std::optional<Gid> holder;
+        std::int64_t held_ns = 0;
         std::map<Gid, std::pair<std::string, std::string>> announced;  // gid -> (zid, fully qualified node)
         std::map<std::string, Gid> announced_keys;
         std::set<std::pair<std::string, Gid>> said_case;
@@ -2419,14 +2423,41 @@ namespace xblick::ros
 
         // The count check of spec 9.10.4, and the count stored when it passes, under one lock with a look at the
         // token (one that went since the publisher check leaves nothing behind): the first count of a chain (gid,
-        // start) is taken, a later one must be above the chain's last and at most kTopicMaxCountStep above it.
+        // start) is taken, a later one must be above the chain's last and at most kTopicMaxCountStep above it. Before
+        // the count, the hold (spec 9.10.4 rule 3): while the reader holds another publisher, kTopicBusy.
+        // TODO(David): whether a reader option permits several named senders at once (now: one publisher at a time).
         std::optional<CommandRefusal> take_count(const Gid& gid, const std::string& start, std::int64_t count)
+        {
+            std::optional<Gid> took_over;
+            auto refusal = take_count_locked(gid, start, count, took_over);
+            if (took_over)
+            {
+                say(topic + ": this reader now takes the commands of publisher " + hex_of(gid) + "; publisher " +
+                    hex_of(*took_over) + ", which it held, sent nothing for " +
+                    std::to_string(kCommandHoldNs / 1000000000) + " s, and its later commands are refused busy (spec "
+                    "9.10.4)");
+            }
+            return refusal;
+        }
+
+        std::optional<CommandRefusal> take_count_locked(const Gid& gid, const std::string& start, std::int64_t count,
+                                                        std::optional<Gid>& took_over)
         {
             std::lock_guard lock(mutex);
             if (not announced.count(gid))
             {
                 return CommandRefusal{std::string(kTopicUnknownPublisher),
                                       "its publisher's token went while it was checked"};
+            }
+            const std::int64_t now = command_clock_ns();
+            if (holder and *holder != gid and now - held_ns <= kCommandHoldNs)
+            {
+                const auto it = announced.find(*holder);
+                const std::string node = it == announced.end() ? "" : ", node " + it->second.second;
+                return CommandRefusal{std::string(kTopicBusy),
+                                      "this reader takes the commands of publisher " + hex_of(*holder) + node +
+                                          ": one publisher at a time, until its token goes or it sends nothing for " +
+                                          std::to_string(kCommandHoldNs / 1000000000) + " s"};
             }
             auto& chains = counts[gid];
             const auto it = std::find_if(chains.begin(), chains.end(), [&](const auto& c) { return c.first == start; });
@@ -2456,6 +2487,12 @@ namespace xblick::ros
             {
                 chains.erase(chains.begin());
             }
+            if (not holder or *holder != gid)  // the first publisher taken, or one after a hold that ended
+            {
+                took_over = holder;
+                holder = gid;
+            }
+            held_ns = now;
             return std::nullopt;
         }
 
@@ -2488,6 +2525,10 @@ namespace xblick::ros
                     counts.erase(g);
                     refusals.erase(g);
                     taken_at.erase(g);
+                    if (holder and *holder == g)  // the hold ends with the holder's token (spec 9.10.4 rule 3)
+                    {
+                        holder.reset();
+                    }
                     for (auto said = said_case.begin(); said != said_case.end();)
                     {
                         said = said->second == g ? said_case.erase(said) : std::next(said);
@@ -3124,11 +3165,23 @@ namespace xblick::ros
         std::uint64_t ignored = 0;
         // per reader session (spec 9.10.6): its refusals of this sender's gid, of unannounced gids, and its stop
         std::map<std::string, std::string> refused, unannounced;
-        std::map<std::string, std::pair<std::chrono::steady_clock::time_point, std::string>> stopped;
-        std::optional<std::string> last_node;  // the reader session the last command went to
+        // times on the deadline's clock (command_clock_ns, CLOCK_BOOTTIME): a status from before a suspend is not
+        // fresh after it
+        std::map<std::string, std::pair<std::int64_t, std::string>> stopped;
         std::function<Gid()> own_gid;
         // per reader session: (when the status came, its clock minus this PC's), those of the last kClockFresh
-        std::map<std::string, std::deque<std::pair<std::chrono::steady_clock::time_point, std::int64_t>>> offsets;
+        std::map<std::string, std::deque<std::pair<std::int64_t, std::int64_t>>> offsets;
+        // the sessions of the first two or more readers' clocks fresh at once, kept for good (a sender that names no
+        // reader then never binds by itself)
+        std::vector<std::string> several;
+        // the binding (spec 9.10.8, CommandSender's note): the bound reader's subscription token keys when the first
+        // command went out (none before), its node, why the binding ended, and the reader's refused/<own gid> value
+        // when the sender was bound (a busy before it does not end the new binding)
+        std::optional<std::set<std::string>> bound_keys;
+        std::string bound_node;
+        std::optional<std::string> ended;
+        std::optional<std::string> refused_at_bind;
+        zenoh::Session* session = nullptr;  // the sender's (its routers and peers for the reason of "not matched")
         std::map<std::string, Token> tokens;  // the readers' subscription tokens
         std::set<std::string> warned_readers;
         std::uint64_t sent = 0, unsent = 0, unsent_since_line = 0;
@@ -3203,7 +3256,7 @@ namespace xblick::ros
         void on_status(std::span<const std::uint8_t> payload, const Received& received)
         {
             const std::int64_t now_ns = command_clock_ns();
-            const auto at = std::chrono::steady_clock::now();
+            const std::int64_t at = now_ns;
             static const std::regex digits("[0-9]{1,18}");
             std::optional<std::string> token_zid;
             {
@@ -3269,20 +3322,77 @@ namespace xblick::ros
                     kept.emplace_back(at, std::stoll(clock) - now_ns);
                     for (auto z = offsets.begin(); z != offsets.end();)  // every clock: one that stopped is forgotten
                     {
-                        while (not z->second.empty() and z->second.front().first < at - kClockFresh)
+                        while (not z->second.empty() and z->second.front().first < at - fresh_ns())
                         {
                             z->second.pop_front();
                         }
                         z = z->second.empty() ? offsets.erase(z) : std::next(z);
+                    }
+                    if (offsets.size() > 1 and several.empty())
+                    {
+                        for (const auto& [z, kept] : offsets)
+                        {
+                            several.push_back(z);
+                        }
                     }
                 }
                 reader_state(zid_of, stopped_why, unannounced_of, refusals);
             }
         }
 
+        static std::int64_t fresh_ns() { return std::chrono::nanoseconds(kClockFresh).count(); }
+
         bool is_target(const std::string& zid) const  // under mutex
         {
-            return target ? zid == *target : (last_node and zid == *last_node);
+            return target and zid == *target;
+        }
+
+        // The binding ends for good (CommandSender's note), said in one line. Under mutex.
+        void end(const std::string& why)
+        {
+            if (ended or not bound_keys)
+            {
+                return;
+            }
+            ended = why;
+            say(topic + ": the binding of this sender to the reader of session " + target.value_or("") +
+                " ended: " + why + "; its later commands are not sent (a new sender, or rebind(node) on purpose)");
+        }
+
+        // A not-sent reason of a bound sender: the session, its node, why, and how to go on.
+        std::string bound_reason(const std::string& why) const
+        {
+            std::string node, name;
+            {
+                std::lock_guard lock(mutex);
+                node = target.value_or("");
+                name = bound_node;
+            }
+            return "the sender is bound to the reader of session " + node +
+                   (name.empty() ? "" : " (node " + name + ")") +
+                   ": " + why + "; it never moves to another reader by itself: name the node meant in a new sender, "
+                                "or rebind(node) on purpose";
+        }
+
+        // The session that a sender whose binding ended (`why`) moves to by itself: none.
+        // TODO(David): a softer rule (a reader of the same fully qualified node name, after the old token went, with
+        // a warning line) would return that reader's session here; target_now() then binds the sender to it.
+        std::optional<std::string> successor(const std::string& why) const
+        {
+            (void)why;
+            return std::nullopt;
+        }
+
+        // Why no subscriber is matched, as far as this session knows (spec 9.10.8).
+        std::string unmatched() const
+        {
+            if (session != nullptr and session->get_routers_z_id().empty() and session->get_peers_z_id().empty())
+            {
+                return "no reader of the command topic is matched: this session is connected to no router and no "
+                       "peer now (its link or its router is down)";
+            }
+            return "no reader of the command topic is matched: none on this ROS domain is reachable from this "
+                   "session (the controller is not up, or it runs with another ROS_DOMAIN_ID)";
         }
 
         // A status of the reader of session zid (spec 9.10.6): its stop (its clock is forgotten at once), its count of
@@ -3298,7 +3408,7 @@ namespace xblick::ros
                 std::lock_guard lock(mutex);
                 if (stopped_why)
                 {
-                    stopped[zid] = {std::chrono::steady_clock::now(), *stopped_why};
+                    stopped[zid] = {command_clock_ns(), *stopped_why};
                     offsets.erase(zid);
                 }
                 else
@@ -3315,8 +3425,25 @@ namespace xblick::ros
                     say_refusal = (kase != "not_target" or is_target(zid)) and not said_refusal.count({zid, kase}) and
                                   said_refusal.size() < kMaxSaid and said_refusal.insert({zid, kase}).second;
                 }
+                if (is_target(zid) and bound_keys)  // a stop or a busy refusal of the bound reader ends the binding
+                {
+                    if (stopped_why)
+                    {
+                        end("it stopped taking commands: " + *stopped_why);
+                    }
+                    else if (refusals and kase == kTopicBusy and refusals != refused_at_bind)
+                    {
+                        end("it refuses this sender's commands as busy: it takes the commands of another sender");
+                    }
+                }
             }
-            if (say_refusal)
+            if (say_refusal and kase == kTopicBusy)
+            {
+                say(topic + ": the reader of session " + zid + " refused " + count + " command(s) of this sender as "
+                            "busy: it takes the commands of another sender (spec 9.10.4); this sender sends it no "
+                            "more commands (rebind() on purpose, or a new sender)");
+            }
+            else if (say_refusal)
             {
                 say(topic + ": the reader of session " + zid + " refused " + count + " command(s) of this sender, "
                             "the last as " + kase + " (its status, spec 9.10.6)");
@@ -3343,6 +3470,10 @@ namespace xblick::ros
                 else
                 {
                     tokens.erase(key);
+                    if (bound_keys and bound_keys->erase(key) and bound_keys->empty())
+                    {
+                        end("its subscription token went (the reader closed, or its program ended or restarted)");
+                    }
                 }
                 for (const auto& [k, t] : tokens)
                 {
@@ -3364,17 +3495,42 @@ namespace xblick::ros
                         "refuse it (spec 9.10)");
         }
 
+        // Why the binding ended, with how to go on; none while it holds (a successor would rebind: none, TODO above).
+        std::optional<std::string> ended_reason() const
+        {
+            std::optional<std::string> why;
+            {
+                std::lock_guard lock(mutex);
+                why = ended;
+            }
+            if (not why or successor(*why))
+            {
+                return std::nullopt;
+            }
+            return bound_reason(*why);
+        }
+
         std::variant<std::pair<std::string, std::int64_t>, std::string> target_now() const
         {
-            const auto at = std::chrono::steady_clock::now();
+            if (auto why = ended_reason())
+            {
+                return *why;
+            }
+            const std::int64_t at = command_clock_ns();
             std::map<std::string, std::int64_t> fresh;
             std::map<std::string, std::string> stopped_now;
             std::set<std::string> visible;  // the sessions that announce a subscription to the command topic
+            std::optional<std::string> target;
+            std::vector<std::string> seen_several;
+            bool sent_once = false;
             {
                 std::lock_guard lock(mutex);
+                target = this->target;
+                seen_several = several;
+                sent_once = bound_keys.has_value();
                 for (const auto& [z, entry] : stopped)
                 {
-                    if (entry.first >= at - kClockFresh)
+                    if (entry.first >= at - fresh_ns())
                     {
                         stopped_now[z] = entry.second;
                     }
@@ -3385,7 +3541,7 @@ namespace xblick::ros
                 }
                 for (const auto& [z, kept] : offsets)
                 {
-                    if (not kept.empty() and kept.back().first >= at - kClockFresh)
+                    if (not kept.empty() and kept.back().first >= at - fresh_ns())
                     {
                         std::int64_t best = kept.front().second;
                         for (const auto& [when, offset] : kept)
@@ -3400,18 +3556,20 @@ namespace xblick::ros
             const std::string status = status_topic_of(topic);
             // Zenoh's matching counts any subscriber (a recorder, a tap, ros2 topic echo): the target's session must
             // announce a subscription to the command topic in ROS's graph (spec 9.10.8)
+            const auto bound = [&](const std::string& why) { return sent_once ? bound_reason(why) : why; };
             const auto checked = [&](const std::pair<std::string, std::int64_t>& found)
                 -> std::variant<std::pair<std::string, std::int64_t>, std::string> {
                 if (not visible.count(found.first))
                 {
-                    return "no subscription token of session " + found.first + " on the command topic in ROS's "
-                           "graph (its command reader is closed or not made; another subscriber does not count)";
+                    return bound("no subscription token of session " + found.first + " on the command topic in "
+                                 "ROS's graph (its command reader is closed or not made; another subscriber does not "
+                                 "count)");
                 }
                 return found;
             };
             if (target and stopped_now.count(*target))
             {
-                return "the reader of session " + *target + " stopped taking commands: " + stopped_now[*target];
+                return bound("the reader of session " + *target + " stopped taking commands: " + stopped_now[*target]);
             }
             if (not target and fresh.empty() and stopped_now.size() == 1)
             {
@@ -3425,8 +3583,20 @@ namespace xblick::ros
                 {
                     return checked(*it);
                 }
-                return "no clock of the reader of session " + *target + " on " + status + " within " + within +
-                       " (its status stopped, or it is not up)";
+                return bound("no clock of the reader of session " + *target + " on " + status + " within " + within +
+                             " (its status stopped, or it is not up)");
+            }
+            if (fresh.size() == 1 and not seen_several.empty())  // one fresh clock now, two were fresh at once before
+            {
+                std::string zids;
+                for (const std::string& z : seen_several)
+                {
+                    zids += (zids.empty() ? "" : ", ") + z;
+                }
+                return "readers' clocks of " + std::to_string(seen_several.size()) +
+                       " sessions were fresh at once on " +
+                       status + " (" + zids + "): a sender that names no node then never binds by itself, also when "
+                       "one of them goes; name the one the commands are meant for (node)";
             }
             if (fresh.size() == 1)
             {
@@ -3461,6 +3631,7 @@ namespace xblick::ros
         state_->zid = session.get_zid().to_string();
         state_->target = std::move(target);
         state_->lead_ns = lead.count();
+        state_->session = &session;
         {
             std::random_device random;  // 64 bits: the sender's start (spec 9.10.1)
             const std::uint64_t bits = (static_cast<std::uint64_t>(random()) << 32) ^ random();
@@ -3546,10 +3717,13 @@ namespace xblick::ros
 
     bool CommandSender::put(std::span<const std::uint8_t> payload, const std::string& source)
     {
+        if (const auto why = state_->ended_reason())
+        {
+            return not_sent(*why);
+        }
         if (not publisher_->matched())
         {
-            return not_sent("no reader of the command topic is matched (a wrong ROS_DOMAIN_ID, or the controller is "
-                            "not up)");
+            return not_sent(state_->unmatched());
         }
         const auto target = state_->target_now();
         if (const auto* why = std::get_if<std::string>(&target))
@@ -3583,11 +3757,70 @@ namespace xblick::ros
         {
             return not_sent("no subscriber at the put (the reader went just then)");
         }
-        std::lock_guard lock(state_->mutex);
-        state_->count = count;
-        ++state_->sent;
-        state_->last_node = node;
+        {
+            std::lock_guard lock(state_->mutex);
+            state_->count = count;
+            ++state_->sent;
+            if (not state_->bound_keys)  // the first command to this reader: the sender is bound to it
+            {
+                state_->target = node;
+                std::set<std::string> keys, nodes;
+                for (const auto& [k, t] : state_->tokens)
+                {
+                    if (t.zid == node)
+                    {
+                        keys.insert(k);
+                        nodes.insert(t.fully_qualified_node());
+                    }
+                }
+                for (const std::string& n : nodes)
+                {
+                    state_->bound_node += (state_->bound_node.empty() ? "" : ", ") + n;
+                }
+                state_->bound_keys = keys;
+                if (keys.empty())  // the token went between target_now() and here
+                {
+                    state_->ended = "its subscription token went (the reader closed, or its program ended)";
+                }
+            }
+        }
         return true;
+    }
+
+    void CommandSender::rebind(const std::string& node)
+    {
+        std::string old;
+        {
+            std::lock_guard lock(state_->mutex);
+            old = state_->target.value_or("not bound");
+            state_->target = node;
+            state_->bound_keys.reset();
+            state_->ended.reset();
+            state_->bound_node.clear();
+            const auto it = state_->refused.find(node);
+            state_->refused_at_bind =
+                it == state_->refused.end() ? std::nullopt : std::optional<std::string>(it->second);
+        }
+        say(state_->topic + ": the sender is bound to the reader of session " + node + " on purpose (rebind; it was " +
+            old + ")");
+    }
+
+    std::optional<std::string> CommandSender::bound() const
+    {
+        std::lock_guard lock(state_->mutex);
+        return state_->target;
+    }
+
+    std::string CommandSender::bound_node() const
+    {
+        std::lock_guard lock(state_->mutex);
+        return state_->bound_node;
+    }
+
+    std::string CommandSender::binding_ended() const
+    {
+        std::lock_guard lock(state_->mutex);
+        return state_->ended.value_or("");
     }
 
     bool CommandSender::matched() const
@@ -3650,7 +3883,7 @@ namespace xblick::ros
     std::string CommandSender::refused_by_reader() const
     {
         std::lock_guard lock(state_->mutex);
-        const std::optional<std::string> reader = state_->target ? state_->target : state_->last_node;
+        const std::optional<std::string> reader = state_->target;
         if (not reader)
         {
             return {};
@@ -3662,7 +3895,7 @@ namespace xblick::ros
     std::string CommandSender::refused_unannounced() const
     {
         std::lock_guard lock(state_->mutex);
-        const std::optional<std::string> reader = state_->target ? state_->target : state_->last_node;
+        const std::optional<std::string> reader = state_->target;
         if (not reader)
         {
             return {};
@@ -3938,6 +4171,21 @@ namespace xblick::ros
         state_->depth = depth;
         state_->max_age_ns = max_age.count();
         std::weak_ptr<State> weak = state_;
+        // one command reader of a topic per session (spec 9.10.5): RosError while another one takes commands. An
+        // entry of a reader whose construction failed later says false: its state is gone with it.
+        ros_ = ros.weak_from_this();
+        if (not ros_.expired())
+        {
+            entered_ = ros.enter_command_reader(topic, [weak] {
+                const auto state = weak.lock();
+                if (not state)
+                {
+                    return false;
+                }
+                std::lock_guard lock(state->mutex);
+                return not state->closed and not state->error;
+            });
+        }
         subscriber_ = std::make_unique<Subscriber>(session, ros, node, topic, type_name,
                                                    [weak](std::vector<std::uint8_t>&& payload, const Received& r) {
                                                        if (const auto state = weak.lock())
@@ -3965,6 +4213,10 @@ namespace xblick::ros
 
     CommandReader::~CommandReader()
     {
+        if (const auto ros = ros_.lock(); ros and entered_ != 0)
+        {
+            ros->leave_command_reader(entered_);
+        }
         {
             std::unique_lock lock(state_->subscriber_mutex);  // waits for a refusal that looks at the subscriber
             state_->subscriber = nullptr;
@@ -4262,6 +4514,30 @@ namespace xblick::ros
             publisher->companion_ = ros->static_reader(session);
         }
         return publisher;
+    }
+
+    std::uint64_t Ros::enter_command_reader(const std::string& topic, std::function<bool()> taking)
+    {
+        std::lock_guard lock(command_readers_mutex_);
+        for (const auto& [id, entry] : command_readers_)
+        {
+            if (entry.first == topic and entry.second())
+            {
+                const std::string line = topic + ": a second command reader in this session is refused: one of this "
+                                                 "session takes its commands already (destroy it first; two would "
+                                                 "both run every command)";
+                say(line);
+                throw RosError(line);
+            }
+        }
+        command_readers_[++command_reader_ids_] = {topic, std::move(taking)};
+        return command_reader_ids_;
+    }
+
+    void Ros::leave_command_reader(std::uint64_t id)
+    {
+        std::lock_guard lock(command_readers_mutex_);
+        command_readers_.erase(id);
     }
 
     std::shared_ptr<Subscriber> Ros::static_reader(zenoh::Session& session)

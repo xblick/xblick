@@ -438,7 +438,7 @@ DATA_TYPES = frozenset({
     "xblick_msgs/msg/CudaImage", "xblick_msgs/msg/ShmPointCloud2", "xblick_msgs/msg/CudaPointCloud2"})
 # types that are data only on topics of these names (the last part of the played topic): a JointState elsewhere is
 # Isaac Sim's /joint_command; a DiagnosticArray on /<X>/status is a controller's status, no sensor data (spec
-# 9.10.7). TODO(David): beyond the review's list are a robot's odom and
+# 9.10.7). Decided 2026-11-29: beyond the review's list are a robot's odom and
 # wrench/<sensor>, a controller's record, a world's bodies and the JSON events and bodies of our keys.
 DATA_TOPICS = {"tf2_msgs/msg/TFMessage": ("/tf", "/tf_static")}  # data only on these whole topics, else a target
 DATA_NOT_NAMED = {"diagnostic_msgs/msg/DiagnosticArray": ("status",)}  # data but on topics of these names

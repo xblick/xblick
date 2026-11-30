@@ -366,6 +366,11 @@ namespace xblick::ros
         // (on_static_sample): one per Ros, as Python's, made by the first static publisher (tf_publisher) and shared
         // by all of them, so that it goes with the last of them, before the session.
         std::shared_ptr<Subscriber> static_reader(zenoh::Session& session);
+        // One command reader of a topic per session while it takes commands (spec 9.10.5, Python's
+        // Ros.check_command_reader): RosError, said in one line, when a reader of `topic` entered here still takes
+        // them (`taking`); else `taking` is entered and the id for leave_command_reader() returned.
+        std::uint64_t enter_command_reader(const std::string& topic, std::function<bool()> taking);
+        void leave_command_reader(std::uint64_t id);
 
     private:
         struct Duplicates;
@@ -398,6 +403,9 @@ namespace xblick::ros
         std::map<std::string, std::shared_ptr<void>> parameterless_;
         std::mutex static_reader_mutex_;  // static_reader_ (taken before graph_mutex_, never inside it)
         std::weak_ptr<Subscriber> static_reader_;
+        std::mutex command_readers_mutex_;  // command_readers_ (its `taking` takes a reader's own lock inside it)
+        std::map<std::uint64_t, std::pair<std::string, std::function<bool()>>> command_readers_;
+        std::uint64_t command_reader_ids_ = 0;
         std::jthread clock_check_;  // last: it ends first (it reads the members above)
     };
 
@@ -788,6 +796,16 @@ namespace xblick::ros
     // topic) names the status's zid; others are ignored (ignored_statuses(), one line per publisher). The reader's
     // refusals of this sender's gid in its status (spec 9.10.6) show in refused_by_reader() and one warning line per
     // reader and case. Thread-safe: the count and the put of one command go together, so counts go out in order.
+    //
+    // The binding (spec 9.10.8), as Python's: the sender is bound to one reader session, `target` from the start,
+    // else the reader its first command went to (the one whose clock was fresh). It never moves to another session
+    // by itself. Once its first command went out, the binding ends for good when that reader's subscription token
+    // goes, when its status says commands_stopped, or when it refuses this sender's commands as kTopicBusy (another
+    // sender holds it): put() then returns false with a reason that names the bound session and how to go on (a new
+    // sender that names the reader, or rebind() on purpose). A clock that is not fresh holds commands back only while
+    // it lasts. A sender without `target` that has seen two readers' clocks fresh at once never binds by itself.
+    // TODO(David): whether a softer rule is added (a reader of the same node name after the old token went, with a
+    // warning line); it would go into State::successor, the one place for it.
     class CommandSender
     {
     public:
@@ -811,9 +829,14 @@ namespace xblick::ros
         std::int64_t count() const;            // the last count sent
         const std::string& start() const;      // this sender's start (spec 9.10.1)
         std::uint64_t ignored_statuses() const;
-        // "<count> <case> (reader session <zid>)": the last refusals of this sender that its target's status named (the
-        // named target, else the reader the last command went to); empty without one.
+        // "<count> <case> (reader session <zid>)": the last refusals of this sender that its bound reader's status
+        // named; empty without one.
         std::string refused_by_reader() const;
+        // Binds the sender to the reader of session `node` on purpose, also after its binding ended (one line).
+        void rebind(const std::string& node);
+        std::optional<std::string> bound() const;  // the reader session it is bound to, none before
+        std::string bound_node() const;            // that reader's node, once a command went to it
+        std::string binding_ended() const;         // why the binding ended, empty while it holds
         // that reader's "<count> <last case>" of refused commands of publishers it does not know; empty without.
         std::string refused_unannounced() const;
         const Publisher& publisher() const { return *publisher_; }
@@ -903,6 +926,8 @@ namespace xblick::ros
         struct State;
         void stop(const std::string& why, std::exception_ptr error);
         std::shared_ptr<State> state_;
+        std::weak_ptr<Ros> ros_;    // its entry in Ros::enter_command_reader (none for a Ros of no session)
+        std::uint64_t entered_ = 0;
         std::unique_ptr<Subscriber> subscriber_;
     };
 

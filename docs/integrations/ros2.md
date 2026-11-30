@@ -97,6 +97,19 @@ clocks are known and the sender names neither. `send()` then returns None in pla
 commands, says it in one warning line at most every 5 s, and goes on. It names the readers in one warning line when
 more than one subscribes to its command topic, for example a simulation and a robot on one domain.
 
+A sender is bound to one reader: the one it names, else the one its first command went to. It never moves to
+another reader by itself. When that reader's subscription goes, its status says `commands_stopped`, or it refuses
+the sender as `busy`, every later command is not sent, with a reason that names the reader's session and how to go
+on: a new sender that names the reader meant, or `rebind(node)` on purpose. A sender that names no reader and has
+seen two readers' clocks at once never binds by itself, also when one of them goes: a simulation that ends beside
+the robot's controller does not hand a running stream to the robot.
+
+A reader takes the commands of one sender at a time: the first sender whose command it takes holds it, and the
+commands of any other sender are refused `busy` until the holder's publisher goes or it sent nothing for 3 s. The
+refused sender reads the refusal in the reader's status, says so in one warning line and sends no more. Two users
+who start the same sending program therefore never have their commands interleaved. One session has one reader of a
+command topic: a second one is refused while the first takes commands.
+
 Commands carry no proof of their sender, as in 0.5. The node named in a command is the target's Zenoh id, which its
 tokens and replies show to every program on the network. A program that captures a request can send it again until
 its deadline passes. A program that reads a command stream can put commands with the sender's gid, its session id,

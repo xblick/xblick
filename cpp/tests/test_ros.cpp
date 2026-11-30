@@ -659,7 +659,9 @@ namespace
         put_object(gid, 1, "fedcba9876543210");
         check(soon([&] { return reader.waiting() == 1; }) and reader.take().has_value(),
               "N8: count 1 of a new start of the gid is taken");
-        // the deadline again when taken: a lead of 50 ms, taken after 150 ms
+        // the deadline again when taken: a lead of 50 ms, taken after 150 ms. The reader holds `sender` (C2 of the
+        // fourth review): a second sender's commands are busy until `sender` sent nothing for kCommandHoldNs
+        std::this_thread::sleep_for(std::chrono::nanoseconds(xblick::kCommandHoldNs + 200000000));
         {
             ros::CommandSender quick(sender_session, *spart, spart->node(), topic, type, std::chrono::milliseconds(50));
             check(soon([&] {
@@ -907,6 +909,8 @@ namespace
         });
         for (int round = 0; round < 20; ++round)
         {
+            // one reader of a topic per session takes commands (m-a of the fourth review): the one before stops first
+            reader->stop("replaced");
             auto fresh = std::make_unique<ros::CommandReader>(reader_session, *rpart, rpart->node(), topic, type, 2);
             fresh->on_refused([&](const std::string&) { std::this_thread::sleep_for(std::chrono::microseconds(50)); });
             {
@@ -985,6 +989,143 @@ namespace
         std::lock_guard lock(mutex);
         check(reader.refused() == 0 and std::is_sorted(taken.begin(), taken.end()),
               "two threads: no count refused, in order (" + std::to_string(reader.refused()) + " refused)");
+        stop.store(true);
+        beat.join();
+    }
+
+    // C1, C2 and m-a of the fourth review: a sender is bound to the reader of its first command and never moves to
+    // another by itself; a reader takes the commands of one publisher at a time (busy), and the sender it refuses
+    // busy stops sending; a second reader of a topic in one session is refused while the first takes commands.
+    void command_binding_and_hold()
+    {
+        const std::string endpoint = "tcp/127.0.0.1:" + std::to_string(free_port());
+        const auto open = [&](const char* node, bool listen) {
+            return xblick::open_session(listen ? xblick::SessionOptions{.listen = {endpoint},
+                                                                        .ros = ros::Options{.domain = kDomain,
+                                                                                            .node = node}}
+                                               : xblick::SessionOptions{.connect = {endpoint},
+                                                                        .ros = ros::Options{.domain = kDomain,
+                                                                                            .node = node}});
+        };
+        zenoh::Session sa = open("bh_sim", true), sb = open("bh_robot", false), s1 = open("bh_one", false),
+                       s2 = open("bh_two", false);
+        const std::string topic = "/bh_robot/controller/arms/command", type = "moveit_msgs/msg/RobotState";
+        const std::string status_type = "diagnostic_msgs/msg/DiagnosticArray";
+        const auto pa = ros::of(sa), pb = ros::of(sb), p1 = ros::of(s1), p2 = ros::of(s2);
+        std::mutex readers_mutex;
+        auto a = std::make_unique<ros::CommandReader>(sa, *pa, pa->node(), topic, type);
+        std::unique_ptr<ros::CommandReader> b;
+        bool second = false;
+        try
+        {
+            ros::CommandReader again(sa, *pa, pa->node(), topic, type);
+        }
+        catch (const ros::RosError& e)
+        {
+            second = std::string(e.what()).find("second command reader") != std::string::npos;
+        }
+        check(second, "m-a: a second command reader of the topic in one session is refused");
+        ros::Publisher status_a(sa, *pa, pa->node(), ros::status_topic_of(topic), status_type);
+        ros::Publisher status_b(sb, *pb, pb->node(), ros::status_topic_of(topic), status_type);
+        const auto status_of = [](const std::vector<std::pair<std::string, std::string>>& values) {
+            xblick::DiagnosticArray array;
+            xblick::DiagnosticStatus st;
+            for (const auto& [k, v] : values)
+            {
+                st.values.push_back(xblick::KeyValue{k, v});
+            }
+            array.status.push_back(st);
+            return array.serialize();
+        };
+        std::atomic<bool> stop{false};
+        std::thread beat([&] {
+            while (not stop.load())
+            {
+                {
+                    std::lock_guard lock(readers_mutex);
+                    if (a)
+                    {
+                        status_a.put(status_of(a->status_values()));
+                    }
+                    if (b)
+                    {
+                        status_b.put(status_of(b->status_values()));
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        std::int64_t stamp = 1000;
+        const auto next = [&stamp] {
+            xblick::RobotState m;
+            m.joint_state.header.stamp = xblick::Time::from_ns(++stamp);
+            m.multi_dof_joint_state.header.stamp = m.joint_state.header.stamp;
+            return m.serialize();
+        };
+        const auto taken = [&](ros::CommandReader& r) {
+            std::size_t n = 0;
+            while (r.take())
+            {
+                ++n;
+            }
+            return n;
+        };
+        const std::string zid_a = sa.get_zid().to_string(), zid_b = sb.get_zid().to_string();
+        ros::CommandSender one(s1, *p1, p1->node(), topic, type, std::chrono::milliseconds(250));
+        ros::CommandSender two(s2, *p2, p2->node(), topic, type, std::chrono::milliseconds(250));
+        const auto ready = [](ros::CommandSender& s) {
+            return soon([&] { return std::holds_alternative<std::pair<std::string, std::int64_t>>(s.target()); });
+        };
+        check(ready(one) and ready(two), "binding: both senders know the one reader's clock");
+        check(one.put(next()) and one.bound() == zid_a, "C1: the first command binds the sender to its reader");
+        check(soon([&] { return a->waiting() == 1; }) and taken(*a) == 1, "the first sender's command is taken");
+        // C2: the second sender's commands are refused busy; it learns it and sends no more
+        check(two.put(next()), "C2: the second sender's first command goes out");
+        check(soon([&] { return two.binding_ended().find("busy") != std::string::npos; }),
+              "C2: the second sender's binding ends, refused busy: " + two.refused_by_reader());
+        check(not two.put(next()) and two.last_unsent().find("busy") != std::string::npos and
+                  two.last_unsent().find(zid_a) != std::string::npos,
+              "C2: put() is false and names the bound session: " + two.last_unsent());
+        check(one.put(next()) and soon([&] { return a->waiting() == 1; }) and taken(*a) == 1,
+              "C2: the holder's commands are still taken");
+        // C1: the robot comes up, then the simulation's reader goes: the bound sender sends nothing to the robot
+        {
+            std::lock_guard lock(readers_mutex);
+            b = std::make_unique<ros::CommandReader>(sb, *pb, pb->node(), topic, type);
+        }
+        ros::CommandSender late(s2, *p2, p2->node(), topic, type, std::chrono::milliseconds(250));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        check(one.put(next()) and soon([&] { return a->waiting() == 1; }) and taken(*a) == 1,
+              "C1: with a second reader up, the bound sender still sends to its own");
+        check(not late.put(next()) and late.last_unsent().find("clocks") != std::string::npos,
+              "two readers' clocks and no node named: nothing sent: " + late.last_unsent());
+        {
+            std::lock_guard lock(readers_mutex);
+            a.reset();
+        }
+        const std::uint64_t refused_b = b->refused();  // the not_target refusals of the commands meant for a
+        check(soon([&] { return not one.binding_ended().empty(); }), "C1: the binding ends with the reader's token");
+        for (int i = 0; i < 10; ++i)
+        {
+            check(not one.put(next()), "C1: no command goes to the other reader");
+        }
+        check(one.last_unsent().find("bound to the reader of session " + zid_a) != std::string::npos and
+                  one.last_unsent().find("rebind") != std::string::npos,
+              "C1: the reason names the bound session and how to go on: " + one.last_unsent());
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        check(b->waiting() == 0 and b->refused() == refused_b, "C1: the robot got nothing");
+        // a sender that names no reader and saw two readers' clocks at once never binds by itself, also once one goes
+        // (once the gone reader's clock is no longer fresh, after kClockFresh; nothing goes out meanwhile either)
+        check(soon([&] {
+                  return not late.put(next()) and late.last_unsent().find("never binds") != std::string::npos;
+              }),
+              "the rule of two clocks seen: no binding by itself: " + late.last_unsent());
+        check(late.sent() == 0, "the sender that saw two clocks sent nothing");
+        // rebind on purpose: the robot takes the commands
+        one.rebind(zid_b);
+        check(soon([&] { return one.put(next()); }) and one.bound() == zid_b and
+                  soon([&] { return b->waiting() >= 1; }),
+              "C1: after rebind(node) the robot takes the sender's commands: " + one.last_unsent());
         stop.store(true);
         beat.join();
     }
@@ -1569,6 +1710,7 @@ int main()
     command_reader_payload_and_lifetime();
     an_error_beside_an_open_query();
     commands_of_two_threads();
+    command_binding_and_hold();
 
     std::printf(failures ? "%d failure(s)\n" : "ros: ok\n", failures);
     return failures ? 1 : 0;

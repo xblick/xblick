@@ -661,7 +661,20 @@ request does.
    - `ahead`: a deadline more than the reader's limit ahead, 1 s by default (`max_ahead`,
      `Subscriber::max_ahead_ns`);
    - `count`: a count that is not above the last count taken from the same chain, the publisher gid and `start`, or
-     one more than 2^20 above it (`MAX_COUNT_STEP`, `kTopicMaxCountStep`).
+     one more than 2^20 above it (`MAX_COUNT_STEP`, `kTopicMaxCountStep`);
+   - `busy`: the reader holds another publisher (below), checked before the count.
+
+   **Decided 2026-11-29** (C2 of the fourth review): a reader takes the commands of one publisher at a time. The
+   first publisher whose command it takes (one that passes every case of this rule) holds it. A command of any other
+   publisher is refused `busy`: counted, said in one line per publisher, and in the reader's status values as
+   `refused/<gid>`, so that the refused sender reads it (rule 8). The hold ends when the holder's publisher token
+   goes, or when no command of the holder was taken for 3 s (`session.COMMAND_HOLD_NS`, `kCommandHoldNs`, on the
+   reader's `CLOCK_BOOTTIME`). The bound is the time a sender keeps a reader's clock fresh, 2 s (rule 7), plus the
+   longest lead, 1 s: a sender that keeps sending, even across a pause of its reader's status, keeps its hold. A
+   publisher that comes after a hold ended holds the reader, said in one line, and the old holder's commands are
+   then refused `busy`. Two users who start the same sending program, or an old instance left running, therefore
+   never have their commands interleaved. TODO(David): whether a reader option permits several named senders at
+   once.
 
    **Choice of the spec:** the reader keeps, per publisher gid, the last count of each chain (gid, `start`) from its
    first command on; the first count of a chain is taken as it is, since a reader may start long after its sender.
@@ -725,6 +738,13 @@ request does.
    - One executor at a time: C++ `execute()` from two threads runs one command after the other, in arrival order;
      `run` must not call `execute()` (refused with `RosError`). A program that takes with `take()` runs the command
      itself and takes from one thread.
+
+   **Decided 2026-11-29** (m-a of the fourth review): one command reader of a topic per session. Two in one session
+   would both take every command, since they share the session that the commands name. A second reader of the topic
+   is refused when it is made (`RosError`, one line) while the first takes commands; a reader that stopped and was
+   not closed does not count (`Ros.check_command_reader`, `Ros::enter_command_reader`). The rule is that of the
+   command reader classes, Python's `CommandSubscriber` and C++'s `ros::CommandReader`; a plain subscriber of the
+   topic, such as a tap that looks at the commands, does not count.
 6. A sample of a command topic that passes reaches the callback with its command object (`Sample.command` in
    Python, `Received::command` in C++). **Decided 2026-11-29** (N3): the reader's values in its controller's status,
    besides the clock of rule 7: per publisher gid that it refused, `refused/<gid as 32 lowercase hex digits>` with
@@ -736,9 +756,9 @@ request does.
    (`Ros.command_status`); C++ takes them from `CommandReader::status_values()`. While one reader of the topic in a
    session takes commands, only the readers that take them give values. A reader that stopped and was not closed
    then adds nothing, and only when every reader stopped do their values go into the status (m4). A sender keeps the
-   values per reader session. It reports those of its target, the named one, else the reader that its last command
-   went to: its own gid's value (`refused_by_reader`: `<count> <case> (reader session <zid>)`, one warning line per
-   reader and case) and `refused/unannounced` (`refused_unannounced`). A `not_target` of another reader is that
+   values per reader session. It reports those of the reader it is bound to (rule 8): its own gid's value
+   (`refused_by_reader`: `<count> <case> (reader session <zid>)`, one warning line per reader and case)
+   and `refused/unannounced` (`refused_unannounced`). A `not_target` of another reader is that
    reader's normal case, and the sender says no line for it (review 3, B2).
 7. The sender learns the reader's clock from the controller's status. **Choice of the spec:** a command reader's
    program puts two values into each status on `/<X>/status`, the status topic of the command topic
@@ -752,7 +772,9 @@ request does.
    (`CLOCK_FRESH_S`, `kClockFresh`), and makes the deadline with the largest of them: `now + lead + offset`. Each
    offset is at most the true offset, because the status was stamped before it came, so the deadline is early,
    never late, but for the clocks' rate difference over 2 s (1 ms at 0.05 %). The default lead is 0.25 s
-   (`MAX_COMMAND_AGE`). A clock of which no status came for 2 s is forgotten.
+   (`MAX_COMMAND_AGE`). A clock of which no status came for 2 s is forgotten. **Decided 2026-11-29** (m-c of the
+   fourth review): the 2 s are measured on `CLOCK_BOOTTIME`, the deadline's clock, which goes on during a suspend, so
+   that a status from before a suspend is no fresh clock after it.
 
    **Decided 2026-11-29** (N2 of the second review): a sender takes a clock only from a status whose publisher is
    announced in ROS's graph on that status topic with the session that the status names: the gid of the sample's
@@ -763,9 +785,15 @@ request does.
    another process gives a clock of its own session, and every command is refused `not_target`; this fails safe.
 8. A sender does not send, counts the command in `unsent` and writes one warning line at most every 5 s
    (`UNSENT_LINE_S`, `kUnsentLine`) with the number of commands not sent, in each of these cases:
-   - no subscriber is matched (Zenoh's matching status);
+   - no subscriber is matched (Zenoh's matching status). The reason says what the session knows (m-d of the fourth
+     review): connected to no router and no peer (its link or its router is down), else no reader on its ROS domain
+     reachable (the controller is not up, or another `ROS_DOMAIN_ID`);
    - no reader's clock came within 2 s;
    - the clocks of more than one reader came and the sender names none (`node`, `target`);
+   - the sender names no reader, is bound to none, and has seen the clocks of two readers fresh at once: it never
+     binds by itself, also when one of them goes later (below);
+   - its binding ended (below): the bound reader's subscription token went, its status said `commands_stopped`, or
+     it refused this sender's commands as `busy`;
    - the target reader's status says `commands_stopped`: the sender forgets that reader's clock at once and names
      the reader's reason (review 3, B2);
    - the target's session announces no subscription to the command topic in ROS's graph: no subscription token of
@@ -778,9 +806,26 @@ request does.
    `send()` and `put()` do not raise for these. **Decided 2026-11-29** (N2): they say
    it: Python's `CommandPublisher.send()` returns None in place of the stamp, `CommandSender.put()` and C++'s
    `CommandSender::put()` return false, and the sender's status names the reason of the last unsent command
-   (`last_unsent`). `sent` counts only the commands that went to a subscriber. **Choice of the spec:** with two
-   readers' clocks and no named one, nothing is sent, the safer of the two choices. TODO(David): confirm, or pick a
-   rule by which the sender chooses one reader.
+   (`last_unsent`). `sent` counts only the commands that went to a subscriber. **Decided 2026-11-29:** with two
+   readers' clocks and no named one, nothing is sent.
+
+   **Decided 2026-11-29** (C1 of the fourth review): a sender is bound to one reader session, as a playback pins
+   its reader (section 15.1 rule 2). A sender that names a reader (`node`, `target`) is bound to it from the start;
+   one that names none is bound to the reader its first command went to, the one whose clock was fresh then. It
+   never moves to another session by itself. Once its first command went out, the binding ends for good when that
+   reader's subscription token goes (the reader closed, or its program ended or restarted), when the reader's status
+   says `commands_stopped`, or when the reader refuses this sender's commands as `busy` (rule 3). Each ending is said
+   in one line, and every later command is not sent, with a reason that names the bound session and its node and
+   says how to go on: a new sender that names the reader meant, or `rebind(node)` (Python `CommandSender.rebind`,
+   `CommandPublisher.rebind`; C++ `CommandSender::rebind`), which the application calls on purpose. A clock that is
+   not fresh holds the commands back only while it lasts: the reader's token is still there, so it is the same
+   reader. The sender reports the binding: `bound`, `bound_node`, `binding_ended` in Python's `status()`, and
+   `bound()`, `bound_node()`, `binding_ended()` in C++. Before the first command, the rule above holds: two readers'
+   clocks and no node named send nothing. A sender that names no reader and has seen two readers' clocks fresh at once
+   never binds by itself, also when one of them goes later: a simulation that ends beside the robot's controller then
+   does not hand the stream to the robot. TODO(David): whether a softer rule is added, by which a sender moves to a
+   reader of the same fully qualified node name after the old one's token went, with a warning line. The code has
+   one place for it (`CommandSender._successor`, `CommandSender::State::successor`).
 9. Delivery stays as in 0.5: the newest value, dropped when the network is full (keep last 1, congestion control
    drop). One warning line names the readers' nodes when more than one reader announces a subscription to the
    command topic (their tokens), once per set of readers. The sender's status (`CommandPublisher.status()`,
@@ -1014,9 +1059,10 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
    `CameraInfo`, `PointCloud2` and `Imu`; `rosgraph_msgs/msg/Clock`; `diagnostic_msgs/msg/DiagnosticArray` on a
    topic whose last part is not `status`; `vision_msgs` `Detection2DArray`, `Detection3DArray` and `Classification`;
    our data types of `xblick_msgs`; `tf2_msgs/msg/TFMessage` on `/tf` and `/tf_static`; `sensor_msgs/msg/JointState`
-   on a topic named `joint_states`. TODO(David): the list also holds `TFMessage` on `bodies`, `nav_msgs/msg/Odometry`
-   on `odom`, `geometry_msgs/msg/WrenchStamped` below a part `wrench`, `std_msgs/msg/Float64MultiArray` on `record`
-   and JSON channels of ours named `events` or `bodies`, the data of our robots and worlds; confirm or remove. Every
+   on a topic named `joint_states`. **Decided 2026-11-29:** the list also holds `TFMessage` on `bodies`,
+   `nav_msgs/msg/Odometry` on `odom`, `geometry_msgs/msg/WrenchStamped` below a part `wrench`,
+   `std_msgs/msg/Float64MultiArray` on `record` and JSON channels of ours named `events` or `bodies`, the data of our
+   robots and worlds. Every
    other channel is a command channel, and so is a channel whose recorded name or topic (with the prefix) has a part
    `command` (`ros.commanding`), or whose type is one of commands (`recording.command_type`), whatever the list says.
    Services' and actions' topics of a bag are command channels. One rule holds for recordings of ours and for foreign

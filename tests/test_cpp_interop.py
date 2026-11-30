@@ -945,6 +945,7 @@ def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
             commands.send(joints={"j": 0.1 * k})
         taken = lines_until(proc, lambda got: len(got) == 3)
         assert [line.get("taken") for line in taken] == [1, 2, 3] and all(t["late"] is None for t in taken), taken
+        commands.close()  # the reader holds one publisher at a time (busy, C2 of review 4): its token goes first
         # by hand: an announced publisher (this session's) so that the object decides, and one gid nobody announced
         announced = ros.of(session).node.publisher(COMMAND_TOPIC, RobotState.TYPE)
         time.sleep(0.5)
@@ -978,7 +979,6 @@ def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
             else:
                 assert expected in line.get("refused", ""), (expected, line)
         announced.close()
-        commands.close()
     finally:
         session.close()
         proc.terminate()
@@ -1003,8 +1003,9 @@ def test_both_command_readers_give_each_sample_the_same_case():
     samples and give each the same case: the payload's checks (stamps 5000, 5000, 4000: stale twice; a wall-clock
     stamp 5 s old: age; a payload that does not decode, poses without their frame, a joint twice, two stamps:
     payload, and the reader goes on) and the object's (plain, no_command, malformed, not_target,
-    unknown_publisher, expired, ahead, count). Before the fix C++ took the stale and the old ones, and stopped for
-    good on the payload that does not decode (the review's probe_cpp.py)."""
+    unknown_publisher, expired, ahead, count, and busy: a second publisher while the reader holds the first, C2 of the
+    fourth review). Before the fix C++ took the stale and the old ones, and stopped for good on the payload that does
+    not decode (the review's probe_cpp.py)."""
     import threading
     from xblick.controller import Command, CommandSubscriber, command_message
     from xblick.msg import RobotState
@@ -1022,6 +1023,7 @@ def test_both_command_readers_give_each_sample_the_same_case():
     reader = CommandSubscriber(b, "robot", "arms", lambda c: note("taken"), on_refused=note)
     try:
         announced = ros.of(a).node.publisher(COMMAND_TOPIC, RobotState.TYPE)
+        second = ros.of(a).node.publisher(COMMAND_TOPIC, RobotState.TYPE)  # a second sender: busy (C2, review 4)
         time.sleep(0.8)
         me, py_zid = ros.of(a).zid, ros.of(b).zid
 
@@ -1055,11 +1057,12 @@ def test_both_command_readers_give_each_sample_the_same_case():
             (payload(7005), {}, bytes(range(16)), "unknown_publisher"),
             (payload(7006), {"deadline_ns": command_clock_ns() - 1}, None, "expired"),
             (payload(7007), {"deadline_ns": command_clock_ns() + 5 * 10**9}, None, "ahead"),
-            (payload(7008), {"count": 2}, None, "count"), (payload(8000), {}, None, "taken")]
+            (payload(7008), {"count": 2}, None, "count"), (payload(8000), {}, None, "taken"),
+            (payload(8001), {}, "second", "busy"), (payload(8002), {}, None, "taken")]
         key = ros.data_key(ros.of(a).domain, COMMAND_TOPIC, RobotState.TYPE, ros.hash_of(RobotState.TYPE))
         cpp_cases, py_cases = [], []
         for n, (data, changes, gid, expected) in enumerate(rows, start=1):
-            gid = announced.gid if gid is None else gid
+            gid = announced.gid if gid is None else second.gid if gid == "second" else gid
             for node in (cpp_zid, py_zid):
                 if changes == "plain":
                     t = b""
@@ -1090,6 +1093,7 @@ def test_both_command_readers_give_each_sample_the_same_case():
         assert py_cases == expected, list(zip(expected, py_cases))
         assert cpp_cases == expected, list(zip(expected, cpp_cases))
         reader.check()
+        second.close()
         announced.close()
     finally:
         reader.close()
@@ -1188,8 +1192,10 @@ def test_both_command_readers_keep_the_newest_commands_when_full():
 def test_a_stopped_simulation_controller_beside_a_working_robot_controller():
     """Coordinator's rule after the merge: a stopped command reader gives no clock (C++ CommandReader::status_values,
     Python ControllerPublisher.status), so it does not count among "two readers' clocks". A simulation's C++
-    controller stops at its first command; a robot's Python controller then comes up on the same domain; a sender
-    that names no reader sends to the robot, and the stopped simulation's status carries no zid and no clock_ns."""
+    controller stops at its first command; a robot's Python controller then comes up on the same domain. The sender
+    that commanded the simulation is bound to it and sends nothing to the robot (C1 of the fourth review: it never
+    moves to another reader by itself); a sender made afterwards, which names no reader and sees one clock, sends to
+    the robot; and the stopped simulation's status carries no zid and no clock_ns."""
     from xblick.controller import CommandPublisher, CommandSubscriber
     from xblick.msg import DiagnosticArray
     port = free_port()
@@ -1201,14 +1207,24 @@ def test_a_stopped_simulation_controller_beside_a_working_robot_controller():
                                     lambda payload, sample: statuses.append(DiagnosticArray.deserialize(payload)))
     robot = status = None
     try:
-        first = CommandPublisher(a, "robot", "arms", "base_link", node=cpp_zid)
+        first = CommandPublisher(a, "robot", "arms", "base_link")  # names no reader: bound at its first command
         assert first.ready(10.0), first.status()
-        assert first.send(joints={"j": 0.0}) is not None
+        assert first.send(joints={"j": 0.0}, stamp_ns=4_000) is not None
+        assert first.status()["bound"] == cpp_zid, first.status()
         assert "stopped" in lines_until(proc, lambda lines: len(lines) == 1)[0], "the simulation's controller failed"
-        first.close()
         robot = CommandSubscriber(b, "robot", "arms", lambda c: got.append(c.stamp_ns))
         status = StatusBeat(b)
-        commands = CommandPublisher(a, "robot", "arms", "base_link")  # names no reader
+        end = time.monotonic() + 3  # the running sender keeps its stream going, as in the review's probe
+        stamp = 4_000
+        while time.monotonic() < end:
+            stamp += 1
+            assert first.send(joints={"j": 0.0}, stamp_ns=stamp) is None, first.status()
+            time.sleep(0.02)
+        reason = first.status()["last_unsent"]
+        assert f"bound to the reader of session {cpp_zid}" in reason and "rebind" in reason, reason
+        assert got == [], got
+        first.close()
+        commands = CommandPublisher(a, "robot", "arms", "base_link")  # names no reader, made after the stop
         assert commands.ready(10.0), commands.status()
         for stamp in (5_000, 5_001, 5_002):
             assert commands.send(joints={"j": 0.1}, stamp_ns=stamp) is not None, commands.status()
@@ -1249,7 +1265,8 @@ def test_a_stopped_reader_is_seen_by_the_sender_across_languages():
         while commands.send(joints={"j": 0.1}) is not None and time.monotonic() < end:
             time.sleep(0.02)
         assert commands.send(joints={"j": 0.2}) is None
-        assert f"the reader of session {cpp_zid} stopped taking commands" in commands.status()["last_unsent"], \
+        last = commands.status()["last_unsent"]  # bound to that reader (C1 of the fourth review)
+        assert f"bound to the reader of session {cpp_zid}" in last and "stopped taking commands" in last, \
             commands.status()
         commands.close()
     finally:

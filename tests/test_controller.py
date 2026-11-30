@@ -46,6 +46,14 @@ def sessions():
     a.close()
 
 
+@pytest.fixture
+def no_hold(monkeypatch):
+    """The reader's hold of one publisher at a time (busy, C2 of the fourth review) off, for the tests of state kept
+    per publisher, which take two publishers' commands interleaved; the hold has tests of its own."""
+    import xblick.session
+    monkeypatch.setattr(xblick.session, "COMMAND_HOLD_NS", -1)
+
+
 class Clock:
     """The controller's status on ``session`` at 50 Hz, which carries its command reader's clock (spec 9.10.7)."""
 
@@ -107,7 +115,7 @@ def test_one_message_per_command_addressed_to_its_controller(sessions):
     clock.close()
 
 
-def test_stale_and_frameless_commands_are_refused(sessions):
+def test_stale_and_frameless_commands_are_refused(sessions, no_hold):
     a, b = sessions
     got: list[Command] = []
     refusals: list[str] = []
@@ -274,7 +282,7 @@ def test_a_forged_object_from_another_gid_is_refused_and_the_real_sender_goes_on
     reader.close()
 
 
-def test_two_publishers_on_one_command_topic_count_each_on_their_own(sessions):
+def test_two_publishers_on_one_command_topic_count_each_on_their_own(sessions, no_hold):
     """Two clients of one controller: each publisher's count is its own (spec 9.10.4). Both are taken interleaved; a
     repeated count of the first (a copy of its last object) is refused and does not touch the second."""
     a, b = sessions
@@ -318,9 +326,12 @@ def test_a_sender_whose_clock_is_stale_sends_nothing_and_says_so(sessions, caplo
         commands.send(joints={"j": 0.1})
         commands.send(joints={"j": 0.2})
     time.sleep(0.3)
-    assert len(got) == 1 and commands.unsent == 2 and "no clock of a reader" in commands.status()["last_unsent"]
+    # the sender is bound to that reader (C1 of the fourth review): the reason names its session
+    assert len(got) == 1 and commands.unsent == 2
+    assert "no clock of the reader of session" in commands.status()["last_unsent"]
     lines = [r.getMessage() for r in caplog.records if "not sent" in r.getMessage()]
-    assert len(lines) == 1 and "no clock of a reader" in lines[0], lines  # at most one line per UNSENT_LINE_S
+    # at most one line per UNSENT_LINE_S
+    assert len(lines) == 1 and "no clock of the reader of session" in lines[0], lines
     clock = Clock(b)
     ready(commands).send(joints={"j": 0.3})
     wait_until(lambda: len(got) == 2)
@@ -395,7 +406,7 @@ def test_a_command_publisher_of_another_type_hash_is_refused_and_the_others_take
     reader.close()
 
 
-def test_a_command_stamp_ahead_from_another_publisher_does_not_block(sessions):
+def test_a_command_stamp_ahead_from_another_publisher_does_not_block(sessions, no_hold):
     """The last stamp is kept per publisher (gid): a command stamped ahead of time by another publisher does not
     make the real client's commands stale."""
     a, b = sessions
@@ -546,8 +557,9 @@ def test_a_status_from_a_publisher_not_announced_with_its_session_gives_no_clock
     """N2: a status counts as a reader's clock only when its publisher's token (ROS's graph, the status topic) names
     the session the status names. A raw put (no token: a forgery, a playback of a recorded status) and an announced
     publisher of another session that names a made-up zid are ignored, counted and said once per publisher, so the
-    one real clock still decides and the commands go out. Two real clocks (a second controller program) still stop
-    the sender, and send() then says so: None in place of the stamp, the reason in status()."""
+    one real clock still decides and the commands go out. Two real clocks (a second controller program) do not move
+    the bound sender, and they stop a new sender that names no reader, whose send() then says so: None in place of
+    the stamp, the reason in status()."""
     from xblick.msg import DiagnosticArray
     a, b = sessions
     got = []
@@ -574,12 +586,20 @@ def test_a_status_from_a_publisher_not_announced_with_its_session_gives_no_clock
     assert any("no publisher token" in line for line in lines) and any(f"token session {ros.of(a).zid}" in line
                                                                        for line in lines)
     announced.close()
-    second_reader = CommandSubscriber(a, "robot", "arms", got.append)  # a second controller program on the domain
+    got_second = []
+    second_reader = CommandSubscriber(a, "robot", "arms", got_second.append)  # a second controller program
     second = Clock(a)  # its status is real: its session has a command reader
     time.sleep(0.3)
-    assert commands.send(joints={"j": 0.5}) is None
-    assert "2 readers' clocks" in commands.status()["last_unsent"] and len(got) == 3
-    for p in (second, second_reader, commands, clock, reader):
+    # the sender is bound to the reader of its first command (C1 of the fourth review): it goes on with that one
+    assert commands.send(joints={"j": 0.5}) is not None and commands.status()["bound"] == ros.of(b).zid
+    wait_until(lambda: len(got) == 4)
+    # a new sender that names no reader: two real clocks stop it, and send() says so
+    fresh = CommandPublisher(a, "robot", "arms", ROOT)
+    wait_until(lambda: len(fresh.status()["readers"]) == 2)
+    time.sleep(0.3)
+    assert fresh.send(joints={"j": 0.6}) is None
+    assert "2 readers' clocks" in fresh.status()["last_unsent"] and len(got) == 4 and got_second == []
+    for p in (fresh, second, second_reader, commands, clock, reader):
         p.close()
 
 
@@ -724,10 +744,11 @@ def test_a_reader_that_closes_stops_the_sender_at_once_beside_a_tap(sessions):
         wait_until(lambda: len(got) == 1)
         reader.close()
         closed = time.monotonic()
-        wait_until(lambda: "no subscription token" in str(commands._sender.reader()), timeout=1.0)
+        # the binding to that reader ends with its token (C1 of the fourth review), or the token is missing
+        wait_until(lambda: "subscription token" in str(commands._sender.reader()), timeout=1.0)
         assert time.monotonic() - closed < ros.CLOCK_FRESH_S / 2
         assert commands.send(joints={"j": 0.2}) is None
-        assert "no subscription token of session" in commands.status()["last_unsent"]
+        assert "its subscription token went" in commands.status()["last_unsent"]  # C1, review 4
     finally:
         tap.undeclare()
         for p in (commands, clock) if closed is not None else (commands, clock, reader):
@@ -980,3 +1001,228 @@ def test_closing_a_reader_refuses_its_waiting_commands_as_closed(sessions, caplo
     assert len(lines) == 1 and "closed with 4 command(s) waiting" in lines[0], lines
     commands.close()
     clock.close()
+
+
+# ------------------------------------------------------------------------- the fourth command review (C1, C2, minor)
+
+def four_sessions():
+    port = free_port()
+    first = open_session(listen=[f"127.0.0.1:{port}"])
+    return [first] + [open_session(connect=[f"127.0.0.1:{port}"]) for _ in range(3)]
+
+
+class Stream:
+    """``send`` every 20 ms in a thread of its own; ``results``: (time.monotonic(), sent)."""
+
+    def __init__(self, commands: CommandPublisher):
+        self.commands, self.results = commands, []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.wait(0.02):
+            self.results.append((time.monotonic(), self.commands.send(joints={"j": 0.0}) is not None))
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
+
+
+@pytest.mark.parametrize("how", ["raise", "close"])
+def test_a_running_sender_never_moves_to_another_reader_by_itself(how):
+    """C1 of the fourth review (probe_switch.py, probe_switch2.py): a sender that names no reader commands the
+    simulation, the robot's controller comes up on the same domain, then the simulation stops taking commands (its
+    callback raises) or closes (its program ends). The sender was bound to the simulation by its first command: the
+    robot takes nothing, send() returns None with a reason that names the simulation's session and how to go on, and
+    rebind(node) on purpose moves it. Before the fix the robot took the stream within 2 s, and send() returned
+    stamps."""
+    a, b, c, d = four_sessions()
+    sim_got, robot_got = [], []
+    boom = threading.Event()
+
+    def sim_take(command):
+        if boom.is_set():
+            raise RuntimeError("sim: IK failed")
+        sim_got.append(command.stamp_ns)
+
+    sim, sim_clock = CommandSubscriber(b, "robot", "arms", sim_take), Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))  # names no reader
+    stream = Stream(commands)
+    robot = clock = None
+    try:
+        wait_until(lambda: len(sim_got) >= 5)
+        assert commands.status()["bound"] == ros.of(b).zid
+        robot = CommandSubscriber(c, "robot", "arms", lambda command: robot_got.append(command.stamp_ns))
+        clock = Clock(c)
+        time.sleep(0.5)
+        if how == "raise":
+            boom.set()
+        else:
+            sim.close()
+            sim_clock.close()
+        time.sleep(ros.CLOCK_FRESH_S + 1.0)  # longer than a clock stays fresh: the old code moved within it
+        stream.close()
+        assert robot_got == [], robot_got
+        status = commands.status()
+        reason = status["last_unsent"]
+        assert f"bound to the reader of session {ros.of(b).zid}" in reason and "rebind" in reason, status
+        assert status["binding_ended"] and not stream.results[-1][1], status
+        assert commands.send(joints={"j": 0.1}) is None
+        commands.rebind(ros.of(c).zid)  # on purpose
+        assert commands.send(joints={"j": 0.2}) is not None
+        wait_until(lambda: len(robot_got) == 1)
+    finally:
+        stream.close()
+        for p in (commands, robot, clock) + ((sim_clock, sim) if how == "raise" else ()):
+            if p is not None:
+                p.close()
+        for session in (d, c, b, a):
+            session.close()
+
+
+def test_a_sender_that_saw_two_readers_never_binds_by_itself():
+    """C1: a sender that names no reader and has seen two readers' clocks at once sends nothing ("2 readers'
+    clocks"), and still nothing when one of them goes (probe_switch.py [close]: the robot took the stream 2 s after the
+    simulation ended). A sender that names the node is bound to it from the start."""
+    a, b, c, d = four_sessions()
+    sim_got, robot_got = [], []
+    sim, sim_clock = CommandSubscriber(b, "robot", "arms", sim_got.append), Clock(b)
+    robot, clock = CommandSubscriber(c, "robot", "arms", robot_got.append), Clock(c)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    named = CommandPublisher(a, "robot", "arms", ROOT, node=ros.of(c).zid)
+    try:
+        wait_until(lambda: commands._sender.clock.several is not None)
+        assert commands.send(joints={"j": 0.0}) is None and "2 readers' clocks" in commands.status()["last_unsent"]
+        assert named.status()["bound"] == ros.of(c).zid
+        sim.close()
+        sim_clock.close()
+        time.sleep(ros.CLOCK_FRESH_S + 0.5)
+        assert commands.send(joints={"j": 0.1}) is None
+        assert "never binds by itself" in commands.status()["last_unsent"], commands.status()
+        assert ready(named).send(joints={"j": 0.2}) is not None
+        wait_until(lambda: len(robot_got) == 1)
+        time.sleep(0.2)
+        assert len(robot_got) == 1 and sim_got == []
+    finally:
+        for p in (commands, named, robot, clock):
+            p.close()
+        for session in (d, c, b, a):
+            session.close()
+
+
+def test_a_reader_takes_the_commands_of_one_sender_at_a_time(monkeypatch, caplog):
+    """C2 of the fourth review (probe_switch.py [two senders]): two senders to one reader. The first whose command is
+    taken holds the reader; the other's commands are refused busy (counted, one line per publisher, refused/<gid>),
+    and that sender says so in one warning line and sends no more (send() None, the reason names busy). The hold ends
+    when the holder's token goes, or when it sent nothing for session.COMMAND_HOLD_NS; a sender that comes then
+    holds the reader, and the old holder's commands are refused busy. Before the fix the reader took both streams,
+    interleaved."""
+    import xblick.session
+    a, b, c, d = four_sessions()
+    got, refusals = [], []
+    reader = CommandSubscriber(a, "robot", "arms", lambda command: got.append(command.joints["j"]),
+                               on_refused=refusals.append)
+    clock = Clock(a)
+    first = ready(CommandPublisher(b, "robot", "arms", ROOT))
+    second = ready(CommandPublisher(c, "robot", "arms", ROOT))
+    third = None
+    try:
+        with caplog.at_level(logging.WARNING, logger="xblick"):
+            assert first.send(joints={"j": 1.0}) is not None
+            wait_until(lambda: got == [1.0])
+            assert second.send(joints={"j": -1.0}) is not None  # it does not know yet
+            wait_until(lambda: second.status()["binding_ended"] != "")
+            for _ in range(5):
+                assert first.send(joints={"j": 1.0}) is not None
+                assert second.send(joints={"j": -1.0}) is None
+                time.sleep(0.02)
+            wait_until(lambda: len(got) == 6)
+        assert set(got) == {1.0} and "busy" in second.status()["last_unsent"], second.status()
+        assert second.status()["refused_by_reader"].startswith("1 busy"), second.status()
+        assert len(refusals) == 1 and "(busy, publisher" in refusals[0], refusals
+        lines = [r.getMessage() for r in caplog.records]
+        assert sum("refused (busy)" in line for line in lines) == 1, lines
+        assert sum("command(s) of this sender as busy" in line for line in lines) == 1, lines
+        # the holder's token goes: the hold ends, and a new sender holds the reader
+        first.close()
+        first = None
+        third = ready(CommandPublisher(d, "robot", "arms", ROOT))
+        wait_until(lambda: third.send(joints={"j": 3.0}) is not None and 3.0 in got)
+        # a hold ends after COMMAND_HOLD_NS without a command taken; the old holder is busy then
+        monkeypatch.setattr(xblick.session, "COMMAND_HOLD_NS", 300_000_000)
+        second.rebind(ros.of(a).zid)  # on purpose: its next command may be taken
+        time.sleep(0.5)
+        assert second.send(joints={"j": 2.0}) is not None
+        wait_until(lambda: 2.0 in got)
+        assert third.send(joints={"j": 3.5}) is not None
+        wait_until(lambda: third.status()["binding_ended"] != "")
+        assert 3.5 not in got and third.send(joints={"j": 3.6}) is None
+    finally:
+        for p in (first, second, third, clock, reader):
+            if p is not None:
+                p.close()
+        for session in (d, c, b, a):
+            session.close()
+
+
+def test_a_second_command_reader_in_one_session_is_refused(sessions, caplog):
+    """m-a of the fourth review: a second CommandSubscriber of one topic in one session would take every command too
+    (they share the session, the commands' node): it is refused when it is made, with one line, while the first
+    takes commands. A reader that stopped (its callback raised) does not count; a closed one neither."""
+    _, b = sessions
+
+    def fail(command):
+        raise RuntimeError("stop")
+
+    reader = CommandSubscriber(b, "robot", "arms", fail)
+    with caplog.at_level(logging.ERROR, logger="xblick"):
+        with pytest.raises(ros.RosError, match="second command reader"):
+            CommandSubscriber(b, "robot", "arms", fail)
+    assert sum("second command reader" in r.getMessage() for r in caplog.records) == 1
+    reader._subscriber.stop_commands("stopped for the test")
+    again = CommandSubscriber(b, "robot", "arms", fail)
+    again.close()
+    reader.close()
+    CommandSubscriber(b, "robot", "arms", fail).close()
+
+
+def test_a_status_from_before_a_suspend_is_no_fresh_clock(sessions, monkeypatch):
+    """m-c of the fourth review: the clock's freshness uses CLOCK_BOOTTIME, the deadline's clock, which goes on during
+    a suspend; CLOCK_MONOTONIC stops. A suspend of 3 s right after the last status (BOOTTIME 3 s ahead, monotonic
+    not): the status is no fresh clock any more, and nothing is sent. Before the fix it counted as fresh."""
+    import xblick.session
+    a, b = sessions
+    got = []
+    reader, clock = CommandSubscriber(b, "robot", "arms", got.append), Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    assert commands.send(joints={"j": 0.0}) is not None
+    clock.close()  # the last status
+    real = xblick.session.command_clock_ns
+    monkeypatch.setattr(xblick.session, "command_clock_ns", lambda: real() + 3 * 10**9)
+    assert commands.send(joints={"j": 0.1}) is None
+    assert "no clock of the reader" in commands.status()["last_unsent"], commands.status()
+    monkeypatch.setattr(xblick.session, "command_clock_ns", real)
+    commands.close()
+    reader.close()
+
+
+def test_the_unsent_line_says_when_the_session_lost_its_link(caplog):
+    """m-d of the fourth review: when the sender's session lost its only peer or router (probe_router.py: a router
+    restart), the unsent reason says so and does not blame ROS_DOMAIN_ID."""
+    port = free_port()
+    a = open_session(listen=[f"127.0.0.1:{port}"])
+    b = open_session(connect=[f"127.0.0.1:{port}"])
+    reader, clock = CommandSubscriber(a, "robot", "arms", lambda command: None), Clock(a)
+    commands = ready(CommandPublisher(b, "robot", "arms", ROOT))
+    clock.close()
+    reader.close()
+    a.close()
+    try:
+        wait_until(lambda: not commands.matched and not list(ros._raw(b).info.peers_zid()))
+        assert commands.send(joints={"j": 0.0}) is None
+        reason = commands.status()["last_unsent"]
+        assert "connected to no router and no peer" in reason and "ROS_DOMAIN_ID" not in reason, reason
+    finally:
+        commands.close()
+        b.close()

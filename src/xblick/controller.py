@@ -127,7 +127,14 @@ class CommandPublisher:
     returns None, ``unsent`` counts them, ``status()["last_unsent"]`` says why, and a warning line says it at most every
     ros.UNSENT_LINE_S s; :meth:`ready` waits until commands can go out. A clock counts only from a status whose
     publisher ROS's graph announces with the status's session (spec 9.10.7). The controller's refusals of this client's
-    commands, which its status carries, show in ``status()["refused_by_reader"]`` and in one warning line per case."""
+    commands, which its status carries, show in ``status()["refused_by_reader"]`` and in one warning line per case.
+
+    A client is bound to one controller (spec 9.10.8, ros.CommandSender): to ``node`` from the start, else to the
+    controller its first command went to. It never moves to another by itself. When that controller's command reader
+    goes (its subscription token), stops taking commands, or refuses this client as busy (a controller takes the
+    commands of one client at a time), every later command is not sent, with a reason that names the controller's
+    session and how to go on: a new client that names the controller meant (``node``), or :meth:`rebind` on purpose.
+    A client without ``node`` that has seen two controllers' clocks at once never binds by itself."""
 
     def __init__(self, session: zenoh.Session, robot: str, controller: str, root_frame: str,
                  lead: float = MAX_COMMAND_AGE, node: str | None = None):
@@ -147,8 +154,12 @@ class CommandPublisher:
         return self._sender.unsent
 
     def status(self) -> dict:
-        """matched, readers (their nodes), sent, unsent and the last reason (ros.CommandSender.status)."""
+        """matched, readers (their nodes), sent, unsent, the last reason and the binding (ros.CommandSender.status)."""
         return self._sender.status()
+
+    def rebind(self, node: str):
+        """Binds the client to the controller of session ``node`` on purpose (ros.CommandSender.rebind)."""
+        self._sender.rebind(node)
 
     def ready(self, timeout: float) -> bool:
         """Waits up to ``timeout`` s until a command can go out (ros.CommandSender.reader): True then."""
@@ -226,11 +237,13 @@ class CommandSubscriber:
         self._closed = False
         self._error: BaseException | None = None
         self._topic = topics.controller_command(robot, controller)
+        ros.of(session).check_command_reader(self._topic)  # one per session and topic (spec 9.10.5)
         # a command topic: strict on the type hash, and a command without our part of the attachment is refused
         # (ros.RosSubscriber, spec 9.9, 9.10)
         self._subscriber = ros.of(session).node.subscriber(topics.controller_command(robot, controller),
                                                            RobotState.TYPE, self._on_sample,
                                                            on_refused=self._refuse)
+        self._subscriber.executes = True
         self._subscriber.on_publisher_gone(self._forget)
         if max_ahead is not None:
             self._subscriber.max_ahead_ns = round(max_ahead * 1e9)

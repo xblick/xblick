@@ -138,6 +138,12 @@ These rules apply:
 - A sender sends only while the reader's session announces a subscription to the command topic, and not while the
   reader's status says `commands_stopped`. A recorder or another subscriber of the topic does not count as a reader.
 - `CommandPublisher.send()` returns None for a command it did not send, in place of the stamp.
+- A sender is bound to one controller: the one it names (`node`), else the one its first command went to. It never
+  moves to another controller by itself; when that controller's reader goes, stops, or refuses it as `busy`, its
+  later commands are not sent until a new sender or `rebind(node)`. A sender that names no controller and saw two
+  controllers' clocks at once never binds by itself.
+- A command reader takes the commands of one sender at a time; the others are refused `busy` until the holder's
+  publisher goes or it sent nothing for 3 s. A second command reader of one topic in one session is refused.
 - A controller whose command callback raises takes no more commands: `check()` raises, and its status says so. An
   exception of `on_refused` is caught and counted; it does not stop the reader.
 - A command reader holds at most 64 commands for its callback (`depth`). When the queue is full, the oldest waiting
@@ -152,9 +158,21 @@ These rules apply:
 - An error reply to a command while another node still holds the query raises `PartlyAnswered`, not a plain error.
 
 The robot's software, or a bridge to it, must serve the controller manager and the torque step as these ROS services.
-A controller with its own copy of the protocol must check the command object, keep the counts per publisher and start,
-put its clock and its refusals into its status, and stop taking commands visibly when it fails. In C++,
-`ros::CommandReader` does all of that.
+A controller with its own copy of the protocol must:
+
+- check the command object and keep the counts per publisher and start;
+- check the payload's stamp: refuse a stamp that does not advance per publisher (`stale`) and a wall-clock stamp
+  more than 0.25 s off its clock (`age`);
+- hold one publisher at a time and refuse the others `busy`, until the holder's token goes or it sent nothing for
+  3 s;
+- keep a bounded queue that drops the oldest waiting command (`overrun`) and keeps the newest;
+- put its clock and its refusals into its status, more often than every 2 s, and no clock once it stopped taking
+  commands;
+- stop taking commands visibly when it fails, and say `commands_stopped` in its status.
+
+A sender of its own must bind itself to the controller of its first command (or the one it names) and never move to
+another by itself. In C++, `ros::CommandReader` and `ros::CommandSender` do all of that; an application that takes
+commands with `take()` calls `stop(why)` itself when its own code fails.
 
 ## Recordings
 

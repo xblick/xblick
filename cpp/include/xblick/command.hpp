@@ -76,6 +76,10 @@ namespace xblick
     inline constexpr std::string_view kTopicCount = "count";                // the count does not advance
     inline constexpr std::string_view kTopicOtherHash = "hash";             // a publisher of another type hash
     inline constexpr std::string_view kTopicStopped = "stopped";            // the reader takes no more commands
+    inline constexpr std::string_view kTopicBusy = "busy";  // the reader holds another publisher (one at a time)
+    // A reader's hold of a publisher ends when no command of it was taken for this long (spec 9.10.4 rule 3): the
+    // freshness of a reader's clock at a sender (2 s) plus the longest lead (kTopicCommandMaxAheadNs).
+    inline constexpr std::int64_t kCommandHoldNs = 3000000000LL;
     // ros::CommandReader's own cases (Python's controller.CommandSubscriber has the same, spec 9.10.4 and 9.10.5)
     inline constexpr std::string_view kTopicPayload = "payload";  // the payload does not decode as a command
     inline constexpr std::string_view kTopicAge = "age";          // a wall-clock stamp more than max_age off
