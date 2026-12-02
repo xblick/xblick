@@ -143,7 +143,7 @@ These rules apply:
   later commands are not sent until a new sender or `rebind(node)`. A sender that names no controller and saw two
   controllers' clocks at once never binds by itself.
 - A command reader takes the commands of one sender at a time; the others are refused `busy` until the holder's
-  publisher goes or it sent nothing for 3 s. A second command reader of one topic in one session is refused.
+  publisher goes or no command of it took effect for 3 s. Only a command that passes every check holds the reader. A second command reader of one topic in one session is refused.
 - A controller whose command callback raises takes no more commands: `check()` raises, and its status says so. An
   exception of `on_refused` is caught and counted; it does not stop the reader.
 - A command reader holds at most 64 commands for its callback (`depth`). When the queue is full, the oldest waiting
@@ -163,8 +163,9 @@ A controller with its own copy of the protocol must:
 - check the command object and keep the counts per publisher and start;
 - check the payload's stamp: refuse a stamp that does not advance per publisher (`stale`) and a wall-clock stamp
   more than 0.25 s off its clock (`age`);
-- hold one publisher at a time and refuse the others `busy`, until the holder's token goes or it sent nothing for
-  3 s;
+- hold one publisher at a time and refuse the others `busy`, until the holder's token goes or no command of it took
+  effect for 3 s; give the hold right before the effect, to a command that passed every check (its own too), and
+  check `busy` there once more;
 - keep a bounded queue that drops the oldest waiting command (`overrun`) and keeps the newest;
 - put its clock and its refusals into its status, more often than every 2 s, and no clock once it stopped taking
   commands;

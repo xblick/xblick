@@ -662,14 +662,20 @@ request does.
      `Subscriber::max_ahead_ns`);
    - `count`: a count that is not above the last count taken from the same chain, the publisher gid and `start`, or
      one more than 2^20 above it (`MAX_COUNT_STEP`, `kTopicMaxCountStep`);
-   - `busy`: the reader holds another publisher (below), checked before the count.
+   - `busy`: the reader holds another publisher (below), checked before the count, and again right before the
+     effect (rule 5).
 
-   **Decided 2026-11-29** (C2 of the fourth review): a reader takes the commands of one publisher at a time. The
-   first publisher whose command it takes (one that passes every case of this rule) holds it. A command of any other
-   publisher is refused `busy`: counted, said in one line per publisher, and in the reader's status values as
-   `refused/<gid>`, so that the refused sender reads it (rule 8). The hold ends when the holder's publisher token
-   goes, or when no command of the holder was taken for 3 s (`session.COMMAND_HOLD_NS`, `kCommandHoldNs`, on the
-   reader's `CLOCK_BOOTTIME`). The bound is the time a sender keeps a reader's clock fresh, 2 s (rule 7), plus the
+   **Decided 2026-11-29** (C2 of the fourth review): a reader takes the commands of one publisher at a time. A
+   command of any other publisher than the one that holds the reader is refused `busy`: counted, said in one line
+   per publisher, and in the reader's status values as `refused/<gid>`, so that the refused sender reads it (rule 8).
+   **Decided 2026-12-02** (55a): the publisher of the first command that passes every check holds the reader, the
+   checks right before the effect among them (rules 4 and 5). The command reader gives the hold right before the
+   effect (`RosSubscriber.hold`, `Subscriber::hold`), after `late` and `age`, and checks `busy` there once more. A
+   publisher whose commands are all refused holds nothing. A plain subscriber of the topic holds nothing unless its
+   program calls `hold` before it acts. Before, the hold was given on receipt, so a command refused `late` or `age`
+   held the reader; control's link gives it after its own checks too. The hold ends when the holder's publisher
+   token goes, or when no command of the holder took effect for 3 s (`session.COMMAND_HOLD_NS`, `kCommandHoldNs`,
+   on the reader's `CLOCK_BOOTTIME`). The bound is the time a sender keeps a reader's clock fresh, 2 s (rule 7), plus the
    longest lead, 1 s: a sender that keeps sending, even across a pause of its reader's status, keeps its hold. A
    publisher that comes after a hold ended holds the reader, said in one line, and the old holder's commands are
    then refused `busy`. Two users who start the same sending program, or an old instance left running, therefore
@@ -724,7 +730,8 @@ request does.
 
    **Decided 2026-11-29** (B7, m1, m2 of the third review), the same in both languages:
    - Right before the effect, the deadline and the stamp's age are checked again: `late` for a deadline that has
-     passed or lies too far ahead then, `age` as on receipt.
+     passed or lies too far ahead then, `age` as on receipt. Then the hold is given, or the command is refused
+     `busy` (rule 3).
    - Only the application's own code stops a reader: its callback (Python) or its `run` in `execute()` (C++). The
      commands refused `stopped` are counted and in the publisher's refusals, and `on_refused` does not get them.
    - An exception of `on_refused` is caught, counted (`on_refused_errors`) and said in one line; the reader goes on.
@@ -767,7 +774,12 @@ request does.
    reader of its command topic in its session takes commands (`Ros.takes_commands`); C++ adds them with
    `CommandReader::status_values()`, also only while the reader takes commands (review 3, B1). A stopped reader
    therefore gives no clock: no sender sends to it, and it does not count among several readers' clocks (rule 8),
-   so a stopped simulation's controller beside a working robot's leaves one clock. A sender keeps, per
+   so a stopped simulation's controller beside a working robot's leaves one clock. **Decided 2026-12-02** (56a): a
+   status without `zid` and `clock_ns` from an announced publisher of the status topic still tells the senders
+   about the reader of that publisher's token session: `commands_stopped`, and each sender's own `refused/<gid>`. A
+   program that holds back every command for a while leaves out the clock (control's link while another node's
+   status is on the key, case `held`), and its senders learn the refusal at once. They take no clock from such a
+   status, so they send nothing once their last clock is 2 s old. A sender keeps, per
    reader session, the offsets `clock_ns` minus its own `CLOCK_BOOTTIME` when the status came, for 2 s
    (`CLOCK_FRESH_S`, `kClockFresh`), and makes the deadline with the largest of them: `now + lead + offset`. Each
    offset is at most the true offset, because the status was stamped before it came, so the deadline is early,

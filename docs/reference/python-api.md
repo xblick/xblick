@@ -274,9 +274,11 @@ or call `rebind(node)` on purpose. A simulation and a robot that run one robot a
 therefore never swap under a running client. A publisher without `node` that has seen two controllers' clocks at
 once never binds by itself, also when one of them goes.
 
-A controller takes the commands of one publisher at a time. The first publisher whose command it takes holds it;
-the commands of any other publisher are refused `busy`, and that publisher says so in one warning line and sends no
-more (its `send` returns None). The hold ends when the holder's publisher goes or when it sent nothing for 3 s. Two
+A controller takes the commands of one publisher at a time. The first publisher whose command passes every check,
+those right before the callback among them, holds it; one whose commands are all refused holds nothing. The
+commands of any other publisher are refused `busy`, and that publisher says so in one warning line and sends no
+more (its `send` returns None). The hold ends when the holder's publisher goes or when no command of it took effect
+for 3 s. Two
 users who start the same sending program, or an old instance left in a terminal, never have their commands
 interleaved: the second one's `send` returns None.
 

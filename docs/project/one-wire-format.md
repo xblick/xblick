@@ -191,3 +191,9 @@ Each item names the approved text, what the specification states now, and why.
    robot's on `/tf`.
 8. **No RVL size comparison.** Sections 3 and 11 ask for one. It does not take place (spec 10.6), because the RVL
    message of 0.5 already is the message of image_transport's `compressedDepth` plugin.
+9. **The hold and refusals without a clock (2026-12-02).** Spec 9.10.3 as decided on 2026-11-29 gave the hold to a
+   publisher when its command passed the checks on receipt. Now only a command that passes every check, those right
+   before the effect among them, gives the hold (spec 9.10.3, 9.10.5). A command refused `late` or `age` held the
+   reader before. Spec 9.10.7 took nothing from a status without a clock but `commands_stopped`. Now a sender also
+   reads its own `refused/<gid>` there, and still takes no clock from it. Control's link leaves out the clock while
+   another node's status is on the key, and its senders then learn the refusal `held` at once.

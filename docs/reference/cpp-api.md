@@ -286,9 +286,11 @@ clock (`zid`, `clock_ns`), the refusals per publisher (`refused/<gid>` = `<count
 Publish them from the reader's own session: a sender takes a clock only from a status whose publisher ROS's graph
 announces with that `zid`.
 
-A reader takes the commands of one sender at a time. The first sender whose command it takes holds it; the commands
-of every other sender are refused `busy` (`kTopicBusy`), until the holder's publisher token goes or no command of it
-was taken for 3 s (`kCommandHoldNs`). One session has one reader of a topic: a second `CommandReader` of the topic is
+A reader takes the commands of one sender at a time. The first sender whose command passes every check holds it;
+the commands of every other sender are refused `busy` (`kTopicBusy`), until the holder's publisher token goes or no
+command of it took effect for 3 s (`kCommandHoldNs`). `take()` gives the hold right before the effect, after `late`
+and `age` (`Subscriber::hold`, which checks `busy` once more), so a sender whose commands are all refused holds
+nothing. A program that acts on a plain `ros::Subscriber` calls `hold(gid)` before it acts. One session has one reader of a topic: a second `CommandReader` of the topic is
 refused (`RosError`) while the first takes commands.
 
 The duties of the application that owns a `CommandReader`:

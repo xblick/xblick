@@ -104,8 +104,9 @@ on: a new sender that names the reader meant, or `rebind(node)` on purpose. A se
 seen two readers' clocks at once never binds by itself, also when one of them goes: a simulation that ends beside
 the robot's controller does not hand a running stream to the robot.
 
-A reader takes the commands of one sender at a time: the first sender whose command it takes holds it, and the
-commands of any other sender are refused `busy` until the holder's publisher goes or it sent nothing for 3 s. The
+A reader takes the commands of one sender at a time: the first sender whose command passes every check, those right
+before the effect among them, holds it, and the commands of any other sender are refused `busy` until the holder's
+publisher goes or no command of it took effect for 3 s. A sender whose commands are all refused holds nothing. The
 refused sender reads the refusal in the reader's status, says so in one warning line and sends no more. Two users
 who start the same sending program therefore never have their commands interleaved. One session has one reader of a
 command topic: a second one is refused while the first takes commands.

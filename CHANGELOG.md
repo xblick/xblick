@@ -142,7 +142,10 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
   stops, or refuses it as `busy`, its commands are not sent until a new sender or `rebind(node)`; a sender that saw
   two readers' clocks at once never binds by itself (Python and C++; `status()` and C++ `bound()` report the binding).
 - A command reader takes the commands of one sender at a time and refuses the others `busy` (`kTopicBusy`) until the
-  holder's publisher goes or it sent nothing for 3 s; it took two senders' commands interleaved. A second command
+  holder's publisher goes or no command of it took effect for 3 s; it took two senders' commands interleaved. Only a
+  command that passes every check, those right before the effect among them, gives its sender the hold (Python
+  `RosSubscriber.hold`, C++ `Subscriber::hold`). A sender also reads its refusals from a reader's status without a
+  clock (a reader that holds back every command) and takes no clock from it. A second command
   reader of one topic in one session is refused.
 - A sender's clock of its reader is fresh on `CLOCK_BOOTTIME`, the deadline's clock (a status from before a suspend
   counted as fresh), and its line for an unmatched topic says when the session has no router and no peer instead of
