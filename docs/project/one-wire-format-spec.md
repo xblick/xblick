@@ -648,8 +648,8 @@ request does.
    refusal's reason and the one line per publisher and case carry. Every refused sample is counted (`refused` and
    `on_refused` in Python, `Subscriber::refused()` and `Subscriber::on_refused` in C++, `CommandReader::refused()`).
 
-   - `stopped`: the reader takes no more commands, because its callback or application failed (rule 5);
    - `hash`: from a publisher of another type hash (rule 12.8);
+   - `stopped`: the reader takes no more commands, because its callback or application failed (rule 5);
    - `plain`: ROS's 33 bytes only, or a rest that is no object with the integer `v` 1 from its first byte;
    - `no_command`: an object without `xblick_command`, such as `{"v":1}`;
    - `malformed`: a command object that the parser refuses, of another version, or without a non-empty `node` and
