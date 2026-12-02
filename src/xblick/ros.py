@@ -1924,7 +1924,9 @@ class CommandClock:
     status names (its token's zid equals the status's ``zid``): a status of a publisher no token names (a raw put, a
     playback of a recorded status) or of another session is ignored, counted (``ignored``) and said in one line per
     publisher. ``own_gid()``: the sender's gid; the reader's refusals of it (``refused/<gid>`` in the status, spec
-    9.10.6) are kept per reader (``refused_by``) and said in one warning line per reader and case.
+    9.10.6) are kept per reader (``refused_by``) and said in one warning line per reader and case. A status of an
+    announced publisher without a clock (a reader that stopped, or one whose program holds back every command) gives
+    no clock, but its ``commands_stopped`` and ``refused/<own gid>`` count, so the sender learns them at once.
 
     Times are CLOCK_BOOTTIME (session.command_clock_ns), the deadline's clock: a status from before a suspend is
     not fresh after it. ``several``: the sessions of the first two or more readers' clocks that were fresh at once,
@@ -1992,11 +1994,14 @@ class CommandClock:
         at = now_ns * 1e-9
         with self._lock:
             token_zid = self._announced.get(sample.gid)
+        mine = f"{REFUSED_PREFIX}{self._own_gid().hex()}" if self._own_gid is not None else None
         for status in DiagnosticArray.deserialize(payload).status:
             values = {kv.key: kv.value for kv in status.values}
             zid, clock = values.get("zid"), values.get("clock_ns", "")
             if not zid or not re.fullmatch(r"[0-9]{1,18}", clock):
-                if token_zid is not None and STOPPED_KEY in values:  # a reader that stopped gives no clock
+                # no clock: a reader that stopped, or one whose program holds back every command (spec 9.10.7). Its
+                # stop and its refusals of this sender count; a clock is never taken from it
+                if token_zid is not None and (STOPPED_KEY in values or mine in values):
                     self._reader_state(token_zid, values)
                 continue
             if token_zid is None:
@@ -2455,8 +2460,8 @@ class RosSubscriber(_Entity):
         self._refusals: dict[bytes, list] = {}  # gid -> [count, last case], announced gids only, last refused last
         self._unannounced = [0, ""]  # [count, last case] of the refusals of gids that no publisher token names
         self._taken_at: dict[bytes, float] = {}  # gid -> when a command of it was last taken (time.monotonic)
-        # the publisher this reader holds (spec 9.10.4 rule 3): its gid and when a command of it last reached the count
-        # check (command_clock_ns); the commands of every other publisher are refused busy meanwhile
+        # the publisher this reader holds (spec 9.10.3, hold()): its gid and when a command of it last took effect
+        # (command_clock_ns); the commands of every other publisher are refused busy meanwhile
         self._holder: bytes | None = None
         self._held_ns = 0
         self._announced: dict[bytes, Token] = {}
@@ -2707,25 +2712,56 @@ class RosSubscriber(_Entity):
             return None
         return fields
 
-    def _take_count(self, gid_: bytes, start: str, count: int) -> tuple[str, str] | None:
-        """The count check of spec 9.10.4, and the count stored when it passes, under one lock with the token check
-        (a token that went in between leaves nothing behind): the first count of a chain (gid, start) is taken, a
-        later one must be above the chain's last and at most MAX_COUNT_STEP above it. Before the count, the hold
-        (spec 9.10.4 rule 3): while the reader holds another publisher, the command is refused busy.
+    def _busy(self, gid_: bytes, now: int) -> tuple[str, str] | None:
+        """``busy`` while the reader holds another publisher (spec 9.10.3), else None. Under _command_lock."""
+        from . import session
+        holder = self._holder
+        if holder is None or holder == gid_ or now - self._held_ns > session.COMMAND_HOLD_NS:
+            return None
+        token = self._announced.get(holder)
+        node = f", node {token.fully_qualified_node}" if token is not None else ""
+        return (session.BUSY, f"this reader takes the commands of publisher {holder.hex()}{node}: one publisher at "
+                f"a time, until its token goes or it sends nothing for {session.COMMAND_HOLD_NS / 1e9:g} s")
+
+    def hold(self, gid_: bytes) -> bool:
+        """The hold (spec 9.10.3), right before a command's effect, after every other check: False while another
+        publisher holds the reader (the command refused busy: counted, said, on_refused); else True, and publisher
+        ``gid_`` holds the reader from now on (or again). A publisher whose token went holds nothing. A command
+        reader (controller.CommandSubscriber) calls it before its callback; a program that acts on a plain
+        subscriber of a command topic calls it before it acts. A publisher whose commands are all refused holds
+        nothing.
         TODO(David): whether a reader option permits several named senders at once (now: one publisher at a time)."""
         from . import session
         took_over = None
         with self._command_lock:
+            now = session.command_clock_ns()
+            busy = self._busy(gid_, now)
+            if busy is None and gid_ in self._announced:
+                if self._holder != gid_:  # the first publisher, or one after a hold that ended
+                    took_over, self._holder = self._holder, gid_
+                self._held_ns = now
+        if busy is not None:
+            self._refuse_command(busy[0], gid_, busy[1])
+            return False
+        if took_over is not None:
+            log.warning(f"{self.topic}: this reader now takes the commands of publisher {gid_.hex()}; publisher "
+                        f"{took_over.hex()}, which it held, sent nothing for {session.COMMAND_HOLD_NS / 1e9:g} s, and "
+                        "its later commands are refused busy (spec 9.10.3)")
+        return True
+
+    def _take_count(self, gid_: bytes, start: str, count: int) -> tuple[str, str] | None:
+        """The count check of spec 9.10.4, and the count stored when it passes, under one lock with the token check
+        (a token that went in between leaves nothing behind): the first count of a chain (gid, start) is taken, a
+        later one must be above the chain's last and at most MAX_COUNT_STEP above it. Before the count, ``busy``
+        while the reader holds another publisher; the hold itself is given by :meth:`hold`, right before the
+        effect."""
+        from . import session
+        with self._command_lock:
             if gid_ not in self._announced:  # its token went since the check above
                 return (session.UNKNOWN_PUBLISHER, "its publisher's token went while it was checked")
-            now = session.command_clock_ns()
-            holder = self._holder
-            if holder is not None and holder != gid_ and now - self._held_ns <= session.COMMAND_HOLD_NS:
-                token = self._announced.get(holder)
-                node = f", node {token.fully_qualified_node}" if token is not None else ""
-                return (session.BUSY, f"this reader takes the commands of publisher {holder.hex()}{node}: one "
-                        f"publisher at a time, until its token goes or it sends nothing for "
-                        f"{session.COMMAND_HOLD_NS / 1e9:g} s")
+            busy = self._busy(gid_, session.command_clock_ns())
+            if busy is not None:
+                return busy
             chains = self._counts.setdefault(gid_, collections.OrderedDict())
             last = chains.get(start)
             if last is not None and count <= last:
@@ -2736,16 +2772,8 @@ class RosSubscriber(_Entity):
             chains[start] = count
             chains.move_to_end(start)
             self._taken_at[gid_] = time.monotonic()
-            if holder != gid_:  # the first publisher taken, or one after a hold that ended
-                took_over = holder
-                self._holder = gid_
-            self._held_ns = now
             while len(chains) > MAX_STARTS:
                 chains.popitem(last=False)
-        if took_over is not None:
-            log.warning(f"{self.topic}: this reader now takes the commands of publisher {gid_.hex()}; publisher "
-                        f"{took_over.hex()}, which it held, sent nothing for {session.COMMAND_HOLD_NS / 1e9:g} s, and "
-                        "its later commands are refused busy (spec 9.10.4)")
         return None
 
     def _stop(self, error: ProtocolError):

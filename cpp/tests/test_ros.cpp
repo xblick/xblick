@@ -673,6 +673,11 @@ namespace
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             check(not reader.take() and refused_with("(late") == 1 and refused_with("(expired) right before") == 1,
                   "refused as late (its deadline expired) when taken, the case Python's reader gives");
+            // 55a (David, 2026-12-02): a sender whose command was refused right before the effect holds nothing, so
+            // another sender's command is taken at once (before: `quick` held the reader from the receipt on)
+            check(sender.put(next().serialize()) and soon([&] { return reader.take().has_value(); }) and
+                      refused_with("(busy") == 0,
+                  "55a: the late sender holds nothing; the other sender's command is taken");
         }
         // a full queue (depth 3): the two oldest dropped (overrun), the three newest wait (B7 of the third review)
         for (int i = 0; i < 5; ++i)
@@ -989,6 +994,68 @@ namespace
         std::lock_guard lock(mutex);
         check(reader.refused() == 0 and std::is_sorted(taken.begin(), taken.end()),
               "two threads: no count refused, in order (" + std::to_string(reader.refused()) + " refused)");
+        stop.store(true);
+        beat.join();
+    }
+
+    // 56a (David, 2026-12-02): a reader whose program holds back every command (control's link while another node's
+    // status is on the key) puts its status without zid and clock_ns, with refused/<gid> "<count> held". The sender
+    // reads its refusals from that status at once, but takes no clock from it: once its last clock is older than
+    // kClockFresh it sends nothing. The binding stays (only busy ends it). Before, such a status was ignored.
+    void refusals_in_a_status_without_a_clock()
+    {
+        const std::string endpoint = "tcp/127.0.0.1:" + std::to_string(free_port());
+        zenoh::Session sr = xblick::open_session(
+            {.listen = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "nc_robot"}});
+        zenoh::Session ss = xblick::open_session(
+            {.connect = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "nc_client"}});
+        const std::string topic = "/nc_robot/controller/arms/command", type = "moveit_msgs/msg/RobotState";
+        const auto pr = ros::of(sr), ps = ros::of(ss);
+        ros::CommandReader reader(sr, *pr, pr->node(), topic, type);
+        ros::Publisher status(sr, *pr, pr->node(), ros::status_topic_of(topic),
+                              "diagnostic_msgs/msg/DiagnosticArray");
+        ros::CommandSender sender(ss, *ps, ps->node(), topic, type, std::chrono::milliseconds(250));
+        std::string own = std::string(ros::kRefusedPrefix);
+        for (const std::uint8_t b : sender.publisher().current_gid())
+        {
+            own += "0123456789abcdef"[b >> 4];
+            own += "0123456789abcdef"[b & 15];
+        }
+        std::atomic<bool> held{false}, stop{false};
+        std::thread beat([&] {
+            while (not stop.load())
+            {
+                xblick::DiagnosticArray array;
+                xblick::DiagnosticStatus st;
+                const auto values = held.load() ? std::vector<std::pair<std::string, std::string>>{{own, "1 held"}}
+                                                : reader.status_values();
+                for (const auto& [k, v] : values)
+                {
+                    st.values.push_back(xblick::KeyValue{k, v});
+                }
+                array.status.push_back(st);
+                status.put(array.serialize());
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        xblick::RobotState m;
+        m.joint_state.header.stamp = xblick::Time::from_ns(1000);
+        m.multi_dof_joint_state.header.stamp = m.joint_state.header.stamp;
+        check(soon([&] { return std::holds_alternative<std::pair<std::string, std::int64_t>>(sender.target()); }) and
+                  sender.put(m.serialize()) and soon([&] { return reader.take().has_value(); }),
+              "56a: the first command goes out and is taken");
+        held.store(true);
+        const auto start = std::chrono::steady_clock::now();
+        check(soon([&] { return sender.refused_by_reader().rfind("1 held", 0) == 0; }, 1) and
+                  std::chrono::steady_clock::now() - start < std::chrono::milliseconds(1000),
+              "56a: the sender reads its refusal from the status without a clock at once: " +
+                  sender.refused_by_reader());
+        std::this_thread::sleep_for(ros::kClockFresh + std::chrono::milliseconds(300));
+        m.joint_state.header.stamp = xblick::Time::from_ns(1001);
+        m.multi_dof_joint_state.header.stamp = m.joint_state.header.stamp;
+        check(not sender.put(m.serialize()) and sender.last_unsent().find("no clock") != std::string::npos and
+                  sender.binding_ended().empty(),
+              "56a: no clock from that status: nothing sent, the binding stays: " + sender.last_unsent());
         stop.store(true);
         beat.join();
     }
@@ -1710,6 +1777,7 @@ int main()
     command_reader_payload_and_lifetime();
     an_error_beside_an_open_query();
     commands_of_two_threads();
+    refusals_in_a_status_without_a_clock();
     command_binding_and_hold();
 
     std::printf(failures ? "%d failure(s)\n" : "ros: ok\n", failures);

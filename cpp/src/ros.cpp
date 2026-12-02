@@ -2211,7 +2211,7 @@ namespace xblick::ros
         Refusals unannounced;  // the refusals of gids that no publisher token names: one total (spec 9.10.6)
         std::map<Gid, std::chrono::steady_clock::time_point> taken_at;  // when a command of the gid was last taken
         std::optional<std::string> stopped;  // why the reader takes no more commands (stop_commands)
-        // the publisher this reader holds (spec 9.10.4 rule 3) and when a command of it was last taken (command
+        // the publisher this reader holds (spec 9.10.3, hold()) and when a command of it last took effect (command
         // clock); every other publisher's commands are refused kTopicBusy meanwhile
         std::optional<Gid> holder;
         std::int64_t held_ns = 0;
@@ -2421,27 +2421,62 @@ namespace xblick::ros
             return c;
         }
 
-        // The count check of spec 9.10.4, and the count stored when it passes, under one lock with a look at the
-        // token (one that went since the publisher check leaves nothing behind): the first count of a chain (gid,
-        // start) is taken, a later one must be above the chain's last and at most kTopicMaxCountStep above it. Before
-        // the count, the hold (spec 9.10.4 rule 3): while the reader holds another publisher, kTopicBusy.
-        // TODO(David): whether a reader option permits several named senders at once (now: one publisher at a time).
-        std::optional<CommandRefusal> take_count(const Gid& gid, const std::string& start, std::int64_t count)
+        // kTopicBusy while the reader holds another publisher (spec 9.10.3), else none. Under `mutex`.
+        std::optional<CommandRefusal> busy_for(const Gid& gid, std::int64_t now) const
         {
+            if (not holder or *holder == gid or now - held_ns > kCommandHoldNs)
+            {
+                return std::nullopt;
+            }
+            const auto it = announced.find(*holder);
+            const std::string node = it == announced.end() ? "" : ", node " + it->second.second;
+            return CommandRefusal{std::string(kTopicBusy),
+                                  "this reader takes the commands of publisher " + hex_of(*holder) + node +
+                                      ": one publisher at a time, until its token goes or it sends nothing for " +
+                                      std::to_string(kCommandHoldNs / 1000000000) + " s"};
+        }
+
+        // Subscriber::hold. TODO(David): whether a reader option permits several named senders at once (now: one
+        // publisher at a time).
+        bool hold(const Gid& gid)
+        {
+            std::optional<CommandRefusal> busy;
             std::optional<Gid> took_over;
-            auto refusal = take_count_locked(gid, start, count, took_over);
+            {
+                std::lock_guard lock(mutex);
+                const std::int64_t now = command_clock_ns();
+                busy = busy_for(gid, now);
+                if (not busy and announced.count(gid))  // a publisher whose token went holds nothing
+                {
+                    if (not holder or *holder != gid)  // the first publisher, or one after a hold that ended
+                    {
+                        took_over = holder;
+                        holder = gid;
+                    }
+                    held_ns = now;
+                }
+            }
+            if (busy)
+            {
+                refuse_command(busy->schema, gid, busy->reason);
+                return false;
+            }
             if (took_over)
             {
                 say(topic + ": this reader now takes the commands of publisher " + hex_of(gid) + "; publisher " +
                     hex_of(*took_over) + ", which it held, sent nothing for " +
                     std::to_string(kCommandHoldNs / 1000000000) + " s, and its later commands are refused busy (spec "
-                    "9.10.4)");
+                    "9.10.3)");
             }
-            return refusal;
+            return true;
         }
 
-        std::optional<CommandRefusal> take_count_locked(const Gid& gid, const std::string& start, std::int64_t count,
-                                                        std::optional<Gid>& took_over)
+        // The count check of spec 9.10.4, and the count stored when it passes, under one lock with a look at the
+        // token (one that went since the publisher check leaves nothing behind): the first count of a chain (gid,
+        // start) is taken, a later one must be above the chain's last and at most kTopicMaxCountStep above it. Before
+        // the count, kTopicBusy while the reader holds another publisher; the hold itself is given by hold(), right
+        // before the effect.
+        std::optional<CommandRefusal> take_count(const Gid& gid, const std::string& start, std::int64_t count)
         {
             std::lock_guard lock(mutex);
             if (not announced.count(gid))
@@ -2449,15 +2484,9 @@ namespace xblick::ros
                 return CommandRefusal{std::string(kTopicUnknownPublisher),
                                       "its publisher's token went while it was checked"};
             }
-            const std::int64_t now = command_clock_ns();
-            if (holder and *holder != gid and now - held_ns <= kCommandHoldNs)
+            if (auto busy = busy_for(gid, command_clock_ns()))
             {
-                const auto it = announced.find(*holder);
-                const std::string node = it == announced.end() ? "" : ", node " + it->second.second;
-                return CommandRefusal{std::string(kTopicBusy),
-                                      "this reader takes the commands of publisher " + hex_of(*holder) + node +
-                                          ": one publisher at a time, until its token goes or it sends nothing for " +
-                                          std::to_string(kCommandHoldNs / 1000000000) + " s"};
+                return busy;
             }
             auto& chains = counts[gid];
             const auto it = std::find_if(chains.begin(), chains.end(), [&](const auto& c) { return c.first == start; });
@@ -2487,12 +2516,6 @@ namespace xblick::ros
             {
                 chains.erase(chains.begin());
             }
-            if (not holder or *holder != gid)  // the first publisher taken, or one after a hold that ended
-            {
-                took_over = holder;
-                holder = gid;
-            }
-            held_ns = now;
             return std::nullopt;
         }
 
@@ -2888,6 +2911,11 @@ namespace xblick::ros
     {
         std::lock_guard lock(state_->mutex);
         state_->count_refusal(gid, kase);
+    }
+
+    bool Subscriber::hold(const Gid& gid)
+    {
+        return state_->hold(gid);
     }
 
     void Subscriber::on_publisher_gone(std::function<void(const Gid&)> listener)
@@ -3297,7 +3325,9 @@ namespace xblick::ros
                 }
                 if (zid_of.empty() or not std::regex_match(clock, digits))
                 {
-                    if (token_zid and stopped_why)  // a reader that stopped gives no clock (spec 9.10.7)
+                    // no clock: a reader that stopped, or one whose program holds back every command (spec 9.10.7).
+                    // Its stop and its refusals of this sender count; a clock is never taken from it
+                    if (token_zid and (stopped_why or refusals))
                     {
                         reader_state(*token_zid, stopped_why, unannounced_of, refusals);
                     }
@@ -4264,6 +4294,10 @@ namespace xblick::ros
             if (const std::string age = state_->age_of(command.stamp_ns); not age.empty())
             {
                 state_->refuse(gid, std::string(kTopicAge), age);
+                continue;
+            }
+            if (not subscriber_->hold(gid))  // busy: refused there (counted, said, told)
+            {
                 continue;
             }
             return command;

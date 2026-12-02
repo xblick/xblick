@@ -215,7 +215,9 @@ class CommandSubscriber:
     finds ``depth`` waiting drops the oldest one, which is refused ``overrun``, and waits itself, so that a slow
     controller acts on the newest target, never on a stale one while newer ones are refused. Each refusal's reason
     names its case and publisher, ``(<case>, publisher <8 hex digits>)``; the payload's cases are ``payload``,
-    ``age``, ``stale`` on receipt and ``late`` and ``age`` right before the callback. :meth:`close` refuses the
+    ``age``, ``stale`` on receipt and ``late``, ``age`` and ``busy`` right before the callback. A publisher holds the
+    reader (one at a time, spec 9.10.3) only from a command that passed every check, right before its callback
+    (ros.RosSubscriber.hold): one whose commands are all refused holds nothing. :meth:`close` refuses the
     commands still waiting as ``closed`` (counted, one line, not given to ``on_refused``)."""
 
     def __init__(self, session: zenoh.Session, robot: str, controller: str, callback: Callable[[Command], None],
@@ -371,6 +373,8 @@ class CommandSubscriber:
                 if late or age:
                     self._subscriber.note_refused(gid, LATE if late else AGE)
                     item = late or self._reason(AGE, gid, age)
+                elif not self._subscriber.hold(gid):  # busy: refused there, its reason comes through _refuse
+                    continue
                 else:
                     item = command
             if isinstance(item, str):

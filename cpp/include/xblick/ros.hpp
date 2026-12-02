@@ -736,6 +736,12 @@ namespace xblick::ros
         // A command topic (spec 9.10.6): a command of publisher `gid` refused above this reader (CommandReader: its
         // deadline when taken, a full queue), in the publisher's refusals, not in refused() (its owner counts it).
         void note_refused(const Gid& gid, const std::string& kase);
+        // A command topic: the hold (spec 9.10.3), right before a command's effect, after every other check: false
+        // while another publisher holds the reader (the command refused kTopicBusy: counted, said, on_refused); else
+        // true, and publisher `gid` holds the reader from now on (or again). A publisher whose token went holds
+        // nothing. CommandReader::take() calls it; a program that acts on a plain Subscriber calls it before it acts.
+        // A publisher whose commands are all refused holds nothing.
+        bool hold(const Gid& gid);
         // Takes no more commands, for good: each later sample is refused kTopicStopped, status_values() says why.
         void stop_commands(const std::string& why);
         // A command topic: called with a publisher's gid when its last token went (in Zenoh's thread), after this
@@ -795,7 +801,8 @@ namespace xblick::ros
     // high-rate stream goes on. A clock counts only from a status whose publisher's token (ROS's graph, the status
     // topic) names the status's zid; others are ignored (ignored_statuses(), one line per publisher). The reader's
     // refusals of this sender's gid in its status (spec 9.10.6) show in refused_by_reader() and one warning line per
-    // reader and case. Thread-safe: the count and the put of one command go together, so counts go out in order.
+    // reader and case, also from a status without a clock (a reader whose program holds back every command), which
+    // gives no clock. Thread-safe: the count and the put of one command go together, so counts go out in order.
     //
     // The binding (spec 9.10.8), as Python's: the sender is bound to one reader session, `target` from the start,
     // else the reader its first command went to (the one whose clock was fresh). It never moves to another session
@@ -878,8 +885,9 @@ namespace xblick::ros
     // kTopicPayload, and the reader goes on; a wall-clock stamp more than `max_age` off this PC's clock kTopicAge; a
     // stamp not newer than the last one taken from its publisher (gid, forgotten with its token) kTopicStale. The
     // commands that pass wait in a queue, from which the application takes them in arrival order. take() checks the
-    // deadline again right before the effect (9.10.5) and the stamp's age: a command that fails is refused
-    // (kTopicLate, kTopicAge) and the next one looked at. A command that finds `depth` commands waiting drops the
+    // deadline again right before the effect (9.10.5) and the stamp's age, then gives the hold (Subscriber::hold,
+    // 9.10.3): a command that fails is refused (kTopicLate, kTopicAge, kTopicBusy) and the next one looked at; only a
+    // command that passes every check holds the reader for its publisher. A command that finds `depth` commands waiting drops the
     // oldest, which is refused kTopicOverrun, and waits itself: a controller acts on the newest target, never on a
     // stale one while newer ones are refused. execute(run) takes the next command and runs it; only an exception of
     // `run`, the application's own code, stops the reader for good (stop()): check() rethrows it, the waiting

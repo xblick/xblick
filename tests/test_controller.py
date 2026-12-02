@@ -1166,6 +1166,125 @@ def test_a_reader_takes_the_commands_of_one_sender_at_a_time(monkeypatch, caplog
             session.close()
 
 
+def block_the_command_thread(a, reader_topic, refusals: list, release: threading.Event):
+    """A refused raw put whose on_refused (the reader's command thread) waits for ``release``: the commands that come
+    meanwhile wait in the reader's queue, nothing takes effect."""
+    key = ros.data_key(ros.of(a).domain, reader_topic, RobotState.TYPE, ros.hash_of(RobotState.TYPE))
+    ros._raw(a).put(key, b"", attachment=ros.encode_attachment(1, time.time_ns(), bytes(range(16)), {"v": 1}))
+    wait_until(lambda: len(refusals) == 1)
+    assert not release.is_set()
+
+
+def test_a_sender_refused_right_before_the_effect_holds_nothing(sessions):
+    """55a (David, 2026-12-02; control's I1): only a command that passes every check holds the reader, the checks
+    right before the effect among them. A sender whose command is refused late there holds nothing, and another
+    sender's command is taken at once. Before the change the late sender held the reader from the receipt on, and
+    the other sender's command was refused busy (its binding ended)."""
+    a, b = sessions
+    got, refusals = [], []
+    release = threading.Event()
+
+    def refused(reason):
+        refusals.append(reason)
+        release.wait(5)
+
+    reader = CommandSubscriber(b, "robot", "arms", lambda c: got.append(c.joints["j"]), on_refused=refused)
+    clock = Clock(b)
+    late = ready(CommandPublisher(a, "robot", "arms", ROOT, lead=0.05))
+    other = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    try:
+        block_the_command_thread(a, reader._topic, refusals, release)
+        assert late.send(joints={"j": 1.0}, stamp_ns=1_000) is not None
+        wait_until(lambda: reader._waiting == 1)
+        time.sleep(0.2)  # its deadline, 0.05 s ahead, passes while it waits
+        release.set()
+        wait_until(lambda: len(refusals) == 2)
+        assert "(late, publisher" in refusals[1], refusals
+        wait_until(lambda: late.status()["refused_by_reader"].startswith("1 late"))
+        assert other.send(joints={"j": 2.0}, stamp_ns=2_000) is not None
+        wait_until(lambda: got == [2.0])
+        status = other.status()
+        assert status["refused_by_reader"] == "" and status["binding_ended"] == "", status
+    finally:
+        release.set()
+        for p in (late, other, clock, reader):
+            p.close()
+
+
+def test_of_two_commands_waiting_at_once_the_first_effect_holds_the_reader(sessions):
+    """55a: two senders' commands that wait at once, while no publisher holds the reader, both pass the checks on
+    receipt. The first one's effect gives its sender the hold; the second is refused busy right before its effect,
+    and its sender's binding ends (spec 9.10.8)."""
+    a, b = sessions
+    got, refusals = [], []
+    release = threading.Event()
+
+    def refused(reason):
+        refusals.append(reason)
+        release.wait(5)
+
+    reader = CommandSubscriber(b, "robot", "arms", lambda c: got.append(c.joints["j"]), on_refused=refused)
+    clock = Clock(b)
+    first = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    second = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    try:
+        block_the_command_thread(a, reader._topic, refusals, release)
+        assert first.send(joints={"j": 1.0}, stamp_ns=1_000) is not None
+        assert second.send(joints={"j": 2.0}, stamp_ns=2_000) is not None
+        wait_until(lambda: reader._waiting == 2)
+        release.set()
+        wait_until(lambda: len(refusals) == 2)
+        assert got == [1.0] and "(busy, publisher" in refusals[1], (got, refusals)
+        wait_until(lambda: "busy" in second.status()["binding_ended"])
+        assert first.send(joints={"j": 1.5}) is not None
+        wait_until(lambda: got == [1.0, 1.5])
+    finally:
+        release.set()
+        for p in (first, second, clock, reader):
+            p.close()
+
+
+def test_a_status_without_a_clock_tells_the_sender_its_refusals(sessions, monkeypatch):
+    """56a (David, 2026-12-02): a reader whose program holds back every command (control's link while another
+    node's status is on the key) puts its status without zid and clock_ns, with refused/<gid> "<count> held". The
+    sender reads its refusals from that status at once (refused_by_reader), but takes no clock from it: once its
+    last clock is older than CLOCK_FRESH_S, it sends nothing ("no clock"). The binding stays (only busy ends it).
+    Before the change the sender ignored such a status and learned the refusal only when the clock came back."""
+    from xblick.controller import _status_array
+    from xblick.msg import DiagnosticArray
+    monkeypatch.setattr(ros, "CLOCK_FRESH_S", 0.5)
+    a, b = sessions
+    got = []
+    reader = CommandSubscriber(b, "robot", "arms", got.append)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    held = None
+    try:
+        assert commands.send(joints={"j": 0.1}) is not None
+        wait_until(lambda: len(got) == 1)
+        clock.close()
+        clock = None
+        held = ros.of(b).node.publisher(topics.controller("robot", "arms", topics.STATUS), DiagnosticArray.TYPE)
+        wait_until(lambda: held.gid in commands._sender.clock._announced)
+        own = commands._sender.publisher.gid.hex()
+        status = bytes(_status_array("status", "arms", {"active": "false", f"refused/{own}": "1 held"}).serialize())
+        start = time.monotonic()
+        held.put(status)
+        wait_until(lambda: commands.status()["refused_by_reader"].startswith("1 held"), timeout=0.4)
+        assert time.monotonic() - start < 0.4
+        end = time.monotonic() + 0.8
+        while time.monotonic() < end:  # the clockless status goes on; the last clock gets old
+            held.put(status)
+            time.sleep(0.02)
+        assert commands.send(joints={"j": 0.2}) is None
+        status_now = commands.status()
+        assert "no clock" in status_now["last_unsent"] and status_now["binding_ended"] == "", status_now
+    finally:
+        for p in (held, clock, commands, reader):
+            if p is not None:
+                p.close()
+
+
 def test_a_second_command_reader_in_one_session_is_refused(sessions, caplog):
     """m-a of the fourth review: a second CommandSubscriber of one topic in one session would take every command too
     (they share the session, the commands' node): it is refused when it is made, with one line, while the first
