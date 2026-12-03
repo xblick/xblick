@@ -2469,7 +2469,7 @@ namespace xblick::ros
             if (took_over)
             {
                 say(topic + ": this reader now takes the commands of publisher " + hex_of(gid) + "; publisher " +
-                    hex_of(*took_over) + ", which it held, sent nothing for " +
+                    hex_of(*took_over) + ", which it held, had no command take effect for " +
                     std::to_string(kCommandHoldNs / 1000000000) + " s, and its later commands are refused busy (spec "
                     "9.10.3)");
             }

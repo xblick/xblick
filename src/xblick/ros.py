@@ -2753,8 +2753,8 @@ class RosSubscriber(_Entity):
             return False
         if took_over is not None:
             log.warning(f"{self.topic}: this reader now takes the commands of publisher {gid_.hex()}; publisher "
-                        f"{took_over.hex()}, which it held, sent nothing for {session.COMMAND_HOLD_NS / 1e9:g} s, and "
-                        "its later commands are refused busy (spec 9.10.3)")
+                        f"{took_over.hex()}, which it held, had no command take effect for "
+                        f"{session.COMMAND_HOLD_NS / 1e9:g} s, and its later commands are refused busy (spec 9.10.3)")
         return True
 
     def _take_count(self, gid_: bytes, start: str, count: int) -> tuple[str, str] | None:

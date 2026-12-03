@@ -660,7 +660,8 @@ namespace
         check(soon([&] { return reader.waiting() == 1; }) and reader.take().has_value(),
               "N8: count 1 of a new start of the gid is taken");
         // the deadline again when taken: a lead of 50 ms, taken after 150 ms. The reader holds `sender` (C2 of the
-        // fourth review): a second sender's commands are busy until `sender` sent nothing for kCommandHoldNs
+        // fourth review): a second sender's commands are busy until no command of `sender` took effect for
+        // kCommandHoldNs
         std::this_thread::sleep_for(std::chrono::nanoseconds(xblick::kCommandHoldNs + 200000000));
         {
             ros::CommandSender quick(sender_session, *spart, spart->node(), topic, type, std::chrono::milliseconds(50));

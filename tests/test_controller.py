@@ -1167,9 +1167,9 @@ def test_a_reader_takes_the_commands_of_one_sender_at_a_time(monkeypatch, caplog
     """C2 of the fourth review (probe_switch.py [two senders]): two senders to one reader. The first whose command is
     taken holds the reader; the other's commands are refused busy (counted, one line per publisher, refused/<gid>),
     and that sender says so in one warning line and sends no more (send() None, the reason names busy). The hold ends
-    when the holder's token goes, or when it sent nothing for session.COMMAND_HOLD_NS; a sender that comes then
-    holds the reader, and the old holder's commands are refused busy. Before the fix the reader took both streams,
-    interleaved."""
+    when the holder's token goes, or when no command of it took effect for session.COMMAND_HOLD_NS; a sender that
+    comes then holds the reader, and the old holder's commands are refused busy. Before the fix the reader took both
+    streams, interleaved."""
     import xblick.session
     a, b, c, d = four_sessions()
     got, refusals = [], []
