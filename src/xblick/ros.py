@@ -2724,7 +2724,8 @@ class RosSubscriber(_Entity):
         token = self._announced.get(holder)
         node = f", node {token.fully_qualified_node}" if token is not None else ""
         return (session.BUSY, f"this reader takes the commands of publisher {holder.hex()}{node}: one publisher at "
-                f"a time, until its token goes or it sends nothing for {session.COMMAND_HOLD_NS / 1e9:g} s")
+                f"a time, until its token goes or no command of it takes effect for "
+                f"{session.COMMAND_HOLD_NS / 1e9:g} s")
 
     def hold(self, gid_: bytes) -> bool:
         """The hold (spec 9.10.3), right before a command's effect, after every other check: False while another

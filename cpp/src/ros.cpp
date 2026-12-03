@@ -2432,7 +2432,8 @@ namespace xblick::ros
             const std::string node = it == announced.end() ? "" : ", node " + it->second.second;
             return CommandRefusal{std::string(kTopicBusy),
                                   "this reader takes the commands of publisher " + hex_of(*holder) + node +
-                                      ": one publisher at a time, until its token goes or it sends nothing for " +
+                                      ": one publisher at a time, until its token goes or no command of it takes "
+                                      "effect for " +
                                       std::to_string(kCommandHoldNs / 1000000000) + " s"};
         }
 
