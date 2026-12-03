@@ -2732,7 +2732,10 @@ class RosSubscriber(_Entity):
         token went since the command came (refused unknown_publisher: its commands could interleave with another
         sender's); else True, and publisher ``gid_`` holds the reader from now on (or again). A command reader
         (controller.CommandSubscriber) calls it before its callback; a program that acts on a plain subscriber of a
-        command topic calls it before it acts. A publisher whose commands are all refused holds nothing.
+        command topic calls it before it acts, and sets ``executes = True`` on that subscriber, so that its status
+        gives the clock and ``commands_stopped`` (spec 9.10.7; a plain subscriber without it gives neither). A
+        publisher whose commands are all refused by this reader holds nothing; a command that the program refuses
+        after ``hold`` (note_refused) holds it all the same.
         TODO(David): whether a reader option permits several named senders at once (now: one publisher at a time)."""
         from . import session
         took_over = None

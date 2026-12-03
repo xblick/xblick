@@ -106,10 +106,10 @@ the robot's controller does not hand a running stream to the robot.
 
 A reader takes the commands of one sender at a time: the first sender whose command passes every check, those right
 before the effect among them, holds it, and the commands of any other sender are refused `busy` until the holder's
-publisher goes or no command of it took effect for 3 s. A sender whose commands are all refused holds nothing. The
-refused sender reads the refusal in the reader's status, says so in one warning line and sends no more. Two users
-who start the same sending program therefore never have their commands interleaved. One session has one reader of a
-command topic: a second one is refused while the first takes commands.
+publisher goes or no command of it took effect for 3 s. A sender whose commands are all refused by the reader holds
+nothing. The refused sender reads the refusal in the reader's status, says so in one warning line and sends no more.
+Two users who start the same sending program therefore never have their commands interleaved. One session has one
+reader of a command topic: a second one is refused while the first takes commands.
 
 Commands carry no proof of their sender, as in 0.5. The node named in a command is the target's Zenoh id, which its
 tokens and replies show to every program on the network. A program that captures a request can send it again until

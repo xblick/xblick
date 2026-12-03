@@ -674,7 +674,8 @@ request does.
    **Decided 2026-12-02** (55a): the publisher of the first command that passes every check holds the reader, the
    checks right before the effect among them (rules 4 and 5). The command reader gives the hold right before the
    effect (`RosSubscriber.hold`, `Subscriber::hold`), after `late` and `age`, and checks `busy` there once more. A
-   publisher whose commands are all refused holds nothing. A plain subscriber of the topic holds nothing unless its
+   publisher whose commands are all refused by the reader holds nothing; a command that the application refuses after
+   the hold (`note_refused`) holds it all the same. A plain subscriber of the topic holds nothing unless its
    program calls `hold` before it acts. Before, the hold was given on receipt, so a command refused `late` or `age`
    held the reader; control's link gives it after its own checks too. **Decided 2026-12-03** (review 57, m1): a
    command whose publisher's token went between its receipt and `hold` is refused `unknown_publisher` there and takes

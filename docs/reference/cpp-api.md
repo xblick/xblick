@@ -289,9 +289,10 @@ announces with that `zid`.
 A reader takes the commands of one sender at a time. The first sender whose command passes every check holds it;
 the commands of every other sender are refused `busy` (`kTopicBusy`), until the holder's publisher token goes or no
 command of it took effect for 3 s (`kCommandHoldNs`). `take()` gives the hold right before the effect, after `late`
-and `age` (`Subscriber::hold`, which checks `busy` once more), so a sender whose commands are all refused holds
-nothing. A program that acts on a plain `ros::Subscriber` calls `hold(gid)` before it acts. One session has one reader of a topic: a second `CommandReader` of the topic is
-refused (`RosError`) while the first takes commands.
+and `age` (`Subscriber::hold`, which checks `busy` once more), so a sender whose commands are all refused by the
+reader holds nothing; a command that the application refuses after the hold holds it all the same. A program that
+acts on a plain `ros::Subscriber` calls `hold(gid)` before it acts. One session has one reader of a topic: a second
+`CommandReader` of the topic is refused (`RosError`) while the first takes commands.
 
 The duties of the application that owns a `CommandReader`:
 
