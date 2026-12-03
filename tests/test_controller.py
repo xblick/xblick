@@ -905,6 +905,27 @@ def test_state_of_made_up_and_gone_publishers_is_bounded(sessions):
     reader.close()
 
 
+def test_the_hold_refuses_a_publisher_whose_token_went(sessions):
+    """Review 57, m1: hold() for a publisher whose token went between the command's receipt and its effect refuses
+    the command as unknown_publisher (it returned True, so that command took effect while another publisher could
+    take the hold); a publisher whose token is there holds the reader."""
+    a, b = sessions
+    topic = topics.controller_command("robot", "arms")
+    refusals = []
+    tap = ros.of(b).node.subscriber(topic, RobotState.TYPE, lambda payload, sample: None, on_refused=refusals.append)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    gid = commands._publisher.gid
+    try:
+        wait_until(lambda: gid in tap._announced)
+        commands.close()
+        wait_until(lambda: gid not in tap._announced)
+        assert not tap.hold(gid)
+        assert tap._holder is None
+        assert refusals and "(unknown_publisher," in refusals[-1], refusals
+    finally:
+        tap.close()
+
+
 def test_a_command_not_sent_returns_none_and_is_not_counted_as_sent(sessions):
     """Minor findings: a deadline out of range (a negative one; C++ checked it, Python did not) and a put that found
     no subscriber in that instant are not sent: send() returns None, unsent counts them, sent does not."""

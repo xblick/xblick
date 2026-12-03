@@ -146,7 +146,8 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
   command that passes every check, those right before the effect among them, gives its sender the hold (Python
   `RosSubscriber.hold`, C++ `Subscriber::hold`). A sender also reads its refusals from a reader's status without a
   clock (a reader that holds back every command) and takes no clock from it. A second command
-  reader of one topic in one session is refused.
+  reader of one topic in one session is refused. A command whose publisher's token went before the hold is refused
+  `unknown_publisher` at the hold; it took effect without holding the reader.
 - Python: a plain subscriber of a command topic in the controller's session no longer gives its status a clock, nor
   hides the command reader's `commands_stopped`; senders kept sending to a stopped reader.
 - A sender's clock of its reader is fresh on `CLOCK_BOOTTIME`, the deadline's clock (a status from before a suspend

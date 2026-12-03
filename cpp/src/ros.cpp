@@ -2440,13 +2440,18 @@ namespace xblick::ros
         // publisher at a time).
         bool hold(const Gid& gid)
         {
-            std::optional<CommandRefusal> busy;
+            std::optional<CommandRefusal> refusal;
             std::optional<Gid> took_over;
             {
                 std::lock_guard lock(mutex);
                 const std::int64_t now = command_clock_ns();
-                busy = busy_for(gid, now);
-                if (not busy and announced.count(gid))  // a publisher whose token went holds nothing
+                refusal = busy_for(gid, now);
+                if (not refusal and not announced.count(gid))  // its token went: it must not act beside a holder
+                {
+                    refusal = CommandRefusal{std::string(kTopicUnknownPublisher),
+                                             "its publisher's token went before its effect"};
+                }
+                if (not refusal)
                 {
                     if (not holder or *holder != gid)  // the first publisher, or one after a hold that ended
                     {
@@ -2456,9 +2461,9 @@ namespace xblick::ros
                     held_ns = now;
                 }
             }
-            if (busy)
+            if (refusal)
             {
-                refuse_command(busy->schema, gid, busy->reason);
+                refuse_command(refusal->schema, gid, refusal->reason);
                 return false;
             }
             if (took_over)

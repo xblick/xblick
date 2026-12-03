@@ -1197,6 +1197,31 @@ namespace
         beat.join();
     }
 
+    // Review 57, m1: hold() for a publisher whose token went between a command's receipt and its effect refuses the
+    // command as unknown_publisher (it returned true, so the command took effect beside a later holder).
+    void hold_refuses_a_publisher_whose_token_went()
+    {
+        zenoh::Session session = xblick::open_session({.ros = ros::Options{.domain = kDomain, .node = "hold_gone"}});
+        const auto part = ros::of(session);
+        const std::string topic = "/hold_gone/controller/arms/command", type = "moveit_msgs/msg/RobotState";
+        std::vector<std::string> reasons;
+        std::mutex reasons_mutex;
+        ros::Subscriber reader(session, *part, part->node(), topic, type,
+                               [](std::vector<std::uint8_t>&&, const ros::Received&) {});
+        reader.on_refused([&](const std::string& why) {
+            std::lock_guard lock(reasons_mutex);
+            reasons.push_back(why);
+        });
+        auto publisher = std::make_unique<ros::Publisher>(session, *part, part->node(), topic, type);
+        const ros::Gid gid = publisher->entity().gid;
+        check(soon([&] { return reader.hold(gid); }), "m1: a publisher whose token is there holds the reader");
+        publisher.reset();
+        check(soon([&] { return not reader.hold(gid); }), "m1: once its token went, hold() refuses it");
+        std::lock_guard lock(reasons_mutex);
+        check(not reasons.empty() and reasons.back().find("(unknown_publisher,") != std::string::npos,
+              "m1: the refusal's case is unknown_publisher: " + (reasons.empty() ? std::string() : reasons.back()));
+    }
+
     // A command service (CommandQuery's default, command and ros_head on) refuses a request without our command
     // object: ROS's 33 bytes only (a stock client, ros2 service call) and no attachment at all (spec 9.9.3); C++
     // executed both. The plain mode, named (command = false), executes the 33 bytes alone and, as Python, refuses a
@@ -1779,6 +1804,7 @@ int main()
     commands_of_two_threads();
     refusals_in_a_status_without_a_clock();
     command_binding_and_hold();
+    hold_refuses_a_publisher_whose_token_went();
 
     std::printf(failures ? "%d failure(s)\n" : "ros: ok\n", failures);
     return failures ? 1 : 0;

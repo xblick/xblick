@@ -738,8 +738,8 @@ namespace xblick::ros
         void note_refused(const Gid& gid, const std::string& kase);
         // A command topic: the hold (spec 9.10.3), right before a command's effect, after every other check: false
         // while another publisher holds the reader (the command refused kTopicBusy: counted, said, on_refused); else
-        // true, and publisher `gid` holds the reader from now on (or again). A publisher whose token went holds
-        // nothing. CommandReader::take() calls it; a program that acts on a plain Subscriber calls it before it acts.
+        // true, and publisher `gid` holds the reader from now on (or again). A publisher whose token went since the
+        // command came is refused kTopicUnknownPublisher (false). CommandReader::take() calls it; a program that acts on a plain Subscriber calls it before it acts.
         // A publisher whose commands are all refused holds nothing.
         bool hold(const Gid& gid);
         // Takes no more commands, for good: each later sample is refused kTopicStopped, status_values() says why.

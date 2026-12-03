@@ -2728,23 +2728,25 @@ class RosSubscriber(_Entity):
 
     def hold(self, gid_: bytes) -> bool:
         """The hold (spec 9.10.3), right before a command's effect, after every other check: False while another
-        publisher holds the reader (the command refused busy: counted, said, on_refused); else True, and publisher
-        ``gid_`` holds the reader from now on (or again). A publisher whose token went holds nothing. A command
-        reader (controller.CommandSubscriber) calls it before its callback; a program that acts on a plain
-        subscriber of a command topic calls it before it acts. A publisher whose commands are all refused holds
-        nothing.
+        publisher holds the reader (the command refused busy: counted, said, on_refused), or when the publisher's
+        token went since the command came (refused unknown_publisher: its commands could interleave with another
+        sender's); else True, and publisher ``gid_`` holds the reader from now on (or again). A command reader
+        (controller.CommandSubscriber) calls it before its callback; a program that acts on a plain subscriber of a
+        command topic calls it before it acts. A publisher whose commands are all refused holds nothing.
         TODO(David): whether a reader option permits several named senders at once (now: one publisher at a time)."""
         from . import session
         took_over = None
         with self._command_lock:
             now = session.command_clock_ns()
-            busy = self._busy(gid_, now)
-            if busy is None and gid_ in self._announced:
+            refusal = self._busy(gid_, now)
+            if refusal is None and gid_ not in self._announced:
+                refusal = (session.UNKNOWN_PUBLISHER, "its publisher's token went before its effect")
+            if refusal is None:
                 if self._holder != gid_:  # the first publisher, or one after a hold that ended
                     took_over, self._holder = self._holder, gid_
                 self._held_ns = now
-        if busy is not None:
-            self._refuse_command(busy[0], gid_, busy[1])
+        if refusal is not None:
+            self._refuse_command(refusal[0], gid_, refusal[1])
             return False
         if took_over is not None:
             log.warning(f"{self.topic}: this reader now takes the commands of publisher {gid_.hex()}; publisher "
