@@ -807,6 +807,36 @@ def test_a_stopped_reader_left_open_does_not_mark_a_working_one(sessions):
     assert ros.of(b).command_status(topic) == {} and not ros.of(b).takes_commands(topic)
 
 
+def test_a_plain_subscriber_beside_the_reader_neither_keeps_the_clock_nor_hides_the_stop(sessions):
+    """Review 57, M2 (its probe probe_tap.py): a plain RosSubscriber of the command topic in the controller's session
+    is no command reader. Once the CommandSubscriber's callback raised, the status gives no clock and says
+    commands_stopped, and the sender sends nothing more (with the tap: five later send() calls said sent, and
+    binding_ended stayed empty). A session with only a tap gives no clock either."""
+    a, b = sessions
+    topic = topics.controller_command("robot", "arms")
+    tap = ros.of(b).node.subscriber(topic, RobotState.TYPE, lambda payload, sample: None)
+    assert not ros.of(b).takes_commands(topic) and ros.of(b).command_status(topic) == {}
+
+    def boom(command):
+        raise RuntimeError("callback failed")
+
+    reader = CommandSubscriber(b, "robot", "arms", boom)
+    clock = Clock(b)
+    commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
+    try:
+        assert commands.send(joints={"j": 0.1}) is not None
+        wait_until(lambda: reader._subscriber.stopped is not None)
+        assert not ros.of(b).takes_commands(topic)
+        assert "callback failed" in ros.of(b).command_status(topic)[ros.STOPPED_KEY]
+        wait_until(lambda: commands.status()["binding_ended"] != "")
+        assert [commands.send(joints={"j": 0.1}) for _ in range(5)] == [None] * 5
+        assert commands.status()["sent"] == 1, commands.status()
+    finally:
+        tap.close()
+        for p in (commands, clock, reader):
+            p.close()
+
+
 def test_made_up_gids_do_not_push_a_working_senders_refusals_out_and_unannounced_ones_are_counted(sessions):
     """Review 3, m3 and m5: the status keeps the refused/<gid> entry of a publisher with a command taken within
     ros.RECENT_TAKEN_S before those of other announced publishers, so a flood of 20 announced gids does not push it

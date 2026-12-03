@@ -1287,11 +1287,13 @@ class Ros:
         """The values that this session's command readers of ``topic`` give their controller's status (spec 9.10.6):
         per publisher gid its refusals (``refused/<gid hex>``: "<count> <last case>") and, once a reader stopped
         taking commands, ``commands_stopped`` with its error; {} without a reader. ControllerPublisher.status adds
-        them, as the clock (clock_values). While a reader of the topic takes commands, only the readers that take
-        them give values: a reader that stopped and was not closed does not mark a working one as stopped. Only when
-        every reader stopped do their values, ``commands_stopped`` among them, go into the status."""
+        them, as the clock (clock_values). Only command readers count (``executes``, as check_command_reader): a
+        plain RosSubscriber of the topic, a tap, gives nothing. While a reader of the topic takes commands, only the
+        readers that take them give values: a reader that stopped and was not closed does not mark a working one as
+        stopped. Only when every reader stopped do their values, ``commands_stopped`` among them, go into the
+        status."""
         with self._lock:
-            readers = list(self._command_readers.get(topic, ()))
+            readers = [r for r in self._command_readers.get(topic, ()) if r.executes]
         taking = [r for r in readers if r.stopped is None]
         values: dict = {}
         for reader in taking or readers:
@@ -1300,10 +1302,11 @@ class Ros:
 
     def takes_commands(self, topic: str) -> bool:
         """Whether a command reader of ``topic`` in this session takes commands: one is open and has not stopped
-        (spec 9.10.7: only then does its controller's status carry the clock)."""
+        (spec 9.10.7: only then does its controller's status carry the clock). Only command readers count
+        (``executes``): a plain RosSubscriber of the topic, a tap, keeps no clock."""
         with self._lock:
             readers = list(self._command_readers.get(topic, ()))
-        return any(reader.stopped is None for reader in readers)
+        return any(reader.executes and reader.stopped is None for reader in readers)
 
     def add_node(self, name: str, namespace: str = "/") -> RosNode:
         node = RosNode(self, check_node_name(name), namespace)
