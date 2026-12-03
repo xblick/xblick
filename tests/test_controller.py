@@ -953,6 +953,7 @@ def test_two_threads_sending_at_once_keep_their_counts_in_order(sessions):
     taken = []
     reader = ros.of(b).node.subscriber(topics.controller_command("robot", "arms"), RobotState.TYPE,
                                        lambda payload, sample: taken.append(sample.command["count"]))
+    reader.executes = True  # a command reader (review 57, M2: a plain subscriber gives the status no clock)
     clock = Clock(b)
     commands = ready(CommandPublisher(a, "robot", "arms", ROOT))
     sender = commands._sender
