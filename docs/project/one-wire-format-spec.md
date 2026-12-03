@@ -603,7 +603,10 @@ services in the format of section 3, as every other topic. The rule of 0.5 that 
 
 1. A reader of a command topic refuses the samples of a publisher with another type hash (rule 12.8).
 2. The checks of 0.5 on a command stay as they are. A command service reads node and deadline from our object after
-   the 33 bytes (rule 5.2.4) and replies with the reply object (rule 5.2.5).
+   the 33 bytes (rule 5.2.4) and replies with the reply object (rule 5.2.5). **Decided 2026-12-03** (review 57, m3):
+   the controller manager of xblick-armarx's bridge refuses a switch, unload or create as expired when less than
+   100 ms are left before its deadline right before the effect, the margin its reply needs to reach the caller in
+   time. It starts no effect that it cannot answer.
 3. A command sample or request without our object after the 33 bytes, as a stock node or `ros2 topic pub` sends it,
    is refused with one line. A command sample's object is that of section 9.10, which also names the cases of
    refusal. For a command service (torque step, controller manager, a node's own command services), the refusal is
@@ -673,7 +676,13 @@ request does.
    effect (`RosSubscriber.hold`, `Subscriber::hold`), after `late` and `age`, and checks `busy` there once more. A
    publisher whose commands are all refused holds nothing. A plain subscriber of the topic holds nothing unless its
    program calls `hold` before it acts. Before, the hold was given on receipt, so a command refused `late` or `age`
-   held the reader; control's link gives it after its own checks too. The hold ends when the holder's publisher
+   held the reader; control's link gives it after its own checks too. **Decided 2026-12-03** (review 57, m1): a
+   command whose publisher's token went between its receipt and `hold` is refused `unknown_publisher` there and takes
+   no effect, since another publisher may hold the reader by then. **Decided 2026-12-03** (review 57, M1): control's
+   link checks `busy` before its controller's call and gives the hold only when the controller accepts the command. A
+   command that the controller rejects is refused `rejected` with the controller's reason, in the sender's
+   `refused/<gid>`. Control's link adds these cases to those of this rule: `held`, `sim_time`, `frame`, `tcp`,
+   `pose`, `joints` and `rejected`; a sender reports them as any other case. The hold ends when the holder's publisher
    token goes, or when no command of the holder took effect for 3 s (`session.COMMAND_HOLD_NS`, `kCommandHoldNs`,
    on the reader's `CLOCK_BOOTTIME`). The bound is the time a sender keeps a reader's clock fresh, 2 s (rule 7), plus the
    longest lead, 1 s: a sender that keeps sending, even across a pause of its reader's status, keeps its hold. A

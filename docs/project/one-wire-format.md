@@ -197,3 +197,11 @@ Each item names the approved text, what the specification states now, and why.
    reader before. Spec 9.10.7 took nothing from a status without a clock but `commands_stopped`. Now a sender also
    reads its own `refused/<gid>` there, and still takes no clock from it. Control's link leaves out the clock while
    another node's status is on the key, and its senders then learn the refusal `held` at once.
+10. **The hold only for an accepted command, and a reply margin (2026-12-03, review 57).** Item 9 gave the hold
+   to a command that passes every check of the reader. A command of a publisher whose token went before the hold
+   took effect without holding the reader. Now it is refused `unknown_publisher` (spec 9.10.3). Control's link gave
+   the hold before its controller's call, so a sender whose commands the controller rejected held the reader and
+   never learned the rejection. Now the link gives the hold only to a command that the controller accepts, and
+   refuses a rejected one with the case `rejected` in the sender's `refused/<gid>`. The bridge's controller manager
+   checked only that the deadline had not passed, so a switch with less than its reply margin left was answered not
+   ok although it took effect. Now it refuses such a command as expired (spec 9.9.2).
