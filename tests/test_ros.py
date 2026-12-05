@@ -241,7 +241,8 @@ def test_rows_of_section_9_name_their_topics():
     assert topics.imu("test/camera") == "/test/camera/imu"
     assert topics.clock("sim") == "/sim/clock" and topics.events(3, "sim") == "xblick/3/sim/events"
     assert topics.controller_command("robot", "arms") == "/robot/controller/arms/command"
-    assert topics.command("robot", "joints") == "/robot/command/joints"
+    assert topics.commanded("robot", "joints") == "/robot/commanded/joints"  # decision 29 (a): no command topic
+    assert not any(ros.commanding(topics.commanded("robot", n)) for n in ("joints", "tf"))
     assert topics.info(3, base) == "xblick/3/test/camera/color/info"
     assert topics.alive(3, base, "pc", "id") == "xblick/3/test/camera/color/info/pc/id"
     assert topics.want(3, base, "pc", "id") == "xblick/3/test/camera/color/want/pc/id"

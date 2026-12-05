@@ -32,7 +32,7 @@ The recorder finds streams in the same way as `xblick rerun`, and it looks again
 | Image streams | the compressed form as the publisher sends it: JPEG for colour on `image_raw/compressed`, lossless RVL on `image_raw/compressedDepth` or PNG for depth, PNG for label images. With the `camera_info`. |
 | Detections | as sent |
 | Point clouds | only with `--points`. They are large, and a point cloud node can compute them again from depth. |
-| Robot state | `joint_states`, `odom`, `wrench/*`, the commands and a controller's topics, found by name pattern below each namespace |
+| Robot state | `joint_states`, `odom`, `wrench/*`, a simulated robot's `commanded/*` and a controller's topics, found by name pattern below each namespace |
 | Global topics | `/tf`, `/tf_static` and `/diagnostics` |
 | Per camera | `imu`, bodies, and the `odom` of a node |
 | A simulation | its `clock` and the events on its own key |

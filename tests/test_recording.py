@@ -976,13 +976,16 @@ def test_every_channel_that_is_not_sensor_data_is_a_command_channel(sessions, tm
     finally:
         player.close()
     for name, type_name in [("robot/joint_states", "sensor_msgs/msg/JointState"), ("tf", "tf2_msgs/msg/TFMessage"),
+                            ("robot/commanded/joints", "sensor_msgs/msg/JointState"),  # echoes (rule 9.10.11)
+                            ("robot/commanded/tf", "tf2_msgs/msg/TFMessage"),
                             ("c/image_raw", "sensor_msgs/msg/Image"), ("diagnostics",
                                                                         "diagnostic_msgs/msg/DiagnosticArray")]:
         assert not recording.is_command_channel(name, type_name), name
     for name, type_name in [("robot/command/joints", "sensor_msgs/msg/JointState"),  # a part command
                             ("robot/target/tf", "tf2_msgs/msg/TFMessage"), ("cmd_vel", "geometry_msgs/msg/Twist"),
                             ("x/_service_event", "rcl_interfaces/srv/SetParameters_Event"), ("y", None),
-                            ("c/command/image_raw", "sensor_msgs/msg/Image")]:
+                            ("c/command/image_raw", "sensor_msgs/msg/Image"),
+                            ("robot/commanded/joints", "std_msgs/msg/Float64MultiArray")]:  # only the echoes' types
         assert recording.is_command_channel(name, type_name), name
 
 
@@ -1257,16 +1260,18 @@ RECORDING_0_5 = Path(__file__).parent / "data" / "recording_0_5.mcap"  # made by
 
 def test_a_0_5_recording_puts_only_camera_robot_and_world_tf_on_tf(sessions):  # noqa: F811
     """Of a 0.5 recording's names that end in tf, a camera's, a robot's and a world's play on ROS's /tf; a
-    controller's frames (<robot>/controller/<ctl>/tf, spec 9.7) and the commanded <robot>/command/tf (spec 9.6) keep
-    their own topics, so that targets never enter the live tf tree."""
+    controller's frames (<robot>/controller/<ctl>/tf, spec 9.7), a simulated robot's echo (0.5's <robot>/command/tf
+    by its name of 0.6, <robot>/commanded/tf: key_of, spec 9.6) and any other name below a part command keep their
+    own topics, so that targets never enter the live tf tree."""
     a, _ = sessions
     player = recording.Player(a, [RECORDING_0_5])
     try:
         names = ["rec05/camera/tf", "rec05/robot/tf", "rec05/sim/tf", "rec05/robot/controller/arms/tf",
-                 "rec05/robot/command/tf"]
+                 "rec05/robot/commanded/tf", "rec05/robot/command/tf"]
         player._v05.update(names)  # as channels of a 0.5 recording
         assert [player._topic(n) for n in names] == [
-            "/tf", "/tf", "/tf", "/rec05/robot/controller/arms/tf", "/rec05/robot/command/tf"]
+            "/tf", "/tf", "/tf", "/rec05/robot/controller/arms/tf", "/rec05/robot/commanded/tf",
+            "/rec05/robot/command/tf"]
     finally:
         player.close()
 
@@ -1276,7 +1281,8 @@ def test_a_recording_of_0_5_plays_on_the_topics_of_0_6(sessions, caplog):  # noq
     their camera_info (RVL on compressedDepth, info record v 5), its tf on /tf, its tf_static on /tf_static, its
     diagnostics on /diagnostics with the camera in hardware_id, the cloud and its compressed form, detections, the
     world's clock on its topic and its events on our key, the robot's joint states; our object with the source play.
-    The robot's command channel plays only when --keys names it (spec 15.1.2)."""
+    The simulation's echo <robot>/command/joints plays unasked on /<robot>/commanded/joints, no command channel (rule
+    9.10.11, decision 29 (a)): the recording has no command channel, and nothing is left out."""
     from xblick.camera import INFO_VERSION, query_info
     from xblick.msg import Clock, DiagnosticArray, JointState
 
@@ -1294,7 +1300,7 @@ def test_a_recording_of_0_5_plays_on_the_topics_of_0_6(sessions, caplog):  # noq
              "cloud_compressed": (f"/{camera}/points/cloud/compressed", "xblick_msgs/msg/CompressedPointCloud2"),
              "boxes": (f"/{camera}/boxer/boxes_3d", Detection3DArray.TYPE), "clock": (f"/{world}/clock", Clock.TYPE),
              "joints": (f"/{robot}/joint_states", JointState.TYPE),
-             "command": (f"/{robot}/command/joints", JointState.TYPE),
+             "commanded": (f"/{robot}/commanded/joints", JointState.TYPE),
              "compressed": (topics.compressed(f"{camera}/color"), CompressedImage.TYPE)}
     subs = [b.declare_subscriber(ros.address_pattern(b, topic, type_name), keep(name))
             for name, (topic, type_name) in typed.items()]
@@ -1315,10 +1321,12 @@ def test_a_recording_of_0_5_plays_on_the_topics_of_0_6(sessions, caplog):  # noq
         assert color.camera_info.width == 32
         (record,) = query_info(b, f"{camera}/depth", timeout=2.0)
         assert record["v"] == INFO_VERSION == 5 and "compressed_depth" in record["transports"]
-        wait_until(lambda: all(got.get(n) for n in typed if n != "command") and got.get("events"), timeout=5.0)
-        assert "command" not in got
-        assert any("command channels not played" in r.getMessage() and f"{robot}/command/joints" in r.getMessage()
-                   for r in caplog.records)
+        wait_until(lambda: all(got.get(n) for n in typed) and got.get("events"), timeout=5.0)
+        assert recording.command_channels([RECORDING_0_5]) == []
+        assert not any("command channels not played" in r.getMessage() for r in caplog.records)
+        assert JointState.deserialize(got["commanded"][-1].payload.to_bytes()).name == ["j1"]
+        tail = ros.decode_attachment(got["commanded"][-1].attachment.to_bytes()).tail_object()
+        assert "xblick_command" not in (tail or {})  # a plain sample, as the simulation sent it
         tf = TFMessage.deserialize(got["tf"][0].payload.to_bytes())
         assert tf.transforms[0].child_frame_id == "cam_moving"
         diagnostics = DiagnosticArray.deserialize(got["diagnostics"][0].payload.to_bytes())
@@ -1333,16 +1341,37 @@ def test_a_recording_of_0_5_plays_on_the_topics_of_0_6(sessions, caplog):  # noq
     finally:
         thread.join()
         player.close()
-    # with --keys naming the command, it plays
-    player = recording.Player(a, [RECORDING_0_5], rate=1.0, keys=[f"{robot}/command/*"])
-    time.sleep(0.5)
-    try:
-        player.run()
-        wait_until(lambda: got.get("command"), timeout=5.0)
-        assert JointState.deserialize(got["command"][-1].payload.to_bytes()).name == ["j1"]
-    finally:
-        player.close()
         for s in subs:
             s.undeclare()
         for c in (color, depth):
             c.close()
+
+
+def test_a_0_5_echo_takes_its_name_of_0_6():
+    """Rule 9.10.11 and spec 15.1 (decision 29 (a)): a 0.5 recording's <robot>/command/joints (JointState) and
+    <robot>/command/tf (TFMessage), a simulation's echoes, play by the names of 0.6, <robot>/commanded/..., and are no
+    command channels, also for --key; a 0.5 controller command and a 0.5 <robot>/command/<name> of another type stay
+    command channels by their names, and a channel of 0.6 or of a rosbag2 keeps its name."""
+    from types import SimpleNamespace
+
+    from xblick.msg import JointState, RobotState
+
+    def v05(key, type_name):
+        return SimpleNamespace(topic="/" + key, message_encoding="cdr", schema_id=0,
+                               metadata={"zenoh_key": key, "zenoh_encoding": recording.CDR + type_name})
+
+    cases = [(v05("rec05/robot/command/joints", JointState.TYPE), "rec05/robot/commanded/joints", False),
+             (v05("rec05/robot/command/tf", TFMessage.TYPE), "rec05/robot/commanded/tf", False),
+             (v05("rec05/robot/controller/arms/command", RobotState.TYPE), "rec05/robot/controller/arms/command", True),
+             (v05("rec05/robot/command/joints", "std_msgs/msg/Float64MultiArray"), "rec05/robot/command/joints", True),
+             (v05("command/joints", JointState.TYPE), "command/joints", True)]
+    for channel, name, command in cases:
+        assert recording.key_of(channel) == name, channel.metadata
+        topic = recording.play_topic(name, recording.of_05(channel))
+        assert topic == "/" + name
+        assert recording.is_command_channel(name, recording.channel_type(channel, None), topic) == command, name
+    # a 0.6 recording or a rosbag2 names its channel by its topic: /r/command/joints stays a command channel
+    bag = SimpleNamespace(topic="/r/command/joints", message_encoding="cdr", schema_id=0, metadata={})
+    assert recording.key_of(bag) == "r/command/joints"
+    assert recording.is_command_channel("r/command/joints", JointState.TYPE)
+    assert recording.v05_echo_name("rec05/robot/command/tf", TFMessage.TYPE) == "rec05/robot/commanded/tf"

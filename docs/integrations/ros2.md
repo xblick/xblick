@@ -66,8 +66,8 @@ stops the reader. A command reader never stops for another hash: it refuses that
 
 ### Commands
 
-A command topic has a part `command`: `/<robot>/controller/<instance>/command`, `/<robot>/command/joints` and
-`/<robot>/command/tf`. Its readers refuse the samples of a publisher with another type hash, with one line per
+A command topic has a part `command`, such as `/<robot>/controller/<instance>/command`. A simulated robot's
+`/<robot>/commanded/joints` and `/<robot>/commanded/tf` are plain data, no command topics. A command topic's readers refuse the samples of a publisher with another type hash, with one line per
 publisher, and take those of the other publishers. A command sample that lacks xblick's part of the attachment is
 refused with one line. A stock ROS node and `ros2 topic pub` send such samples. An option to accept them is
 [issue #52](https://github.com/xblick/xblick/issues/52). A command service, such as a parameter set, a controller

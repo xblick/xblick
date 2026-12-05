@@ -107,15 +107,16 @@ does this. Every sample carries the simulated time.
 | `/tf` | `tf2_msgs/msg/TFMessage` | the pose of every simulated body in `world`. The child frame is the name of the body. | with every frame of the fastest camera, or `state_hz` |
 | `/<world>/clock` | `rosgraph_msgs/msg/Clock` | the simulated time, as `/clock` in ROS | the control rate (1 kHz) |
 | own key `<world>/events` | JSON | task events: `start`, `phase`, `success`, `failure` with `reason`, `end`, or others | one sample per event |
-| `/<robot>/command/joints` | `sensor_msgs/msg/JointState` | the command per joint: position, velocity or effort. The closure of a hand is its position. | the control rate |
-| `/<robot>/command/tf` | `tf2_msgs/msg/TFMessage` | commanded poses, such as the TCP target of a hand, in `header.frame_id` | the control rate |
+| `/<robot>/commanded/joints` | `sensor_msgs/msg/JointState` | what the controller was told per joint: position, velocity or effort. The closure of a hand is its position. | the control rate |
+| `/<robot>/commanded/tf` | `tf2_msgs/msg/TFMessage` | commanded poses, such as the TCP target of a hand, in `header.frame_id` | the control rate |
 
 An event is a JSON object such as `{"v":1,"stamp_ns":…,"event":"phase","phase":"grasp"}`. We chose JSON over
 `std_msgs/String` because MCAP readers show a typed, versioned object directly.
 
 In a simulation, `/<robot>/joint_states` also arrives at the control rate. The robot's transforms on `/tf` and
-`/<robot>/odom` arrive with the state of the world. The `/<robot>/command/*` topics record what a simulated robot was
-told, for recordings and datasets. They are command topics ([Controller](#controller)).
+`/<robot>/odom` arrive with the state of the world. The `/<robot>/commanded/*` topics record what a simulated robot was
+told, for recordings and datasets. They are plain data, no command topics: a robot takes its commands on its
+controller's topic ([Controller](#controller)).
 
 ## Controller
 

@@ -251,6 +251,7 @@ NB_MODULE(_core, m)
     protocol.attr("CLOCK") = std::string(p::kClock);
     protocol.attr("EVENTS") = std::string(p::kEvents);
     protocol.attr("COMMAND") = std::string(p::kCommand);
+    protocol.attr("COMMANDED") = std::string(p::kCommanded);
     protocol.attr("CONTROLLER") = std::string(p::kController);
     protocol.attr("RECORD") = std::string(p::kRecord);
     protocol.attr("STATUS") = std::string(p::kStatus);

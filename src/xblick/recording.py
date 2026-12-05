@@ -132,7 +132,7 @@ PACES = ("wall", "step", "clock")
 # keys of the topics that are not streams, below a namespace (the robot's, e.g. robot; its cameras' are <ns>/<camera>;
 # a simulation's world, e.g. sim, has tf, clock and events; a robot's controllers report below {ns}/controller)
 # ROS's global tf, tf_static and diagnostics (spec 9.3) besides them
-PATTERNS = ("{ns}/joint_states", "{ns}/odom", "{ns}/wrench/*", "{ns}/command/*", "{ns}/controller/**",
+PATTERNS = ("{ns}/joint_states", "{ns}/odom", "{ns}/wrench/*", "{ns}/commanded/*", "{ns}/controller/**",
             "{ns}/clock", "{ns}/events", "{ns}/*/imu", "{ns}/*/bodies", "{ns}/*/*/bodies", "{ns}/*/*/odom",
             "tf", "tf_static", "diagnostics")
 CDR = "application/cdr;"
@@ -449,6 +449,13 @@ DATA_TYPES_BY_NAME = {
     "std_msgs/msg/Float64MultiArray": ("record",),
     JSON: ("events", "bodies")}
 DATA_BELOW = {"geometry_msgs/msg/WrenchStamped": "wrench"}  # data below a name part: <robot>/wrench/<sensor>
+# a simulated robot's echo of what its controller was told, /<robot>/commanded/joints and /<robot>/commanded/tf (spec
+# 9.6; decision 29 (a), 2026-12-05): no command topics, data by the last two parts of the played topic
+DATA_ECHOES = {"sensor_msgs/msg/JointState": f"{topics.COMMANDED}/joints",
+               "tf2_msgs/msg/TFMessage": f"{topics.COMMANDED}/tf"}
+# a 0.5 recording's names of those echoes, <robot>/command/joints and <robot>/command/tf: they play on the names of
+# 0.6 (v05_echo_name), never as command channels
+V05_ECHOES = {"sensor_msgs/msg/JointState": "joints", "tf2_msgs/msg/TFMessage": "tf"}
 # B6 of the third review: a wrench, a joint state or a tf channel with one of these parts in its recorded name or its
 # topic is a target that a controller follows (<ctl>/target/joint_states, robot/wrench/left/target, a 0.5
 # <robot>/target/tf that plays on /tf), not data, whatever the tables above say
@@ -464,8 +471,8 @@ def names_a_target(name: str, type_name: str | None) -> bool:
 
 def plain_data(topic: str, type_name: str | None) -> bool:
     """Whether a channel played on ``topic`` is camera or sensor data by its type (DATA_TYPES, DATA_TOPICS,
-    DATA_NOT_NAMED, and DATA_TYPES_BY_NAME and DATA_BELOW on topics of those names), which plays without being
-    confirmed (spec 15.1.2). ``type_name``: the schema's name, ``JSON`` for a JSON channel of ours, None when not
+    DATA_NOT_NAMED, and DATA_TYPES_BY_NAME, DATA_BELOW and DATA_ECHOES on topics of those names), which plays without
+    being confirmed (spec 15.1.2). ``type_name``: the schema's name, ``JSON`` for a JSON channel of ours, None when not
     known."""
     parts = topic.strip("/").split("/")
     if type_name is None:
@@ -474,18 +481,30 @@ def plain_data(topic: str, type_name: str | None) -> bool:
         return parts[-1] not in DATA_NOT_NAMED[type_name]
     return (type_name in DATA_TYPES or "/" + "/".join(parts) in DATA_TOPICS.get(type_name, ())
             or parts[-1] in DATA_TYPES_BY_NAME.get(type_name, ())
-            or (type_name in DATA_BELOW and DATA_BELOW[type_name] in parts[:-1]))
+            or (type_name in DATA_BELOW and DATA_BELOW[type_name] in parts[:-1])
+            or (type_name in DATA_ECHOES and len(parts) > 2 and "/".join(parts[-2:]) == DATA_ECHOES[type_name]))
+
+
+def v05_echo_name(key: str, type_name: str | None) -> str:
+    """A 0.5 recording's name on 0.6: a simulated robot's echo ``<robot>/command/joints`` (JointState) or
+    ``<robot>/command/tf`` (TFMessage) is ``<robot>/commanded/joints`` or ``<robot>/commanded/tf`` (spec 9.6, 15.1),
+    no command channel; every other name stays as it is."""
+    parts = key.split("/")
+    if (type_name in V05_ECHOES and len(parts) > 2 and parts[-1] == V05_ECHOES[type_name]
+            and parts[-2] == topics.COMMAND):
+        return "/".join(parts[:-2] + [topics.COMMANDED, parts[-1]])
+    return key
 
 
 def play_topic(key: str, v05: bool, prefix: str = "") -> str:
     """The topic a recorded name plays on (spec 15.1): a 0.5 recording's ``<camera>/tf``, ``<robot>/tf`` and
     ``<world>/tf`` on ROS's ``/tf``, its ``<camera>/tf_static`` on ``/tf_static``, its diagnostics on
     ``/diagnostics``; ROS's global topics without the prefix; every other name ``/<prefix>/<name>``. A controller's
-    frames ``<robot>/controller/<ctl>/tf`` and the commanded ``<robot>/command/tf`` keep their own topics (spec
-    9.6, 9.7): a name with a part ``controller`` or ``command`` never goes to ``/tf``. ``v05``: a channel of a
-    recording of 0.5 (``of_05``)."""
+    frames ``<robot>/controller/<ctl>/tf`` and a simulated robot's echo ``<robot>/commanded/tf`` (0.5's
+    ``<robot>/command/tf``, ``key_of``) keep their own topics (spec 9.6, 9.7): a name with a part ``controller``,
+    ``command`` or ``commanded`` never goes to ``/tf``. ``v05``: a channel of a recording of 0.5 (``of_05``)."""
     last = key.rpartition("/")[2]
-    own_tf = bool({"controller", topics.COMMAND} & set(key.split("/")[:-1]))
+    own_tf = bool({"controller", topics.COMMAND, topics.COMMANDED} & set(key.split("/")[:-1]))
     if key in (topics.TF, topics.TF_STATIC, topics.DIAGNOSTICS) or (
             v05 and last in (topics.TF, topics.TF_STATIC, topics.DIAGNOSTICS) and not own_tf):
         return "/" + last
@@ -596,8 +615,9 @@ def _definition(type_name: str, definitions: dict[str, str]) -> str:
 
 def key_of(channel) -> str | None:
     """The name of a channel's messages, by which a playback knows it (a 0.5 key: a topic without its leading ``/``):
-    a 0.5 recording's ``zenoh_key``, a 0.6 JSON channel's key of ours without ``xblick/<domain>/``, else the topic
-    without its ``/`` (0.6 and rosbag2); None for 0.5's copy for ROS's tools (``ROS_COPY``), which is not played."""
+    a 0.5 recording's ``zenoh_key`` (a simulated robot's echo by its name of 0.6, ``v05_echo_name``), a 0.6 JSON
+    channel's key of ours without ``xblick/<domain>/``, else the topic without its ``/`` (0.6 and rosbag2); None for
+    0.5's copy for ROS's tools (``ROS_COPY``), which is not played."""
     if ROS_COPY in channel.metadata:
         return None
     key = channel.metadata.get("zenoh_key")
@@ -606,6 +626,8 @@ def key_of(channel) -> str | None:
     parts = key.split("/")
     if len(parts) > 2 and parts[0] == topics.OWN and parts[1].isdigit():
         return "/".join(parts[2:])
+    if of_05(channel):
+        return v05_echo_name(key, str(channel.metadata["zenoh_encoding"])[len(CDR):].partition("@")[0])
     return key
 
 

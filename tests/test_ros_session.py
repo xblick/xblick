@@ -272,23 +272,25 @@ def test_a_tf_frame_with_two_parents_is_one_error_line(caplog):
 
 
 def test_command_topics_are_ros_topics_read_strictly():
-    """Spec 9.9: a robot's command/joints and command/tf and a controller's command are ROS topics as every other
-    (0.5's rule that a command never goes to ROS ended); their readers are always strict on the type hash (spec 12.8),
-    whatever the session's --strict-hash."""
+    """Spec 9.9: a controller's command is a ROS topic as every other (0.5's rule that a command never goes to ROS
+    ended); its readers are always strict on the type hash (spec 12.8), whatever the session's --strict-hash. A
+    simulated robot's echoes /<robot>/commanded/joints and /<robot>/commanded/tf are no command topics (rule
+    9.10.11, decision 29 (a)): their readers are strict only as the session says."""
     from xblick import topics
     from xblick.camera import CountedPublisher
     from xblick.msg import JointState, RobotState, TFMessage
 
     net = Network()
-    keys = [(topics.command("robot", "joints"), JointState), (topics.command("robot", "tf"), TFMessage),
-            (topics.controller_command("robot", "arms"), RobotState)]
+    keys = [(topics.controller_command("robot", "arms"), RobotState, True),
+            (topics.commanded("robot", "joints"), JointState, False),
+            (topics.commanded("robot", "tf"), TFMessage, False)]
     try:
-        for key, kind in keys:
-            assert ros.commanding(key)
+        for key, kind, command in keys:
+            assert ros.commanding(key) == command
             publisher = CountedPublisher(net.a, key, kind)
             reader = net.b.ros.node.subscriber(key, kind.TYPE, lambda *_: None, strict_hash=False)
             try:
-                assert publisher.topic == key and reader.strict and not net.b.ros.strict_hash
+                assert publisher.topic == key and reader.strict == command and not net.b.ros.strict_hash
                 wait_until(lambda: publisher.matched)
                 wait_until(lambda: any(ros.parse_token(t).topic == key and ros.parse_token(t).kind == ros.PUBLISHER
                                        for t in set(net.tokens)))

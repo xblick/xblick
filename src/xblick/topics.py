@@ -14,9 +14,9 @@ A point cloud stream has ``/<base>/cloud`` (sensor_msgs/PointCloud2, with ring n
 ``/<base>/cloud/compressed`` (xblick_msgs/CompressedPointCloud2) and ``/<base>/cloud/rays`` (xblick_msgs/Rays,
 transient local). Transforms are ROS's global ``/tf`` and ``/tf_static``, diagnostics ``/diagnostics`` (the
 camera or controller in each status's ``hardware_id``). A robot ``<robot>`` has ``/<robot>/joint_states``,
-``/<robot>/odom``, ``/<robot>/wrench/<sensor>``; what it is told ``/<robot>/command/joints`` and
-``/<robot>/command/tf``; a controller ``<robot>/controller/<instance>`` its reports below it and its commands on
-``/<robot>/controller/<instance>/command``. A simulated world has ``/<world>/clock``.
+``/<robot>/odom``, ``/<robot>/wrench/<sensor>``; a simulated robot what its controller was told
+``/<robot>/commanded/joints`` and ``/<robot>/commanded/tf`` (echoes, no command topics); a controller
+``<robot>/controller/<instance>`` its reports below it and its commands on ``/<robot>/controller/<instance>/command``. A simulated world has ``/<world>/clock``.
 
 Our own keys (JSON, no message type) start with ``xblick/<domain>/`` (``own``): a stream's info record
 ``<base>/info`` and its tokens, a reader's want token, a detections' info record, a blocking publisher's count
@@ -58,6 +58,7 @@ SENT = _protocol.SENT
 CLOCK = _protocol.CLOCK
 EVENTS = _protocol.EVENTS
 COMMAND = _protocol.COMMAND
+COMMANDED = _protocol.COMMANDED
 CONTROLLER = _protocol.CONTROLLER
 RECORD = _protocol.RECORD
 STATUS = _protocol.STATUS
@@ -266,10 +267,11 @@ def events(domain: int, world: str) -> str:
     return own(domain, f"{check_name(world)}/{EVENTS}")
 
 
-def command(robot: str, name: str) -> str:
-    """What a simulated robot is told, ``/<robot>/command/<name>`` (``joints``, ``tf``). A controller takes its
+def commanded(robot: str, name: str) -> str:
+    """What a simulated robot's controller was told, ``/<robot>/commanded/<name>`` (``joints``, ``tf``): an echo
+    without a command object, no command topic (spec 9.6; it was ``/<robot>/command/<name>``). A controller takes its
     commands on :func:`controller_command`."""
-    return topic(f"{robot}/{COMMAND}/{name}")
+    return topic(f"{robot}/{COMMANDED}/{name}")
 
 
 def controller(robot: str, instance: str, name: str = "") -> str:

@@ -1511,9 +1511,9 @@ class Ros:
 
 def commanding(name: str) -> bool:
     """True for a command topic (spec 9.9, 12.8): a part ``command`` (a controller's
-    ``/<robot>/controller/<instance>/command``, a robot's ``/<robot>/command/joints`` and ``command/tf``). Its readers
-    are always strict on the type hash, and they refuse a sample without our part of the attachment
-    (``accepts_plain_command``)."""
+    ``/<robot>/controller/<instance>/command``). Its readers are always strict on the type hash, and they refuse a
+    sample without our part of the attachment (``accepts_plain_command``). A simulated robot's echo
+    ``/<robot>/commanded/joints`` is none."""
     from .topics import COMMAND
     return COMMAND in str(name).strip("/").split("/")
 
@@ -1901,7 +1901,7 @@ BUSY_CASE = "busy"  # session.BUSY (ros imports session only inside functions): 
 
 def status_topic_of(command_topic: str) -> str:
     """The status topic whose clock a sender of ``command_topic`` follows (spec 9.10.7): ``/<X>/command`` ->
-    ``/<X>/status``; RosError for a command topic without one (``/<robot>/command/joints``: no sender of ours)."""
+    ``/<X>/status``; RosError for a command topic without one (such as ``/<robot>/command/joints``)."""
     base, _, last = command_topic.rpartition("/")
     if last != "command" or not base:
         raise RosError(f"{command_topic}: no status topic carries the clock of its readers (only /<X>/command has "

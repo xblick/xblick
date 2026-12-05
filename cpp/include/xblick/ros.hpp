@@ -128,7 +128,8 @@ namespace xblick::ros
     std::string demangle(std::string name);
     // A domain id given as an option, else ROS_DOMAIN_ID, else 0; RosError for one that is no integer >= 0.
     int domain_from(std::optional<std::int64_t> value);
-    // A name with a part "command" (what a robot is told: rule 12.8).
+    // A name with a part "command" (what a robot is told: rule 12.8). A simulated robot's echo of what its controller
+    // was told, /<robot>/commanded/<name> (protocol::kCommanded), is none.
     bool commanding(const std::string& name);
     // A sample of a command topic (commanding) without our object after ROS's 33 bytes, as a stock ROS node or
     // `ros2 topic pub` sends it: true when a reader refuses it (with one line). The rule of 0.6: command and control

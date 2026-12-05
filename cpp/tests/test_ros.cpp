@@ -1597,6 +1597,10 @@ int main()
     check(ros::commanding("robot/controller/arm/command") and ros::commanding("robot/command/joints") and
               not ros::commanding("robot/commands/x") and not ros::commanding("test/camera/color/image_raw"),
           "commanding");
+    // a simulated robot's echo is no command topic (rule 9.10.11, decision 29 (a))
+    check(not ros::commanding("/robot/" + std::string(xblick::protocol::kCommanded) + "/joints") and
+              not ros::refuses_without_tail("/robot/commanded/tf"),
+          "commanded is no command topic");
 
     // the attachment of a talker sample
     const std::vector<std::uint8_t> bytes = unhex(kChatterAttachment);

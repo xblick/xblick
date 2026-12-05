@@ -384,7 +384,7 @@ def test_discovery_records_the_simulations_topics(sessions, tmp_path):  # noqa: 
     time.sleep(0.5)
     recorder.stop()
     keys = {key for key, *_ in read(recorder.files[0])[1]}
-    assert {"sim/clock", "tf", "sim/events", f"{ROBOT}/command/joints"} <= keys
+    assert {"sim/clock", "tf", "sim/events", f"{ROBOT}/commanded/joints"} <= keys
     recorder.close()
     sim.close()
 

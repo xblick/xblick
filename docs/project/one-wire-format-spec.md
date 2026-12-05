@@ -569,8 +569,8 @@ This is `RosService` and `RosClient` of today. Our caller counts the nodes of a 
 | `<world>/tf` | `/tf` | `tf2_msgs/msg/TFMessage` |
 | `<world>/clock` | `/<world>/clock` | `rosgraph_msgs/msg/Clock` |
 | `<world>/events` | own key `<world>/events` | JSON |
-| `<robot>/command/joints` | `/<robot>/command/joints`, strict (section 9.9) | `sensor_msgs/msg/JointState` |
-| `<robot>/command/tf` | `/<robot>/command/tf`, strict (section 9.9) | `tf2_msgs/msg/TFMessage` |
+| `<robot>/command/joints` | `/<robot>/commanded/joints` (rule 9.10.11) | `sensor_msgs/msg/JointState` |
+| `<robot>/command/tf` | `/<robot>/commanded/tf` (rule 9.10.11) | `tf2_msgs/msg/TFMessage` |
 
 **Decided 2026-11-29:** the clock stays a topic per world, `/<world>/clock`. `--ros-clock KEY` stays. A program
 with `--ros-clock <world>/clock` also sends that clock on ROS's global `/clock`, with the same payload and its own
@@ -598,8 +598,9 @@ publisher entity.
 
 **Decided 2026-11-29:** command and control topics and services that have a message type are ROS topics and
 services in the format of section 3, as every other topic. The rule of 0.5 that a command key never goes to ROS
-(`test_command_keys_never_go_to_ros`) ends. These are `/<ctl>/command`, `/<robot>/command/joints`,
-`/<robot>/command/tf`, the service `/<ctl>/torque_step` and the services `/<robot>/controller_manager/<service>`.
+(`test_command_keys_never_go_to_ros`) ends. These are `/<ctl>/command`, the service `/<ctl>/torque_step` and the
+services `/<robot>/controller_manager/<service>`. A simulated robot's echoes `/<robot>/commanded/joints` and
+`/<robot>/commanded/tf` are no command topics (rule 9.10.11).
 
 1. A reader of a command topic refuses the samples of a publisher with another type hash (rule 12.8).
 2. The checks of 0.5 on a command stay as they are. A command service reads node and deadline from our object after
@@ -861,10 +862,12 @@ request does.
     taken as a chain of its own and blocks nobody. A forged status can likewise give a second clock, which stops the
     sender while it names no reader, or a fake one, which makes deadlines up to the reader's limit later. The object
     stops what is stale, repeated, meant for another reader, or not announced in ROS's graph.
-11. `/<robot>/command/joints` and `/<robot>/command/tf` have no status topic and no sender of ours: a simulation
-    publishes on them what it told its own controller, without a command object. A reader of ours refuses those
-    samples (`no_command`); a recorder reads them with plain Zenoh subscribers and records them. TODO(David): do
-    these topics need a sender with a command object, or another name than a command topic's?
+11. **Decided 2026-12-05** (decision 29 (a)): a simulation publishes what it told its own controller on
+    `/<robot>/commanded/joints` and `/<robot>/commanded/tf` (`topics.commanded`, C++ `protocol::kCommanded`), without
+    a command object. These names have no part `command`, so they are no command topics: plain data that every
+    reader takes and that `xblick play` plays unasked (section 15.1 rule 2). The core has no special case for
+    them. In 0.5 they were `<robot>/command/joints` and `<robot>/command/tf`; `xblick play` plays a 0.5 recording's
+    channels of those names on the new topics (section 15.1).
 12. A recording holds the payloads of a command topic, not their objects. **Decided 2026-11-30:** `xblick play`
     plays a confirmed command channel as every other channel, the recorded payload as a plain sample without a
     command object (section 15.1 rule 2). A stock ROS reader takes it, and a command reader of ours refuses it
@@ -945,10 +948,10 @@ The rings keep their names of 0.5 (`random_name` in `cpp/src/ring.cpp`). A host 
 8. A reader of a command topic refuses every sample of a publisher with a different hash, with one line per
    publisher, and counts them (`refused` and `on_refused` of the Python readers, `Subscriber::refused()` in C++). It
    goes on with the samples of the publishers with the equal hash: a stray publisher cannot switch off a robot's
-   command intake. A command topic has a part `command` (`ros.commanding`): `/<ctl>/command`,
-   `/<robot>/command/joints` and `/<robot>/command/tf` (section 9.9). **Decided 2026-11-29.** The refusals of the
-   command object (section 9.10) are counted per publisher in the same way, and a refused publisher never stops
-   the reader. The refusals of a publisher of another hash are case `hash` in the reader's status values (rule
+   command intake. A command topic has a part `command` (`ros.commanding`): `/<ctl>/command` (section 9.9); a
+   simulated robot's echoes below a part `commanded` are none (rule 9.10.11). **Decided 2026-11-29.** The refusals
+   of the command object (section 9.10) are counted per publisher in the same way, and a refused publisher never
+   stops the reader. The refusals of a publisher of another hash are case `hash` in the reader's status values (rule
    9.10.6). Only a failed callback or application stops a reader's command intake (rule 9.10.5).
 9. Services and clients use the exact key. A different hash reaches nothing. This holds for every service,
    among them the commands `set_parameters`, `set_parameters_atomically`, `torque_step`, `switch_controller`,
@@ -1062,6 +1065,8 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
 | `<camera>/diagnostics`, `<ctl>/diagnostics` | `/diagnostics`, `hardware_id` set to `<camera>` or `<ctl>` where it is empty | `diagnostic_msgs/msg/DiagnosticArray` |
 | `<world>/clock` | `/<world>/clock` | `rosgraph_msgs/msg/Clock` |
 | `<world>/events`, JSON | own key `<world>/events` | JSON |
+| `<robot>/command/joints`, `application/cdr;sensor_msgs/msg/JointState` | `/<robot>/commanded/joints` (rule 9.10.11; recorded name `<robot>/commanded/joints`, no command channel) | `sensor_msgs/msg/JointState` |
+| `<robot>/command/tf`, `application/cdr;tf2_msgs/msg/TFMessage` | `/<robot>/commanded/tf` (likewise) | `tf2_msgs/msg/TFMessage` |
 | any other key `X` with encoding `application/cdr;<type>` | `/X` | `<type>` |
 | a channel without a Zenoh key (a ROS camera, `ros2 bag record`) | its topic as it is | its schema |
 
@@ -1084,7 +1089,10 @@ A channel of a 0.5 recording keeps its Zenoh key and its encoding in its metadat
    on a topic named `joint_states`. **Decided 2026-11-29:** the list also holds `TFMessage` on `bodies`,
    `nav_msgs/msg/Odometry` on `odom`, `geometry_msgs/msg/WrenchStamped` below a part `wrench`,
    `std_msgs/msg/Float64MultiArray` on `record` and JSON channels of ours named `events` or `bodies`, the data of our
-   robots and worlds. Every
+   robots and worlds. **Decided 2026-12-05** (decision 29 (a)): it also holds a simulated robot's echoes,
+   `sensor_msgs/msg/JointState` on `<robot>/commanded/joints` and `TFMessage` on `<robot>/commanded/tf` (rule
+   9.10.11), also those of a 0.5 recording, whose `<robot>/command/joints` and `<robot>/command/tf` take these names
+   (`recording.v05_echo_name`, the table above) for the playback, `--key` and the question. Every
    other channel is a command channel, and so is a channel whose recorded name or topic (with the prefix) has a part
    `command` (`ros.commanding`), or whose type is one of commands (`recording.command_type`), whatever the list says.
    Services' and actions' topics of a bag are command channels. One rule holds for recordings of ours and for foreign

@@ -7,9 +7,9 @@ protocol.hpp):
   ``world``, child the body's name), ``<world>/clock`` (rosgraph_msgs/Clock) and ``<world>/events`` (JSON task
   events: ``{"v":1,"stamp_ns":...,"event":"phase","phase":"grasp"}``; ``start``, ``phase``, ``success``, ``failure``,
   ``end``, or any other name);
-* what its controller is told: ``<robot>/command/joints`` (sensor_msgs/JointState: per joint the commanded position,
-  velocity or effort; a hand's closure as its position) and ``<robot>/command/tf`` (tf2_msgs/TFMessage: commanded
-  poses such as a hand's TCP target).
+* what its controller was told: ``<robot>/commanded/joints`` (sensor_msgs/JointState: per joint the commanded position,
+  velocity or effort; a hand's closure as its position) and ``<robot>/commanded/tf`` (tf2_msgs/TFMessage: commanded
+  poses such as a hand's TCP target): echoes for a recording, no command topics (spec 9.6).
 
 Rates, by the samples' simulated stamps: joint states, commands and the clock at most ``control_hz`` (1000, the
 controller's 1 ms), the state (bodies, the robot's tf and odom) at most ``state_hz``: by default every call, so call
@@ -94,8 +94,8 @@ class SimPublisher:
         self._bodies = publisher(topics.tf(world), cdr_encoding(TFMessage), ros_tf=True)  # ROS's /tf
         self._clock = publisher(topics.clock(world), cdr_encoding(Clock))
         self._events = JsonPublisher(session, f"{self.world}/{topics.EVENTS}", blocking=blocking, source=source)
-        self._command_joints = publisher(topics.command(robot, "joints"), cdr_encoding(JointState))
-        self._command_tf = publisher(topics.command(robot, "tf"), cdr_encoding(TFMessage))
+        self._command_joints = publisher(topics.commanded(robot, "joints"), cdr_encoding(JointState))
+        self._command_tf = publisher(topics.commanded(robot, "tf"), cdr_encoding(TFMessage))
         self._rates = {name: Rate(control_hz) for name in ("joint_states", "clock", "command_joints", "command_tf")}
         self._rates.update({name: Rate(state_hz) for name in ("bodies", "tf", "odom")})
 

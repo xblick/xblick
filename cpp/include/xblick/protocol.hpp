@@ -27,18 +27,19 @@
 //
 // A camera's fixed transforms go on ROS's /tf_static (transient local), its moving ones and a robot's and a world's
 // on /tf, its IMU on /<camera>/imu, its diagnostics on /diagnostics (each status's hardware_id the camera's name). A
-// robot's state: /<robot>/joint_states, /<robot>/odom, /<robot>/wrench/<sensor>. A world's clock: /<world>/clock
-// (--ros-clock KEY sends the clock of KEY on ROS's /clock too). A node's parameters: the six rcl_interfaces services
-// /<node>/<service> and /parameter_events. Vision results: /<camera>/<node>/<name> (vision_msgs).
+// robot's state: /<robot>/joint_states, /<robot>/odom, /<robot>/wrench/<sensor>; a simulated robot's echo of what its
+// controller was told: /<robot>/commanded/joints and /<robot>/commanded/tf (no command topics). A world's clock:
+// /<world>/clock (--ros-clock KEY sends the clock of KEY on ROS's /clock too). A node's parameters: the six
+// rcl_interfaces services /<node>/<service> and /parameter_events. Vision results: /<camera>/<node>/<name>
+// (vision_msgs).
 //
 // Our own keys (spec section 11) start with xblick/<domain>/ (own_key in ros.hpp), have no type hash and are read and
 // written as in 0.5: the program record (kSessions/<zid>/kProgram), the stream's info record (<base>/info) with its
 // publishers' tokens (<base>/info/<PC id>/<id>) and the readers' want tokens (<base>/want/<PC id>/<id>), and the info
 // records of vision results (<camera>/<node>/<name>/info).
 //
-// Command and control topics with a message type (a controller's command, a robot's command/joints and command/tf, a
-// controller's torque_step, a controller manager's services) are ROS topics and services as all others (David,
-// 2026-11-29); their readers refuse a publisher of another type hash, and a command sample without our object after
+// Command and control topics with a message type (a controller's command, a controller's torque_step, a controller
+// manager's services) are ROS topics and services as all others (David, 2026-11-29); their readers refuse a publisher of another type hash, and a command sample without our object after
 // ROS's 33 bytes, or without the command object in it (spec 9.10, command.hpp check_topic_command), is refused.
 //
 // Every sample, request and reply carries ROS's 33-byte attachment; frames, clouds, camera_info, ring notes,
@@ -87,8 +88,10 @@ namespace xblick::protocol
     inline constexpr std::string_view kSent = "sent";
     inline constexpr std::string_view kClock = "clock";      // below a simulation's world
     inline constexpr std::string_view kEvents = "events";    // below a simulation's world (JSON)
-    inline constexpr std::string_view kCommand = "command";  // below a controller (RobotState); below a simulated robot
-                                                             // what it was told (joints, tf)
+    inline constexpr std::string_view kCommand = "command";  // below a controller (RobotState): a command topic
+    // below a simulated robot: what its controller was told (joints, tf), an echo without a command object; no part
+    // kCommand, so no command topic (rule 12.8; decision 29 (a), David 2026-12-05; it was <robot>/command/<name>)
+    inline constexpr std::string_view kCommanded = "commanded";
     inline constexpr std::string_view kController = "controller";  // below a robot, then the instance
     inline constexpr std::string_view kRecord = "record";  // below a controller: its records (Float64MultiArray)
     inline constexpr std::string_view kStatus = "status";  // below a controller: its status at its status rate

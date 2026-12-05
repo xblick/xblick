@@ -25,6 +25,7 @@ with `rmw_zenoh_cpp` 0.10.6 or newer reads and writes every topic.
 | Transforms | `<camera>/tf`, `<camera>/tf_static`, `<robot>/tf`, `<world>/tf` | ROS's global `/tf` and `/tf_static` |
 | Diagnostics | `<camera>/diagnostics`, `<ctl>/diagnostics` | ROS's `/diagnostics`, with the camera or the controller in `hardware_id` |
 | A world's clock | `<world>/clock` | `/<world>/clock`. `--ros-clock` also sends it on `/clock`. |
+| What a simulated robot's controller was told | `<robot>/command/joints`, `<robot>/command/tf` | `/<robot>/commanded/joints`, `/<robot>/commanded/tf` (`topics.commanded`): plain data, no command topics. `xblick play` plays a 0.5 recording's channels on these topics. |
 | Parameters | our queryables `<node>/<service>` and a token `<node>/parameters`, and ROS services with `--ros` | the six ROS services of the node only, and `/parameter_events` |
 | Commands | keys of ours, never on ROS | ROS topics and services, strict ([Commands](#commands)) |
 | Program record | `xblick/sessions/<zid>/program` | `xblick/<domain>/sessions/<zid>/program` |
@@ -114,7 +115,6 @@ Command and control topics and services with a message type are ROS topics and s
 | What | Topic or service | Type |
 | --- | --- | --- |
 | a controller's command | `/<robot>/controller/<instance>/command` | `moveit_msgs/msg/RobotState` |
-| a robot's joint and pose commands | `/<robot>/command/joints`, `/<robot>/command/tf` | `sensor_msgs/msg/JointState`, `tf2_msgs/msg/TFMessage` |
 | a torque step | the service `/<robot>/controller/<instance>/torque_step` | `xblick_msgs/srv/TorqueStep` |
 | the controller manager | the services `/<robot>/controller_manager/<service>` | `controller_manager_msgs/srv/*`, `xblick_msgs/srv/*` |
 

@@ -211,7 +211,8 @@ ROW_TOPICS = [  # spec 9: a topic of each row, its type (interop case 3)
     (topics.detections("b/c", "boxer", "boxes_3d"), "vision_msgs/msg/Detection3DArray"),
     (topics.joint_states("r"), "sensor_msgs/msg/JointState"), (topics.odom("r"), "nav_msgs/msg/Odometry"),
     (topics.wrench("r", "left"), "geometry_msgs/msg/WrenchStamped"), (topics.clock("sim"), "rosgraph_msgs/msg/Clock"),
-    (topics.command("r", "joints"), "sensor_msgs/msg/JointState"), (topics.command("r", "tf"), "tf2_msgs/msg/TFMessage"),
+    (topics.commanded("r", "joints"), "sensor_msgs/msg/JointState"),
+    (topics.commanded("r", "tf"), "tf2_msgs/msg/TFMessage"),
     (topics.controller_command("r", "arms"), "moveit_msgs/msg/RobotState"),
     (topics.controller("r", "arms", "torque_step"), "xblick_msgs/srv/TorqueStep"),
     ("/parameter_events", "rcl_interfaces/msg/ParameterEvent"),
@@ -262,8 +263,10 @@ CASES = (
     + [["ros_part", p] for p in ("i:16282", "i:0", "track", "3d", "", "a-b.c", "_x", "ünï")]
     + [["ros_topic", *p] for p in (("track", "i:16282", "mask"), ("a",), ("1", "b"), ("a" * 250,))]
     + [["commanding", k] for k in ("/robot/controller/arm/command", "/robot/command/joints", "/robot/command/",
+                                   "/robot/commanded/joints", "/robot/commanded/tf",
                                    "/robot/commands/x", "/test/camera/color/image_raw", "/command")]
-    + [["refuses_without_tail", k] for k in ("/robot/controller/arm/command", "/robot/joint_states")]
+    + [["refuses_without_tail", k] for k in ("/robot/controller/arm/command", "/robot/joint_states",
+                                             "/robot/commanded/joints")]
     + [["domain", d] for d in ("", "0", "7", "-1")]
 )
 

@@ -251,7 +251,7 @@ They are Python's values of `ros.TYPE_HASHES`, ROS's types and ours (`xblick_msg
 
 ### Commands
 
-A command topic has a part `command`, such as `/<robot>/controller/<instance>/command` or `/<robot>/command/joints`.
+A command topic has a part `command`, such as `/<robot>/controller/<instance>/command`.
 Its readers refuse the samples of a publisher of another type hash and take the others'. A command sample without
 our object after ROS's 33 bytes, as a stock ROS node or `ros2 topic pub` sends it, is refused with one line. An
 option to accept such commands is [issue 52](https://github.com/xblick/xblick/issues/52).
