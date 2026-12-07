@@ -51,6 +51,11 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
   and start, so that a sender started again with the same gid is taken (spec 9.10.1).
 - The controller's status carries the reader's refusals per publisher gid (`refused/<gid>`) and `commands_stopped`;
   a sender reads its own (`refused_by_reader`, one warning line per reader and case).
+- The controller's status names the publishers its command reader knows (`command_publishers`), and
+  `CommandPublisher.ready()` waits until the reader knows the client, so that the first command is not refused
+  `unknown_publisher`; once at the start, no acknowledgement per command. `status()["known_by_reader"]` says it. So
+  far only Python's reader gives the value; against a reader without it (C++'s `ros::CommandReader`, control's link)
+  `ready()` is true as before, with one warning line.
 
 ### Changed
 

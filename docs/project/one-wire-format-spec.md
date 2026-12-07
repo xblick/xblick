@@ -778,6 +778,21 @@ request does.
    (`refused_by_reader`: `<count> <case> (reader session <zid>)`, one warning line per reader and case)
    and `refused/unannounced` (`refused_unannounced`). A `not_target` of another reader is that
    reader's normal case, and the sender says no line for it (review 3, B2).
+
+   **Decided 2026-12-07** (decision 123): the reader's values also name the publishers it knows,
+   `command_publishers` with the gids of the topic's publisher tokens it has, as 32 lowercase hex digits each,
+   space-separated, the last announced first, 16 at most (`""` for none). A sender's `ready()` waits until a command
+   can go out (rule 8) and its own gid is in that value of the reader it would send to, so that its first command is
+   not refused `unknown_publisher`. This is one wait at the start; the commands themselves stay without an
+   acknowledgement. A sender reports it as `known_by_reader` (`True`, `False`, or `None` when the reader's status has
+   no `command_publishers`). Against such a reader `ready()` is true once a command can go out, as before, with one
+   warning line per reader session. When 16 or more publisher tokens came after the sender's, the sender is not in
+   the value and `ready()` times out although the reader knows it; this fails safe. A sender forgets a session's
+   value when a subscription token of that session comes or goes, so a reader made again in the same session is
+   not taken for the old one. Only Python's reader gives the value and only Python's sender waits for it so far;
+   C++'s `ros::CommandReader` and control's link do not give it, and C++'s `ros::CommandSender` has no such wait.
+   TODO(David): the same value in C++ (`CommandReader::status_values()`), in control's link, and a wait in C++'s
+   sender.
 7. The sender learns the reader's clock from the controller's status. **Choice of the spec:** a command reader's
    program puts two values into each status on `/<X>/status`, the status topic of the command topic
    `/<X>/command`: `zid`, the reader's session, and `clock_ns`, its `CLOCK_BOOTTIME` when the status is put

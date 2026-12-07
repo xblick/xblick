@@ -125,9 +125,10 @@ class CommandPublisher:
     no subscription to the command topic (another subscriber, a recorder or a tap, does not count), its reader stopped
     taking commands, or while two controllers' clocks are and ``node`` names neither (the safer rule); :meth:`send` then
     returns None, ``unsent`` counts them, ``status()["last_unsent"]`` says why, and a warning line says it at most every
-    ros.UNSENT_LINE_S s; :meth:`ready` waits until commands can go out. A clock counts only from a status whose
-    publisher ROS's graph announces with the status's session (spec 9.10.7). The controller's refusals of this client's
-    commands, which its status carries, show in ``status()["refused_by_reader"]`` and in one warning line per case.
+    ros.UNSENT_LINE_S s; :meth:`ready` waits until commands can go out and the reader knows this client. A clock
+    counts only from a status whose publisher ROS's graph announces with the status's session (spec 9.10.7). The
+    controller's refusals of this client's commands, which its status carries, show in
+    ``status()["refused_by_reader"]`` and in one warning line per case.
 
     A client is bound to one controller (spec 9.10.8, ros.CommandSender): to ``node`` from the start, else to the
     controller its first command went to. It never moves to another by itself. When that controller's command reader
@@ -162,13 +163,9 @@ class CommandPublisher:
         self._sender.rebind(node)
 
     def ready(self, timeout: float) -> bool:
-        """Waits up to ``timeout`` s until a command can go out (ros.CommandSender.reader): True then."""
-        end = time.monotonic() + timeout
-        while not isinstance(self._sender.reader(), tuple):
-            if time.monotonic() >= end:
-                return False
-            time.sleep(0.01)
-        return True
+        """Waits up to ``timeout`` s until a command can go out and the controller's command reader knows this client
+        (ros.CommandSender.ready): True then. Once at the start; the commands themselves are not acknowledged."""
+        return self._sender.ready(timeout)
 
     def send(self, poses: dict | None = None, joints: dict | None = None, stamp_ns: int | None = None) -> int | None:
         """``poses``: {controlled frame: (position, quaternion [w, x, y, z])} in the root frame; ``joints``:
@@ -513,7 +510,8 @@ class ControllerPublisher:
         commands_rejected, last_reject_reason. While a command reader of its command topic in this session takes
         commands (Ros.takes_commands), it also carries ``zid`` and ``clock_ns`` (ros.clock_values): the clock of that
         reader, which senders follow for the deadline (spec 9.10.7); without one no sender sends. It carries the
-        reader's values (``refused/<gid hex>`` per publisher, ``commands_stopped``; Ros.command_status, spec 9.10.6).
+        reader's values (``refused/<gid hex>`` per publisher, the publishers it knows ``command_publishers``,
+        ``commands_stopped``; Ros.command_status, spec 9.10.6).
         The status must come from the reader's own session: a status of another session makes every command
         ``not_target``."""
         taken = [k for k in values if ros.is_reader_value(k)]

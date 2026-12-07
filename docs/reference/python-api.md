@@ -261,10 +261,14 @@ warning line at most every 5 s, in each of these cases:
 - the publisher's binding to its controller ended (below);
 - the deadline is out of range, or the controller went in the instant of the put.
 
-`ready(timeout)` waits until commands can go out. `status()` gives `matched`, the readers' nodes, `sent`, `unsent`,
-the last reason (`last_unsent`), the publisher's `start`, `ignored_statuses`, `refused_by_reader`, and the binding:
-`bound` (the controller's session), `bound_node` and `binding_ended`. When two controllers' statuses come on one
-topic, name the one meant with `node` (its session's Zenoh id); without it nothing is sent.
+`ready(timeout)` waits until commands can go out and the controller's reader knows this client (its status's
+`command_publishers`; once at the start, the commands are not acknowledged). A reader whose status lacks that value
+(C++'s `ros::CommandReader`, control's link) cannot say it: `ready()` is then true once a command can go out, as
+before, with one warning line. `status()` gives `matched`, the readers'
+nodes, `sent`, `unsent`, `known_by_reader`, the last reason (`last_unsent`), the publisher's `start`,
+`ignored_statuses`, `refused_by_reader`, and the binding: `bound` (the controller's session), `bound_node` and
+`binding_ended`. When two controllers' statuses come on one topic, name the one meant with `node` (its session's
+Zenoh id); without it nothing is sent.
 
 A publisher is bound to one controller: to `node` from the start, else to the controller its first command went to.
 It never moves to another controller by itself. When that controller's command reader goes (it closed, or its
@@ -306,7 +310,8 @@ What the command object adds to each class:
   `ros::CommandReader` gives each sample the same case. A second `CommandSubscriber` of one controller in one
   session is refused (`RosError`) while the first takes commands: both would run every command.
 - `ControllerPublisher.status(values)`: puts `zid` and `clock_ns` into the status, the clock that senders follow,
-  and the session's command readers' refusals per publisher (`refused/<gid>`) and `commands_stopped`.
+  and the session's command readers' refusals per publisher (`refused/<gid>`), the publishers they know
+  (`command_publishers`) and `commands_stopped`.
 
 A controller that reads commands with `CommandSubscriber` publishes its status with `ControllerPublisher.status` on
 the same session, else no client sends to it, or every command is refused as meant for another reader.

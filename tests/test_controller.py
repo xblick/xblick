@@ -503,6 +503,7 @@ def test_records_typed_state_hands_and_diagnostics(sessions):
     values = {v.key: v.value for v in fast[1].values}
     # the command reader's clock rides along (spec 9.10.7): this session's zid, its command clock when it was sent
     assert values.pop("zid") == ros.of(a).zid and 0 < int(values.pop("clock_ns")) <= command_clock_ns()
+    assert values.pop(ros.PUBLISHERS_KEY) == ""  # the publishers the reader knows: none (decision 123)
     assert values == {"active": "true"}
     reader.close()
     with pytest.raises(ValueError, match="command clock"):
@@ -630,7 +631,8 @@ def test_a_count_far_ahead_is_refused_and_the_sender_is_told(sessions, caplog):
         wait_until(lambda: commands.status()["refused_by_reader"].startswith("2 count"))
     lines = [r.getMessage() for r in caplog.records if "refused 2 command(s) of this sender" in r.getMessage()]
     assert len(lines) == 1 and "as count" in lines[0], lines
-    assert reader._subscriber.status_values() == {f"refused/{commands._publisher.gid.hex()}": "2 count"}
+    assert reader._subscriber.status_values() == {f"refused/{commands._publisher.gid.hex()}": "2 count",
+                                                  ros.PUBLISHERS_KEY: commands._publisher.gid.hex()}
     put_command(a, "robot", "arms", a_payload(), robot_state_hash(), **copy,
                 tail=command_tail(ros.of(b).zid, ros.of(a).zid, sender.count + MAX_COUNT_STEP, start=sender.start))
     wait_until(lambda: len(got) == 7)
@@ -1397,3 +1399,118 @@ def test_the_unsent_line_says_when_the_session_lost_its_link(caplog):
     finally:
         commands.close()
         b.close()
+
+
+def test_ready_waits_until_the_reader_knows_the_publisher(sessions):
+    """Decision 123: ready() also waits until the command reader knows the sender's publisher, its gid in the
+    status's command_publishers (spec 9.10.6); before, the reader refuses its commands unknown_publisher. A reader
+    that has not seen the token (here: taken out of the reader's table) leaves ready() False although the clock is
+    fresh, and the commands that are sent anyway are refused (refused/unannounced); once the token is there again,
+    ready() is True and the commands are taken. No acknowledgement per command."""
+    a, b = sessions
+    got: list[Command] = []
+    reader = CommandSubscriber(b, "robot", "arms", got.append)
+    clock = Clock(b)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    try:
+        ready(commands)
+        gid = commands._sender.publisher.gid
+        assert commands.status()["known_by_reader"] is True
+        values = reader._subscriber.status_values()
+        assert values[ros.PUBLISHERS_KEY].split() == [gid.hex()]
+        # the reader has not seen the token yet (as just after the publisher was made)
+        subscriber = reader._subscriber
+        with subscriber._command_lock:
+            token = subscriber._announced.pop(gid)
+        wait_until(lambda: commands.status()["known_by_reader"] is False, timeout=2.0)
+        assert isinstance(commands._sender.reader(), tuple)  # a command could go out: the old ready() was True
+        assert not commands.ready(0.3)
+        assert commands.send(joints={"j": 0.1}) is not None  # fire-and-forget: send() does not wait
+        wait_until(lambda: commands.status()["refused_unannounced"].endswith("unknown_publisher"), timeout=2.0)
+        assert got == []
+        with subscriber._command_lock:
+            subscriber._announced[gid] = token
+        ready(commands)
+        assert commands.send(joints={"j": 0.2}) is not None
+        wait_until(lambda: len(got) == 1)
+        reader.check()
+    finally:
+        for p in (commands, clock, reader):
+            p.close()
+
+
+def test_command_publishers_names_the_last_announced_first_and_is_the_readers(sessions):
+    """command_publishers: the gids of the publisher tokens the reader knows, the last announced first, at most
+    MAX_STATUS_PUBLISHERS; a gid goes with its token. Only the reader sets it (ControllerPublisher.status)."""
+    a, b = sessions
+    reader = CommandSubscriber(b, "robot", "arms", lambda command: None)
+    clock = Clock(b)
+    first = CommandPublisher(a, "robot", "arms", ROOT)
+    second = CommandPublisher(a, "robot", "arms", ROOT)
+    try:
+        gids = [p._sender.publisher.gid.hex() for p in (first, second)]
+        wait_until(lambda: len(reader._subscriber.status_values()[ros.PUBLISHERS_KEY].split()) == 2)
+        assert reader._subscriber.status_values()[ros.PUBLISHERS_KEY].split() == gids[::-1]
+        second.close()
+        wait_until(lambda: reader._subscriber.status_values()[ros.PUBLISHERS_KEY].split() == gids[:1])
+        with pytest.raises(ValueError, match=ros.PUBLISHERS_KEY):
+            clock.publisher.status({ros.PUBLISHERS_KEY: ""})
+    finally:
+        for p in (first, clock, reader):
+            p.close()
+
+
+def test_ready_with_a_reader_that_does_not_name_its_publishers(sessions, monkeypatch, caplog):
+    """A reader whose status has no command_publishers (C++'s ros::CommandReader and control's link so far): ready()
+    is True as soon as a command can go out, as before, with one warning line per reader session."""
+    real = ros.RosSubscriber.status_values
+
+    def without(self):
+        values = real(self)
+        values.pop(ros.PUBLISHERS_KEY, None)
+        return values
+
+    monkeypatch.setattr(ros.RosSubscriber, "status_values", without)
+    a, b = sessions
+    got: list[Command] = []
+    reader = CommandSubscriber(b, "robot", "arms", got.append)
+    clock = Clock(b)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    try:
+        with caplog.at_level(logging.WARNING, logger="xblick"):
+            ready(commands)
+            ready(commands)
+        lines = [r for r in caplog.records if ros.PUBLISHERS_KEY in r.getMessage()]
+        assert len(lines) == 1, [r.getMessage() for r in lines]
+        assert commands.status()["known_by_reader"] is None
+        assert commands.send(joints={"j": 0.1}) is not None
+        wait_until(lambda: len(got) == 1, timeout=2.0)
+    finally:
+        for p in (commands, clock, reader):
+            p.close()
+
+
+def test_a_reader_made_again_in_its_session_is_not_taken_for_the_old_one(sessions):
+    """Review of decision 123, m1: the list of the publishers a reader knows belongs to that reader. When its
+    subscription token goes (a controller deleted and made again in one program), the sender forgets the list of that
+    session at once, so that ready() waits for the new reader's own status and does not take the old reader's word."""
+    a, b = sessions
+    got: list[Command] = []
+    reader = CommandSubscriber(b, "robot", "arms", got.append)
+    clock = Clock(b)
+    commands = CommandPublisher(a, "robot", "arms", ROOT)
+    zid = ros.of(b).zid
+    try:
+        ready(commands)
+        sender = commands._sender
+        assert sender.clock.knows(zid, sender.publisher.gid) is True
+        reader.close()
+        wait_until(lambda: sender.clock.knows(zid, sender.publisher.gid) is False, timeout=2.0)
+        reader = CommandSubscriber(b, "robot", "arms", got.append)
+        commands.rebind(zid)  # the binding ended with the old reader's token
+        ready(commands)
+        assert commands.send(joints={"j": 0.1}) is not None
+        wait_until(lambda: len(got) == 1)
+    finally:
+        for p in (commands, clock, reader):
+            p.close()

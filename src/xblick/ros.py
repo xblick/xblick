@@ -1947,6 +1947,8 @@ class CommandClock:
         self._stopped: dict[str, tuple[float, str]] = {}  # reader zid -> (when, why), its commands_stopped
         self._refused: dict[str, str] = {}  # reader zid -> "<count> <case>" of this sender's gid
         self._unannounced: dict[str, str] = {}  # reader zid -> its refused/unannounced
+        # reader zid -> the gids its last status names in command_publishers, None: its status has no such value
+        self._publishers_of: dict[str, frozenset | None] = {}
         self._lock = threading.Lock()
         self._offsets: dict[str, collections.deque] = {}
         self._announced: dict[bytes, str] = {}  # status publisher gid -> its token's zid
@@ -2030,7 +2032,8 @@ class CommandClock:
     def _reader_state(self, zid: str, values: dict):
         """A status of the reader of session ``zid``: whether it stopped taking commands (``commands_stopped``: its
         clock is forgotten at once, and target() names the reason), its refusals of this sender (``refused/<own
-        gid>``) and of publishers it does not know (``refused/unannounced``), kept per reader (spec 9.10.6)."""
+        gid>``) and of publishers it does not know (``refused/unannounced``), and the publishers it knows
+        (``command_publishers``), kept per reader (spec 9.10.6)."""
         from .session import command_clock_ns
         stopped = values.get(STOPPED_KEY)
         with self._lock:
@@ -2040,6 +2043,8 @@ class CommandClock:
             else:
                 self._stopped.pop(zid, None)
             self._unannounced[zid] = values.get(REFUSED_UNANNOUNCED_KEY, "")
+            known = values.get(PUBLISHERS_KEY)
+            self._publishers_of[zid] = frozenset(known.split()) if known is not None else None
         refused = None
         if self._own_gid is not None:
             refused = values.get(f"{REFUSED_PREFIX}{self._own_gid().hex()}")
@@ -2085,6 +2090,24 @@ class CommandClock:
         "<count> <last case>"), or "": a sender whose token the reader has not seen sees its refusals there."""
         with self._lock:
             return self._unannounced.get(zid, "") if zid is not None else ""
+
+    def forget_publishers(self, zid: str):
+        """The reader of session ``zid`` came or went (a subscription token of the command topic, CommandSender): the
+        publishers its last status named are no longer known to be its, until its next status (a reader made again
+        in the same session may not have this sender's token yet)."""
+        with self._lock:
+            self._publishers_of.pop(zid, None)
+
+    def knows(self, zid: str, gid_: bytes) -> bool | None:
+        """Whether the last status of the reader of session ``zid`` names publisher ``gid_`` in
+        ``command_publishers`` (the reader has its token and takes its commands); None when that status has no such
+        value (a reader that does not say it, such as C++'s ros::CommandReader so far); False before a status of the
+        reader came."""
+        with self._lock:
+            if zid not in self._publishers_of:
+                return False
+            known = self._publishers_of[zid]
+        return None if known is None else gid_.hex() in known
 
     def target(self, node: str | None = None) -> tuple[str, int] | str:
         """``(zid, offset_ns)`` of the reader that a command goes to: ``node``, or the one reader whose clock came
@@ -2163,6 +2186,7 @@ class CommandSender:
         self._unsent_since_line = 0
         self._tokens: dict[str, Token] = {}
         self._warned_readers: frozenset = frozenset()
+        self._no_publishers_said: set[str] = set()  # reader sessions whose status has no command_publishers (ready)
         # the publisher first: its token comes before the first command (the reader refuses an unknown gid)
         self.publisher = node.publisher(topic, type_name, STREAM_QOS)
         pattern = "/".join([ADMIN_SPACE, str(node.ros.domain), "*", "*", "*", SUBSCRIPTION, "*", "*", "*",
@@ -2176,9 +2200,10 @@ class CommandSender:
         self._bound_node = ""
         self._ended: str | None = None
         self._refused_at_bind: str | None = None
-        self._readers = self.publisher._raw.liveliness().declare_subscriber(pattern, self._on_reader, history=True)
+        # the clock first: a reader's token (_on_reader) tells it that the reader came or went
         self.clock = CommandClock(node, status_topic, lambda: self.publisher.gid, self._is_target,
                                   self._on_reader_state)
+        self._readers = self.publisher._raw.liveliness().declare_subscriber(pattern, self._on_reader, history=True)
 
     def _is_target(self, zid: str) -> bool:
         return zid == self.target
@@ -2255,11 +2280,16 @@ class CommandSender:
         with self._lock:
             if sample.kind == zenoh.SampleKind.PUT:
                 try:
-                    self._tokens[key] = parse_token(key)
+                    token = parse_token(key)
                 except RosError:
                     return
+                if key not in self._tokens:  # a reader came: what an earlier status named is not its word
+                    self.clock.forget_publishers(token.zid)
+                self._tokens[key] = token
             else:
-                self._tokens.pop(key, None)
+                token = self._tokens.pop(key, None)
+                if token is not None:  # a reader went: its session's list is not that of a later reader
+                    self.clock.forget_publishers(token.zid)
                 if self._bound_keys is not None and key in self._bound_keys:
                     self._bound_keys.discard(key)
                     if not self._bound_keys:
@@ -2317,6 +2347,50 @@ class CommandSender:
                    "reader is closed or not made; another subscriber does not count)")
             return self._bound_reason(why) if self._sent_once() else why
         return target
+
+    def known_by_reader(self) -> bool | None:
+        """Whether the reader this sender is bound to, before its binding the one reader whose clock is fresh, names
+        this sender's publisher gid in its status's ``command_publishers`` (spec 9.10.6): True, False (also when
+        there is no such reader), or None when that reader's status does not say which publishers it knows. Without
+        side effects (no rebind, no look at the session's links)."""
+        with self._lock:
+            zid = self.target
+        if zid is None:
+            target = self.clock.target()
+            zid = target[0] if isinstance(target, tuple) else None
+        return False if zid is None else self.clock.knows(zid, self.publisher.gid)
+
+    def ready(self, timeout: float) -> bool:
+        """Waits up to ``timeout`` s until a command can go out (:meth:`reader`) and that reader knows this sender's
+        publisher, its gid in the reader's status (``command_publishers``, spec 9.10.6): before, the reader refuses
+        its commands ``unknown_publisher``. True then, False at the timeout (``status()`` says what is missing). A
+        wait once at the start, no acknowledgement per command: the commands stay fire-and-forget. A reader whose
+        status does not say which publishers it knows: True as soon as a command can go out, said in one warning
+        line per reader session (its first commands may then be refused ``unknown_publisher``). The reader names at
+        most MAX_STATUS_PUBLISHERS publishers, the last announced first: when that many publisher tokens came after
+        this sender's, ``ready()`` times out although the reader knows it (fails safe)."""
+        end = time.monotonic() + timeout
+        while True:
+            target = self.reader()
+            if isinstance(target, tuple):
+                known = self.clock.knows(target[0], self.publisher.gid)
+                if known is None:
+                    self._say_no_publishers(target[0])
+                    return True
+                if known:
+                    return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.01)
+
+    def _say_no_publishers(self, zid: str):
+        with self._lock:
+            say = zid not in self._no_publishers_said
+            self._no_publishers_said.add(zid)
+        if say:
+            log.warning(f"{self.topic}: the status of the reader of session {zid} does not say which publishers it "
+                        f"knows ({PUBLISHERS_KEY}; a reader such as C++'s ros::CommandReader so far): ready() cannot "
+                        "wait until it knows this sender, and its first commands may be refused unknown_publisher")
 
     def _sent_once(self) -> bool:
         with self._lock:
@@ -2377,12 +2451,16 @@ class CommandSender:
         command was not sent, its start, the statuses ignored as clocks (CommandClock) and the reader's last word on
         this sender's refused commands (``refused_by_reader``: "<count> <case> (reader session <zid>)", or ""), of
         its bound reader (``bound``); a second reader's ``not_target`` is not its word. ``refused_unannounced``: that
-        reader's count of commands of publishers it does not know. ``bound``: the reader session the sender is bound
-        to (None before), ``bound_node`` its node, ``binding_ended`` why the binding ended ("" while it holds)."""
+        reader's count of commands of publishers it does not know. ``known_by_reader``: whether the reader a command
+        would go to now knows this sender's publisher (:meth:`known_by_reader`, None: it does not say). ``bound``: the
+        reader session the sender is bound to (None before), ``bound_node`` its node, ``binding_ended`` why the
+        binding ended ("" while it holds)."""
+        known = self.known_by_reader()
         with self._lock:
             sent, unsent, last = self.sent, self.unsent, self.last_unsent
             reader, node, ended = self.target, self._bound_node, self._ended
         return {"matched": self.matched, "readers": self.readers, "sent": sent, "unsent": unsent,
+                "known_by_reader": known,
                 "last_unsent": last, "start": self.start, "ignored_statuses": self.clock.ignored,
                 "refused_by_reader": self.clock.refused_by(reader),
                 "refused_unannounced": self.clock.unannounced_of(reader),
@@ -2399,6 +2477,9 @@ MAX_STARTS = 4  # a command reader's chains (starts) per publisher gid, at most
 MAX_STATUS_PUBLISHERS = 16  # the publishers whose refusals a command reader puts into its controller's status
 REFUSED_PREFIX = "refused/"  # a status value per publisher: refused/<gid hex> = "<count> <last case>" (spec 9.10.6)
 REFUSED_UNANNOUNCED_KEY = "refused/unannounced"  # "<count> <last case>" of the gids no publisher token names
+# a status value: the gids (32 hex digits, space-separated, the last announced first, MAX_STATUS_PUBLISHERS at most)
+# whose publisher tokens the reader knows, so that a sender waits until it is known (spec 9.10.6, ready())
+PUBLISHERS_KEY = "command_publishers"
 RECENT_TAKEN_S = 2.0  # a gid that had a command taken this recently keeps its refused/<gid> entry first (spec 9.10.6)
 STOPPED_KEY = "commands_stopped"  # a status value once the reader stopped taking commands: why (spec 9.10.6)
 FORMS = ("bytes", "shm", "cuda")  # what a reader reads: the bytes, or our host or GPU ring notes (spec 6.2)
@@ -2406,9 +2487,10 @@ FORMS = ("bytes", "shm", "cuda")  # what a reader reads: the bytes, or our host 
 
 def is_reader_value(key: str) -> bool:
     """Whether a controller status value is the command reader's (spec 9.10.6, 9.10.7): its clock (CLOCK_KEYS), its
-    refusals per publisher (``refused/<gid hex>``) or ``commands_stopped``. Only the reader sets them, and a playback
-    leaves them out of a recorded status (spec 15.1.2)."""
-    return key in CLOCK_KEYS or key == STOPPED_KEY or str(key).startswith(REFUSED_PREFIX)
+    refusals per publisher (``refused/<gid hex>``), the publishers it knows (``command_publishers``) or
+    ``commands_stopped``. Only the reader sets them, and a playback leaves them out of a recorded status (spec
+    15.1.2)."""
+    return key in CLOCK_KEYS or key in (STOPPED_KEY, PUBLISHERS_KEY) or str(key).startswith(REFUSED_PREFIX)
 
 
 class RosSubscriber(_Entity):
@@ -2628,9 +2710,13 @@ class RosSubscriber(_Entity):
         <last case>" for at most MAX_STATUS_PUBLISHERS announced publishers, first those with a command taken within
         RECENT_TAKEN_S (a flood of other gids cannot push a working sender's entry out), then those refused last;
         ``refused/unannounced`` = "<count> <last case>" of the gids that no publisher token names, once there is one;
+        ``command_publishers`` = the gids whose publisher tokens it knows, space-separated, the last announced first,
+        MAX_STATUS_PUBLISHERS at most ("" for none: a sender waits until its own gid is there, CommandSender.ready);
         and ``commands_stopped`` = why, once stopped."""
         now = time.monotonic()
         with self._command_lock:
+            # the last announced first
+            known = list(itertools.islice(reversed(self._announced), MAX_STATUS_PUBLISHERS))
             refused = list(self._refusals.items())  # the last refused last
             recent = [r for r in refused if now - self._taken_at.get(r[0], -math.inf) <= RECENT_TAKEN_S]
             others = [r for r in refused if now - self._taken_at.get(r[0], -math.inf) > RECENT_TAKEN_S]
@@ -2638,6 +2724,7 @@ class RosSubscriber(_Entity):
             room = MAX_STATUS_PUBLISHERS - len(chosen)
             chosen = (others[-room:] if room else []) + chosen
             values = {f"{REFUSED_PREFIX}{g.hex()}": f"{n} {case}" for g, (n, case) in chosen}
+            values[PUBLISHERS_KEY] = " ".join(g.hex() for g in known)
             if self._unannounced[0]:
                 values[REFUSED_UNANNOUNCED_KEY] = f"{self._unannounced[0]} {self._unannounced[1]}"
             if self._stopped is not None:
