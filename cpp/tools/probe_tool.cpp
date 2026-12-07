@@ -840,10 +840,12 @@ namespace
     }
 
     // --command-send TOPIC [--count N] [--node ZID] [--lead-ms MS] [--timeout S]: a C++ command sender
-    // (ros::CommandSender) of moveit_msgs/msg/RobotState on TOPIC; waits up to S s until a reader is matched and its
-    // clock known (else it sends anyway: those commands are not sent and counted), sends N commands of one joint
-    // "j" (stamps now, 10 ms apart), waits --linger-ms MS (default 0), then one JSON line {"sent":..,"unsent":..,
-    // "count":..,"last_unsent":..,"readers":[..],"start":..,"ignored_statuses":..,"refused_by_reader":..}
+    // (ros::CommandSender) of moveit_msgs/msg/RobotState on TOPIC; waits up to S s until a command can go out and the
+    // reader knows the sender (CommandSender::ready; else it sends anyway: those commands are not sent and counted, or
+    // refused by the reader), sends N commands of one joint "j" (stamps now, 10 ms apart), waits --linger-ms MS
+    // (default 0), then one JSON line {"ready":..,"known_by_reader":<true, false or null, when ready() returned>,
+    // "sent":..,"unsent":..,"count":..,"last_unsent":..,"readers":[..],"start":..,"ignored_statuses":..,
+    // "refused_by_reader":..}
     // (interop: C++ sends, Python reads).
     int command_send(zenoh::Session& session, const xblick::tools::Args& args)
     {
@@ -858,13 +860,9 @@ namespace
         }
         ros::CommandSender sender(session, *part, part->node(), topic, "moveit_msgs/msg/RobotState",
                                   std::chrono::milliseconds(std::stoll(args.get("lead-ms", "250"))), node);
-        const auto end = std::chrono::steady_clock::now() +
-                         std::chrono::duration<double>(std::stod(args.get("timeout", "5")));
-        while (std::chrono::steady_clock::now() < end and
-               not(sender.matched() and std::holds_alternative<std::pair<std::string, std::int64_t>>(sender.target())))
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
+        const bool ready = sender.ready(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::duration<double>(std::stod(args.get("timeout", "5")))));
+        const std::optional<bool> known = sender.known_by_reader();
         const int n = std::stoi(args.get("count", "3"));
         for (int i = 0; i < n; ++i)
         {
@@ -885,7 +883,8 @@ namespace
             readers += (readers.empty() ? "" : ",") + ::quoted(r);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(std::stoll(args.get("linger-ms", "0"))));
-        std::cout << "{\"sent\":" << sender.sent() << ",\"unsent\":" << sender.unsent() << ",\"count\":"
+        std::cout << "{\"ready\":" << (ready ? "true" : "false") << ",\"known_by_reader\":"
+                  << (known ? (*known ? "true" : "false") : "null") << ",\"sent\":" << sender.sent() << ",\"unsent\":" << sender.unsent() << ",\"count\":"
                   << sender.count() << ",\"last_unsent\":" << ::quoted(sender.last_unsent()) << ",\"readers\":["
                   << readers << "],\"start\":" << ::quoted(sender.start()) << ",\"ignored_statuses\":"
                   << sender.ignored_statuses() << ",\"refused_by_reader\":" << ::quoted(sender.refused_by_reader())

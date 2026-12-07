@@ -672,11 +672,16 @@ namespace xblick::ros
 
     inline constexpr std::size_t kMaxSaid = 256;   // a reader's "said once" entries, at most (later ones: no line)
     inline constexpr std::size_t kMaxStarts = 4;   // a command reader's chains (starts) per publisher gid, at most
-    inline constexpr std::size_t kMaxStatusPublishers = 16;  // the publishers whose refusals go into the status
+    // the publishers whose refusals go into the status, and the publishers it names in kPublishersKey, at most
+    inline constexpr std::size_t kMaxStatusPublishers = 16;
     inline constexpr std::string_view kRefusedPrefix = "refused/";  // status: refused/<gid hex> = "<count> <case>"
     inline constexpr std::string_view kStoppedKey = "commands_stopped";  // status: why the reader stopped
     // status: "<count> <last case>" of the refusals of gids that no publisher token names (spec 9.10.6)
     inline constexpr std::string_view kRefusedUnannouncedKey = "refused/unannounced";
+    // status: the gids (32 hex digits, space-separated, the last announced first, kMaxStatusPublishers at most, ""
+    // for none) whose publisher tokens the reader knows, so that a sender waits until it is known (spec 9.10.6,
+    // CommandSender::ready)
+    inline constexpr std::string_view kPublishersKey = "command_publishers";
     // a gid with a command taken this recently keeps its refused/<gid> entry first (spec 9.10.6)
     inline constexpr std::chrono::milliseconds kRecentTaken{2000};
 
@@ -750,7 +755,10 @@ namespace xblick::ros
         void on_publisher_gone(std::function<void(const Gid&)> listener);
         std::optional<std::string> stopped() const;
         // What this command reader gives its controller's status (spec 9.10.6): kRefusedPrefix + gid hex = "<count>
-        // <last case>" for the kMaxStatusPublishers publishers refused last, and kStoppedKey = why, once stopped.
+        // <last case>" for the kMaxStatusPublishers publishers refused last (first those with a command taken within
+        // kRecentTaken), kPublishersKey = the gids whose publisher tokens it knows (the last announced first, at most
+        // kMaxStatusPublishers, "" for none), kRefusedUnannouncedKey once there is one, and kStoppedKey = why, once
+        // stopped. Python's RosSubscriber.status_values gives the same values in the same order.
         std::vector<std::pair<std::string, std::string>> status_values() const;
         // The refusals per announced publisher gid: (count, last case).
         std::map<Gid, std::pair<std::uint64_t, std::string>> refusals() const;
@@ -804,6 +812,7 @@ namespace xblick::ros
     // refusals of this sender's gid in its status (spec 9.10.6) show in refused_by_reader() and one warning line per
     // reader and case, also from a status without a clock (a reader whose program holds back every command), which
     // gives no clock. Thread-safe: the count and the put of one command go together, so counts go out in order.
+    // ready() waits until commands can go out and the reader knows this sender (its kPublishersKey), once at the start.
     //
     // The binding (spec 9.10.8), as Python's: the sender is bound to one reader session, `target` from the start,
     // else the reader its first command went to (the one whose clock was fresh). It never moves to another session
@@ -847,6 +856,21 @@ namespace xblick::ros
         std::string binding_ended() const;         // why the binding ended, empty while it holds
         // that reader's "<count> <last case>" of refused commands of publishers it does not know; empty without.
         std::string refused_unannounced() const;
+        // Waits up to `timeout` until a command can go out (a subscriber is matched and target() names a reader) and
+        // that reader knows this sender's publisher: its gid in the reader's status (kPublishersKey, spec 9.10.6);
+        // before, the reader refuses its commands kTopicUnknownPublisher. True then, false at the timeout (target(),
+        // known_by_reader() say what is missing). A wait once at the start, no acknowledgement per command: the
+        // commands stay fire-and-forget. A reader whose status does not say which publishers it knows (an older
+        // reader): true as soon as a command can go out, said in one warning line per reader session (its first
+        // commands may then be refused kTopicUnknownPublisher). The reader names at most kMaxStatusPublishers
+        // publishers, the last announced first: when that many other publishers were announced after this sender and
+        // are still there, ready() times out although the reader knows it (fails safe). Python's CommandSender.ready.
+        bool ready(std::chrono::nanoseconds timeout);
+        // Whether the reader this sender is bound to, before its binding the one reader whose clock is fresh, names
+        // this sender's publisher gid in its status's kPublishersKey: true, false (also when there is no such reader),
+        // or none when that reader's status does not say which publishers it knows. Python's
+        // CommandSender.known_by_reader (its status()["known_by_reader"]).
+        std::optional<bool> known_by_reader() const;
         const Publisher& publisher() const { return *publisher_; }
 
     private:
@@ -926,7 +950,7 @@ namespace xblick::ros
         void on_refused(std::function<void(const std::string&)> callback);  // in Zenoh's or take()'s thread
         std::uint64_t on_refused_errors() const;  // exceptions of the on_refused callback, caught
         // The controller's status values of this reader: zid and clock_ns while it takes commands (none once stopped),
-        // refused/<gid hex>, commands_stopped.
+        // then Subscriber::status_values: refused/<gid hex>, command_publishers, refused/unannounced, commands_stopped.
         std::vector<std::pair<std::string, std::string>> status_values() const;
         const std::string& zid() const;
         Subscriber& subscriber() { return *subscriber_; }

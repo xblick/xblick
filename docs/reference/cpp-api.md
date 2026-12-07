@@ -338,6 +338,13 @@ It then counts the command in `unsent()`, says why in `last_unsent()` and writes
 whose publisher is not announced with its `zid` gives no clock (`ignored_statuses()`). `refused_by_reader()` gives the
 reader's last word on this sender's refused commands.
 
+`ready(timeout)` waits until a command can go out and the reader knows this sender: its gid in the reader's status
+value `command_publishers`. Before that, the reader refuses its commands as `unknown_publisher`. Call it once at the
+start; the commands are not acknowledged. `known_by_reader()` gives true, false, or none for a reader of an older
+version whose status lacks the value. Against such a reader `ready()` is true once a command can go out, with one
+warning line. The value names at most 16 publishers, the last announced first: when 16 other publishers came after
+this one and are still there, `ready()` times out (it fails safe).
+
 A sender is bound to one reader: to `target` from the start, else to the reader its first command went to
 (`bound()`, `bound_node()`). It never moves to another reader by itself. When that reader's subscription token goes,
 its status says `commands_stopped`, or it refuses this sender as `busy` (another sender holds it), the binding ends

@@ -786,13 +786,17 @@ request does.
    not refused `unknown_publisher`. This is one wait at the start; the commands themselves stay without an
    acknowledgement. A sender reports it as `known_by_reader` (`True`, `False`, or `None` when the reader's status has
    no `command_publishers`). Against such a reader `ready()` is true once a command can go out, as before, with one
-   warning line per reader session. When 16 or more publisher tokens came after the sender's, the sender is not in
-   the value and `ready()` times out although the reader knows it; this fails safe. A sender forgets a session's
-   value when a subscription token of that session comes or goes, so a reader made again in the same session is
-   not taken for the old one. Only Python's reader gives the value and only Python's sender waits for it so far;
-   C++'s `ros::CommandReader` and control's link do not give it, and C++'s `ros::CommandSender` has no such wait.
-   TODO(David): the same value in C++ (`CommandReader::status_values()`), in control's link, and a wait in C++'s
-   sender.
+   warning line per reader session. When 16 or more other publishers were announced after the sender and are still
+   there, the sender is not in the value and `ready()` times out although the reader knows it; this fails safe. A
+   sender forgets a session's value when a subscription token of that session comes or goes, so a reader made again
+   in the same session is not taken for the old one. Tokens and statuses come on separate paths: a status of the old
+   reader still on its way when the new reader's token came counts again, so a first command may then still be
+   refused `unknown_publisher` (fails safe, as before decision 123). **Decided 2026-12-07** (decision 131): every
+   reader gives the value in the same form and place, after the `refused/<gid>` values and before
+   `refused/unannounced`: Python's (`RosSubscriber.status_values`), C++'s (`Subscriber::status_values()`, so
+   `CommandReader::status_values()`) and control's link (`CommandReader::statusValues`). Both senders wait for it:
+   Python's `CommandSender.ready()` and C++'s `CommandSender::ready()`, which reports it as `known_by_reader()`
+   (none for a reader without the value). A reader without it is one of an older version.
 7. The sender learns the reader's clock from the controller's status. **Choice of the spec:** a command reader's
    program puts two values into each status on `/<X>/status`, the status topic of the command topic
    `/<X>/command`: `zid`, the reader's session, and `clock_ns`, its `CLOCK_BOOTTIME` when the status is put

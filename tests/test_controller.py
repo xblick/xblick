@@ -1461,7 +1461,7 @@ def test_command_publishers_names_the_last_announced_first_and_is_the_readers(se
 
 
 def test_ready_with_a_reader_that_does_not_name_its_publishers(sessions, monkeypatch, caplog):
-    """A reader whose status has no command_publishers (C++'s ros::CommandReader and control's link so far): ready()
+    """A reader whose status has no command_publishers (a reader of an older version): ready()
     is True as soon as a command can go out, as before, with one warning line per reader session."""
     real = ros.RosSubscriber.status_values
 

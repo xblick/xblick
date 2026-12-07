@@ -941,6 +941,8 @@ def test_python_commands_reach_a_cpp_reader_and_its_refusals_match():
     try:
         commands = CommandPublisher(session, "robot", "arms", "base_link")
         assert commands.ready(10.0), commands.status()
+        # decision 131: the C++ reader names the publishers it knows, so ready() waited for this one
+        assert commands.status()["known_by_reader"] is True, commands.status()
         for k in range(3):
             commands.send(joints={"j": 0.1 * k})
         taken = lines_until(proc, lambda got: len(got) == 3)
@@ -1322,6 +1324,8 @@ def test_cpp_commands_reach_a_python_reader():
         assert out.returncode == 0, out.stderr
         result = json.loads(out.stdout.strip().splitlines()[-1])
         assert result["sent"] == 3 and result["unsent"] == 0 and result["count"] == 3, result
+        # decision 131: ros::CommandSender::ready() waited until the Python reader named its gid
+        assert result["ready"] is True and result["known_by_reader"] is True, result
         end = time.monotonic() + 5
         while len(got) < 3 and time.monotonic() < end:
             time.sleep(0.01)

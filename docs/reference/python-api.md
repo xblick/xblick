@@ -262,9 +262,9 @@ warning line at most every 5 s, in each of these cases:
 - the deadline is out of range, or the controller went in the instant of the put.
 
 `ready(timeout)` waits until commands can go out and the controller's reader knows this client (its status's
-`command_publishers`; once at the start, the commands are not acknowledged). A reader whose status lacks that value
-(C++'s `ros::CommandReader`, control's link) cannot say it: `ready()` is then true once a command can go out, as
-before, with one warning line. `status()` gives `matched`, the readers'
+`command_publishers`; once at the start, the commands are not acknowledged). A reader of an older version, whose
+status lacks that value, cannot say it: `ready()` is then true once a command can go out, with one warning line.
+`status()` gives `matched`, the readers'
 nodes, `sent`, `unsent`, `known_by_reader`, the last reason (`last_unsent`), the publisher's `start`,
 `ignored_statuses`, `refused_by_reader`, and the binding: `bound` (the controller's session), `bound_node` and
 `binding_ended`. When two controllers' statuses come on one topic, name the one meant with `node` (its session's

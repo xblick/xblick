@@ -13,6 +13,7 @@
 #include <random>
 #include <regex>
 #include <shared_mutex>
+#include <sstream>
 
 #include "xblick/camera.hpp"
 #include "xblick/msg.hpp"
@@ -2217,6 +2218,11 @@ namespace xblick::ros
         std::int64_t held_ns = 0;
         std::map<Gid, std::pair<std::string, std::string>> announced;  // gid -> (zid, fully qualified node)
         std::map<std::string, Gid> announced_keys;
+        // the announced gids in the order their first token came (kPublishersKey: the last announced first); a gid
+        // keeps its place while one of its tokens stays (Python's insertion-ordered dict)
+        std::map<Gid, std::uint64_t> announced_at;
+        std::map<std::uint64_t, Gid> announced_order;
+        std::uint64_t announce_count = 0;
         std::set<std::pair<std::string, Gid>> said_case;
         bool said_full = false;  // kMaxSaid reached: further ones counted without a line
         std::atomic<bool> warned{false};
@@ -2551,6 +2557,11 @@ namespace xblick::ros
                         }
                     }
                     announced.erase(g);
+                    if (const auto at = announced_at.find(g); at != announced_at.end())
+                    {
+                        announced_order.erase(at->second);
+                        announced_at.erase(at);
+                    }
                     counts.erase(g);
                     refusals.erase(g);
                     taken_at.erase(g);
@@ -2581,6 +2592,10 @@ namespace xblick::ros
                 const Gid g = ros::gid(key);
                 announced_keys[key] = g;
                 announced[g] = {t.zid, t.fully_qualified_node()};
+                if (announced_at.emplace(g, announce_count).second)  // a gid announced again keeps its place
+                {
+                    announced_order.emplace(announce_count++, g);
+                }
             }
             catch (const RosError&)
             {
@@ -2982,6 +2997,16 @@ namespace xblick::ros
                                     std::to_string(r.count) + " " + r.kase);
             }
         }
+        // the publishers it knows, the last announced first, at most kMaxStatusPublishers (a sender waits until its
+        // own gid is there, CommandSender::ready)
+        std::string known;
+        std::size_t named = 0;
+        for (auto it = state_->announced_order.rbegin();
+             it != state_->announced_order.rend() and named < kMaxStatusPublishers; ++it, ++named)
+        {
+            known += (known.empty() ? "" : " ") + State::hex_of(it->second);
+        }
+        values.emplace_back(std::string(kPublishersKey), std::move(known));
         if (state_->unannounced.count > 0)
         {
             values.emplace_back(std::string(kRefusedUnannouncedKey),
@@ -3202,6 +3227,10 @@ namespace xblick::ros
         // times on the deadline's clock (command_clock_ns, CLOCK_BOOTTIME): a status from before a suspend is not
         // fresh after it
         std::map<std::string, std::pair<std::int64_t, std::string>> stopped;
+        // per reader session: the gids its last status names in kPublishersKey, none: its status has no such value
+        // (forgotten when a subscription token of that session comes or goes, ready())
+        std::map<std::string, std::optional<std::set<std::string>>> publishers_of;
+        std::set<std::string> no_publishers_said;  // reader sessions whose status has no kPublishersKey (ready())
         std::function<Gid()> own_gid;
         // per reader session: (when the status came, its clock minus this PC's), those of the last kClockFresh
         std::map<std::string, std::deque<std::pair<std::int64_t, std::int64_t>>> offsets;
@@ -3305,7 +3334,7 @@ namespace xblick::ros
             for (const DiagnosticStatus& status : DiagnosticArray::deserialize(payload).status)
             {
                 std::string zid_of, clock, unannounced_of;
-                std::optional<std::string> refusals, stopped_why;
+                std::optional<std::string> refusals, stopped_why, publishers;
                 for (const KeyValue& kv : status.values)
                 {
                     if (kv.key == "zid")
@@ -3324,6 +3353,10 @@ namespace xblick::ros
                     {
                         unannounced_of = kv.value;
                     }
+                    else if (kv.key == kPublishersKey)
+                    {
+                        publishers = kv.value;
+                    }
                     else if (not mine.empty() and kv.key == mine)
                     {
                         refusals = kv.value;
@@ -3335,7 +3368,7 @@ namespace xblick::ros
                     // Its stop and its refusals of this sender count; a clock is never taken from it
                     if (token_zid and (stopped_why or refusals))
                     {
-                        reader_state(*token_zid, stopped_why, unannounced_of, refusals);
+                        reader_state(*token_zid, stopped_why, unannounced_of, refusals, publishers);
                     }
                     continue;
                 }
@@ -3372,11 +3405,28 @@ namespace xblick::ros
                         }
                     }
                 }
-                reader_state(zid_of, stopped_why, unannounced_of, refusals);
+                reader_state(zid_of, stopped_why, unannounced_of, refusals, publishers);
             }
         }
 
         static std::int64_t fresh_ns() { return std::chrono::nanoseconds(kClockFresh).count(); }
+
+        // Whether the last status of the reader of session `zid` names publisher `gid` (hex) in kPublishersKey (it
+        // has its token and takes its commands); none when that status has no such value (an older reader); false
+        // before a status of the reader came. Under mutex.
+        std::optional<bool> knows(const std::string& zid, const std::string& gid) const
+        {
+            const auto it = publishers_of.find(zid);
+            if (it == publishers_of.end())
+            {
+                return false;
+            }
+            if (not it->second.has_value())
+            {
+                return std::nullopt;
+            }
+            return it->second->count(gid) > 0;
+        }
 
         bool is_target(const std::string& zid) const  // under mutex
         {
@@ -3436,7 +3486,8 @@ namespace xblick::ros
         // case; a not_target of a reader that is not this sender's target is the normal case beside a second
         // controller: kept, not said.
         void reader_state(const std::string& zid, const std::optional<std::string>& stopped_why,
-                          const std::string& unannounced_of, const std::optional<std::string>& refusals)
+                          const std::string& unannounced_of, const std::optional<std::string>& refusals,
+                          const std::optional<std::string>& publishers)
         {
             bool say_refusal = false;
             std::string kase, count;
@@ -3452,6 +3503,20 @@ namespace xblick::ros
                     stopped.erase(zid);
                 }
                 unannounced[zid] = unannounced_of;
+                if (publishers)
+                {
+                    std::set<std::string> gids;
+                    std::istringstream words(*publishers);
+                    for (std::string word; words >> word;)
+                    {
+                        gids.insert(word);
+                    }
+                    publishers_of[zid] = std::move(gids);
+                }
+                else
+                {
+                    publishers_of[zid] = std::nullopt;
+                }
                 if (refusals)
                 {
                     const std::size_t space = refusals->find(' ');
@@ -3496,7 +3561,12 @@ namespace xblick::ros
                 {
                     try
                     {
-                        tokens.insert_or_assign(key, Token::parse(key));
+                        Token token = Token::parse(key);
+                        if (not tokens.count(key))  // a reader came: what an earlier status named is not its word
+                        {
+                            publishers_of.erase(token.zid);
+                        }
+                        tokens.insert_or_assign(key, std::move(token));
                     }
                     catch (const RosError&)
                     {
@@ -3505,7 +3575,11 @@ namespace xblick::ros
                 }
                 else
                 {
-                    tokens.erase(key);
+                    if (const auto it = tokens.find(key); it != tokens.end())
+                    {
+                        publishers_of.erase(it->second.zid);  // a reader went: its list is not that of a later one
+                        tokens.erase(it);
+                    }
                     if (bound_keys and bound_keys->erase(key) and bound_keys->empty())
                     {
                         end("its subscription token went (the reader closed, or its program ended or restarted)");
@@ -3938,6 +4012,75 @@ namespace xblick::ros
         }
         const auto it = state_->unannounced.find(*reader);
         return it == state_->unannounced.end() ? std::string() : it->second;
+    }
+
+    std::optional<bool> CommandSender::known_by_reader() const
+    {
+        const std::string gid = State::hex_gid(publisher_->current_gid());
+        const std::int64_t at = command_clock_ns();
+        std::lock_guard lock(state_->mutex);
+        std::optional<std::string> zid = state_->target;
+        if (not zid)  // before the binding: the one reader whose clock is fresh (Python's CommandClock.target())
+        {
+            std::vector<std::string> fresh;
+            for (const auto& [z, kept] : state_->offsets)
+            {
+                if (not kept.empty() and kept.back().first >= at - State::fresh_ns())
+                {
+                    fresh.push_back(z);
+                }
+            }
+            if (fresh.size() != 1)
+            {
+                return false;
+            }
+            zid = fresh.front();
+        }
+        return state_->knows(*zid, gid);
+    }
+
+    bool CommandSender::ready(std::chrono::nanoseconds timeout)
+    {
+        // a timeout past the clock's end (nanoseconds::max(): no end) waits without one, it does not overflow
+        const auto now = std::chrono::steady_clock::now();
+        const auto end = timeout >= std::chrono::steady_clock::time_point::max() - now
+                             ? std::chrono::steady_clock::time_point::max()
+                             : now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(timeout);
+        while (true)
+        {
+            // a command can go out (put()'s conditions): a subscriber matched and a reader named by target()
+            if (publisher_->matched())
+            {
+                const auto target = state_->target_now();
+                if (const auto* found = std::get_if<std::pair<std::string, std::int64_t>>(&target))
+                {
+                    const std::string gid = State::hex_gid(publisher_->current_gid());
+                    std::optional<bool> known;
+                    bool say_it = false;
+                    {
+                        std::lock_guard lock(state_->mutex);
+                        known = state_->knows(found->first, gid);
+                        say_it = not known.has_value() and state_->no_publishers_said.insert(found->first).second;
+                    }
+                    if (say_it)
+                    {
+                        say(state_->topic + ": the status of the reader of session " + found->first +
+                            " does not say which publishers it knows (" + std::string(kPublishersKey) +
+                            "; a reader of an older version): ready() cannot wait until it knows this sender, and "
+                            "its first commands may be refused " + std::string(kTopicUnknownPublisher));
+                    }
+                    if (not known.has_value() or *known)
+                    {
+                        return true;
+                    }
+                }
+            }
+            if (std::chrono::steady_clock::now() >= end)
+            {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     }
 
     // ------------------------------------------------------------------ the reading side of a command topic

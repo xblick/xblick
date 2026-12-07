@@ -2101,8 +2101,7 @@ class CommandClock:
     def knows(self, zid: str, gid_: bytes) -> bool | None:
         """Whether the last status of the reader of session ``zid`` names publisher ``gid_`` in
         ``command_publishers`` (the reader has its token and takes its commands); None when that status has no such
-        value (a reader that does not say it, such as C++'s ros::CommandReader so far); False before a status of the
-        reader came."""
+        value (a reader of an older version, which does not say it); False before a status of the reader came."""
         with self._lock:
             if zid not in self._publishers_of:
                 return False
@@ -2367,8 +2366,8 @@ class CommandSender:
         wait once at the start, no acknowledgement per command: the commands stay fire-and-forget. A reader whose
         status does not say which publishers it knows: True as soon as a command can go out, said in one warning
         line per reader session (its first commands may then be refused ``unknown_publisher``). The reader names at
-        most MAX_STATUS_PUBLISHERS publishers, the last announced first: when that many publisher tokens came after
-        this sender's, ``ready()`` times out although the reader knows it (fails safe)."""
+        most MAX_STATUS_PUBLISHERS publishers, the last announced first: when that many other publishers were announced
+        after this sender and are still there, ``ready()`` times out although the reader knows it (fails safe)."""
         end = time.monotonic() + timeout
         while True:
             target = self.reader()
@@ -2389,8 +2388,8 @@ class CommandSender:
             self._no_publishers_said.add(zid)
         if say:
             log.warning(f"{self.topic}: the status of the reader of session {zid} does not say which publishers it "
-                        f"knows ({PUBLISHERS_KEY}; a reader such as C++'s ros::CommandReader so far): ready() cannot "
-                        "wait until it knows this sender, and its first commands may be refused unknown_publisher")
+                        f"knows ({PUBLISHERS_KEY}; a reader of an older version): ready() cannot wait until it "
+                        "knows this sender, and its first commands may be refused unknown_publisher")
 
     def _sent_once(self) -> bool:
         with self._lock:

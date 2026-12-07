@@ -17,6 +17,7 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1061,6 +1062,192 @@ namespace
         beat.join();
     }
 
+    // Decision 123/131: the reader's status names the publishers it knows (command_publishers: the last announced
+    // first, "" for none, as Python's reader), and CommandSender::ready() waits until its own gid is there, once at the
+    // start. A reader whose status lacks the value: ready() as soon as a command can go out (one warning line). A
+    // reader made again in its session: the sender forgets the old reader's list with its token (review m1 of 123).
+    void command_publishers_and_ready()
+    {
+        const std::string endpoint = "tcp/127.0.0.1:" + std::to_string(free_port());
+        zenoh::Session sr = xblick::open_session(
+            {.listen = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "cp_robot"}});
+        zenoh::Session ss = xblick::open_session(
+            {.connect = {endpoint}, .ros = ros::Options{.domain = kDomain, .node = "cp_client"}});
+        const std::string topic = "/cp_robot/controller/arms/command", type = "moveit_msgs/msg/RobotState";
+        const std::string key(ros::kPublishersKey);
+        const auto pr = ros::of(sr), ps = ros::of(ss);
+        const auto hex_of = [](const ros::Gid& gid) {
+            std::string hex;
+            for (const std::uint8_t b : gid)
+            {
+                hex += "0123456789abcdef"[b >> 4];
+                hex += "0123456789abcdef"[b & 15];
+            }
+            return hex;
+        };
+        const auto value_of = [](const std::vector<std::pair<std::string, std::string>>& values,
+                                 const std::string& k) -> std::optional<std::string> {
+            std::optional<std::string> found;
+            for (const auto& [kk, v] : values)
+            {
+                if (kk == k)
+                {
+                    check(not found, "a status value once: " + k);
+                    found = v;
+                }
+            }
+            return found;
+        };
+        std::mutex mutex;  // reader
+        auto reader = std::make_unique<ros::CommandReader>(sr, *pr, pr->node(), topic, type);
+        check(value_of(reader->status_values(), key) == std::string(), "no publisher known yet: \"\"");
+        ros::Publisher status(sr, *pr, pr->node(), ros::status_topic_of(topic), "diagnostic_msgs/msg/DiagnosticArray");
+        // what the status says: 0 as the reader, 1 without `hidden` in command_publishers (the reader has not seen
+        // its token yet), 2 without the value (a reader of an older version), 3 no status at all
+        std::atomic<int> mode{0};
+        std::string hidden;
+        std::atomic<bool> stop{false};
+        std::thread beat([&] {
+            while (not stop.load())
+            {
+                {
+                    std::lock_guard lock(mutex);
+                    if (reader and mode.load() != 3)
+                    {
+                        xblick::DiagnosticArray array;
+                        xblick::DiagnosticStatus st;
+                        for (auto [k, v] : reader->status_values())
+                        {
+                            if (k == key and mode.load() == 2)
+                            {
+                                continue;
+                            }
+                            if (k == key and mode.load() == 1)
+                            {
+                                std::string kept;
+                                std::istringstream words(v);
+                                for (std::string w; words >> w;)
+                                {
+                                    if (w != hidden)
+                                    {
+                                        kept += (kept.empty() ? "" : " ") + w;
+                                    }
+                                }
+                                v = kept;
+                            }
+                            st.values.push_back(xblick::KeyValue{k, v});
+                        }
+                        array.status.push_back(st);
+                        status.put(array.serialize());
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        const auto goes_out = [](ros::CommandSender& s) {
+            return s.matched() and std::holds_alternative<std::pair<std::string, std::int64_t>>(s.target());
+        };
+        const auto known = [&] {
+            std::lock_guard lock(mutex);
+            return reader ? value_of(reader->status_values(), key).value_or("?") : std::string("?");
+        };
+        ros::CommandSender one(ss, *ps, ps->node(), topic, type, std::chrono::milliseconds(250));
+        const std::string first = hex_of(one.publisher().current_gid());
+        check(soon([&] { return known() == first; }), "the reader names the sender's gid: " + known());
+        {
+            std::lock_guard lock(mutex);
+            hidden = first;
+        }
+        mode.store(1);
+        check(soon([&] { return goes_out(one) and one.known_by_reader() == false; }),
+              "a command could go out, but the reader does not name the sender");
+        const auto start = std::chrono::steady_clock::now();
+        check(not one.ready(std::chrono::milliseconds(300)) and
+                  std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(300),
+              "ready() waits while the reader does not name the sender, and times out");
+        mode.store(0);
+        check(one.ready(std::chrono::seconds(5)) and one.known_by_reader() == true,
+              "ready() once the reader names the sender");
+        xblick::RobotState m;
+        m.joint_state.header.stamp = xblick::Time::from_ns(1000);
+        m.multi_dof_joint_state.header.stamp = m.joint_state.header.stamp;
+        check(one.put(m.serialize()) and soon([&] {
+                  std::lock_guard lock(mutex);
+                  return reader->take().has_value();
+              }),
+              "the first command after ready() is taken");
+        {
+            ros::CommandSender two(ss, *ps, ps->node(), topic, type, std::chrono::milliseconds(250));
+            const std::string second = hex_of(two.publisher().current_gid());
+            check(soon([&] { return known() == second + " " + first; }),
+                  "the last announced first: " + known());
+            check(two.ready(std::chrono::seconds(5)), "the second sender is ready");
+        }
+        check(soon([&] { return known() == first; }), "a gid goes with its token: " + known());
+        {
+            // the cap (review of 131, m4 a): 16 publishers announced after `one` push it out of the value
+            std::vector<std::unique_ptr<ros::Publisher>> others;
+            for (int i = 0; i < static_cast<int>(ros::kMaxStatusPublishers); ++i)
+            {
+                others.push_back(std::make_unique<ros::Publisher>(ss, *ps, ps->node(), topic, type));
+            }
+            const std::string newest = hex_of(others.back()->current_gid());
+            check(soon([&] {
+                      const std::string v = known();
+                      return std::count(v.begin(), v.end(), ' ') == 15 and v.rfind(newest, 0) == 0 and
+                             v.find(first) == std::string::npos;
+                  }),
+                  "at most 16 gids, the newest first, the oldest pushed out: " + known());
+            check(soon([&] { return one.known_by_reader() == false; }) and
+                      not one.ready(std::chrono::milliseconds(200)),
+                  "pushed out: ready() times out although the reader knows the sender (fails safe)");
+        }
+        check(soon([&] { return known() == first; }), "the others' gids go with their tokens: " + known());
+        mode.store(2);
+        check(soon([&] { return not one.known_by_reader().has_value(); }), "a reader without the value: none");
+        check(one.ready(std::chrono::seconds(1)) and one.ready(std::chrono::seconds(1)),
+              "ready() against a reader without the value: as soon as a command can go out (one warning line)");
+        // review m1 of decision 123: a reader made again in the same session is not taken for the old one
+        mode.store(0);
+        check(soon([&] { return one.known_by_reader() == true; }), "known again");
+        mode.store(3);  // no status in flight from the old reader when its token goes
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::vector<std::pair<std::string, std::string>> last;
+        {
+            std::lock_guard lock(mutex);
+            last = reader->status_values();
+            reader.reset();
+        }
+        check(soon([&] { return one.known_by_reader() == false; }), "m1: the old reader's list goes with its token");
+        // the old reader's last status, late (a status in flight, spec 9.10.6): its list counts again until a reader's
+        // token of that session comes (review of 131, m4 c: the forgetting when a token comes)
+        {
+            xblick::DiagnosticArray array;
+            xblick::DiagnosticStatus st;
+            for (const auto& [k, v] : last)
+            {
+                st.values.push_back(xblick::KeyValue{k, v});
+            }
+            array.status.push_back(st);
+            status.put(array.serialize());
+        }
+        check(soon([&] { return one.known_by_reader() == true; }), "a late status of the old reader: its list again");
+        {
+            std::lock_guard lock(mutex);
+            reader = std::make_unique<ros::CommandReader>(sr, *pr, pr->node(), topic, type);
+        }
+        check(soon([&] { return one.readers().size() == 1; }) and one.known_by_reader() == false,
+              "m1: the new reader's token comes; no list until its own status");
+        mode.store(0);
+        one.rebind(sr.get_zid().to_string());  // the binding ended with the old reader's token
+        check(one.ready(std::chrono::seconds(5)) and one.known_by_reader() == true,
+              "m1: ready() from the new reader's own status");
+        stop.store(true);
+        beat.join();
+        std::lock_guard lock(mutex);
+        reader.reset();
+    }
+
     // C1, C2 and m-a of the fourth review: a sender is bound to the reader of its first command and never moves to
     // another by itself; a reader takes the commands of one publisher at a time (busy), and the sender it refuses
     // busy stops sending; a second reader of a topic in one session is refused while the first takes commands.
@@ -1808,6 +1995,7 @@ int main()
     an_error_beside_an_open_query();
     commands_of_two_threads();
     refusals_in_a_status_without_a_clock();
+    command_publishers_and_ready();
     command_binding_and_hold();
     hold_refuses_a_publisher_whose_token_went();
 
