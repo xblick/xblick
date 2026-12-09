@@ -11,6 +11,24 @@ Each version below is a heading with its release notes: one summary sentence, th
 (and Known limit), one line on compatibility. `tools/release_notes.sh <version>` prints a version's notes for its
 GitHub release. The rule is in [Development](docs/project/development.md#release-notes).
 
+## 0.5.20
+
+Nodes can offer services, latched topics and ROS 2 actions of their own, and `xblick` calls them.
+
+### Added
+
+- `xblick.services`: a node's own services (`ServiceServer`, `ServiceClient`, reads and commands) and latched topics (`LatchedPublisher`, `LatchedSubscriber`).
+- `xblick.actions`: ROS 2's actions with goals, feedback, results and cancels (`ActionTypes.of`, `ActionServer`, `ActionClient`).
+- `xblick.msg.PythonMessage`, the base of a message type that only Python knows, with action_msgs' `GoalStatusArray` and `CancelGoal` and std_srvs' `Trigger`.
+- `xblick service call` and `xblick action send_goal`, as `ros2 service call` and `ros2 action send_goal`.
+- `std_msgs/msg/String` (`xblick.msg.String`), recorded with its ROS definition.
+
+### Changed
+
+- `xblick record` also records `<namespace>/episodes/events` by default.
+
+Compatible with 0.5.19: existing keys and messages are unchanged. Services and actions use new keys that older programs ignore.
+
 ## 0.5.19
 
 A message from the network with a forged sequence count is refused at once.
