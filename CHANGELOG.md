@@ -11,6 +11,22 @@ Each version below is a heading with its release notes: one summary sentence, th
 (and Known limit), one line on compatibility. `tools/release_notes.sh <version>` prints a version's notes for its
 GitHub release. The rule is in [Development](docs/project/development.md#release-notes).
 
+## 0.5.21
+
+A canceled action goal is reported as canceled, and command services refuse calls without a target.
+
+### Fixed
+
+- An action's cancel answered `ERROR_REJECTED` when `on_cancel` ended the goal at once, although the goal was canceled ([#59](https://github.com/xblick/xblick/issues/59)).
+
+### Changed
+
+- A command service refuses a query without a target (a plain Zenoh get, `xblick service call --read`) before its handler runs; `ServiceServer(..., accept_untargeted=True)` accepts it.
+- `xblick action send_goal` also cancels on Ctrl-C before the goal's accept has arrived, and a second Ctrl-C no longer stops the cancel.
+- The services guide says that one thread answers all services of a node.
+
+Compatible with 0.5.20 on the wire. A program that sent commands to a 0.5.20 service without a target gets a refusal.
+
 ## 0.5.20
 
 Nodes can offer services, latched topics and ROS 2 actions of their own, and `xblick` calls them.
