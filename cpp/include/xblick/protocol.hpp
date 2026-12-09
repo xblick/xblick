@@ -181,6 +181,7 @@ namespace xblick::protocol
     inline constexpr MessageType kWrenchStampedType{"geometry_msgs/msg/WrenchStamped"};
     inline constexpr MessageType kClockType{"rosgraph_msgs/msg/Clock"};
     inline constexpr MessageType kFloat64MultiArrayType{"std_msgs/msg/Float64MultiArray"};
+    inline constexpr MessageType kStringType{"std_msgs/msg/String"};  // a text, such as an episode's events
     inline constexpr MessageType kRobotStateType{"moveit_msgs/msg/RobotState"};  // a controller's command
     // a node's parameters (rcl_interfaces, as ROS 2's): the event and the services' requests and responses
     inline constexpr MessageType kParameterEventType{"rcl_interfaces/msg/ParameterEvent"};

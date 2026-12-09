@@ -530,3 +530,34 @@ def test_joint_and_robot_states_that_write_refuses_are_cdr_errors_when_read():
     one_joint_no_transform = _payload(Header(), 0, 0, 0, 0, Header(), 1, "tcp", 0, 0, 0, 0)[:-64] + b"\x00"
     with pytest.raises(CdrError, match="0 transforms, 0 twists, 0 wrenches for 1 joints"):
         msg.RobotState.deserialize(one_joint_no_transform)
+
+
+def test_string_matches_rosbags():
+    from xblick.msg import String
+
+    ours = String('{"event": "start", "episode": 3}')
+    theirs = STORE.serialize_cdr(T["std_msgs/msg/String"](data=ours.data), "std_msgs/msg/String")
+    assert bytes(ours.serialize()) == bytes(theirs)
+    assert String.deserialize(theirs) == ours
+
+
+def test_goal_status_array_matches_rosbags():
+    """action_msgs' GoalStatusArray (an action's status) with its UUID, GoalInfo and int8 status; a CancelGoal request
+    is one GoalInfo."""
+    from xblick.msg import CancelGoalRequest, GoalInfo, GoalStatus, GoalStatusArray, Time, UUID
+
+    infos = [GoalInfo(UUID(bytes(range(i, i + 16))), Time(100 + i, 7 * i)) for i in range(3)]
+    ours = GoalStatusArray([GoalStatus(info, status) for info, status in zip(infos, (1, 3, 6))])
+
+    def info(g):
+        return T["action_msgs/msg/GoalInfo"](
+            goal_id=T["unique_identifier_msgs/msg/UUID"](uuid=np.frombuffer(g.goal_id.uuid, dtype=np.uint8)),
+            stamp=T["builtin_interfaces/msg/Time"](sec=g.stamp.sec, nanosec=g.stamp.nanosec))
+
+    theirs = STORE.serialize_cdr(T["action_msgs/msg/GoalStatusArray"](status_list=[
+        T["action_msgs/msg/GoalStatus"](goal_info=info(s.goal_info), status=s.status) for s in ours.status_list]),
+        "action_msgs/msg/GoalStatusArray")
+    assert bytes(ours.serialize()) == bytes(theirs)
+    assert GoalStatusArray.deserialize(theirs) == ours
+    goal_info = STORE.serialize_cdr(info(infos[1]), "action_msgs/msg/GoalInfo")
+    assert bytes(CancelGoalRequest(infos[1]).serialize()) == bytes(goal_info)

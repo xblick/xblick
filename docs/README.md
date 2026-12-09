@@ -33,6 +33,7 @@ Instructions for one task each.
 - [Pairing streams and limiting the rate](guides/pairing-streams.md)
 - [Making a node fast](guides/making-a-node-fast.md)
 - [Sharing a GPU between nodes](guides/sharing-a-gpu.md)
+- [Services and actions](guides/services-and-actions.md) of a node, as in ROS 2
 - [Recording and playback](guides/recording.md)
 - [Videos as camera streams](guides/video.md)
 - [Live cameras](guides/cam.md): webcams, capture cards and IP cameras with `xblick cam`

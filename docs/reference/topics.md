@@ -87,6 +87,7 @@ stamped with the robot's time.
 | `/<robot>/joint_states` | `sensor_msgs/msg/JointState` | position (rad, m), velocity and effort (Nm, N) of every joint. A quantity that the source lacks is an empty sequence. |
 | `/tf` | `tf2_msgs/msg/TFMessage` | the chain `world` → `map` → `odom` → root, each link as its own transform, and every robot frame relative to the root |
 | `/<robot>/odom` | `nav_msgs/msg/Odometry` | the platform in `odom`, and its velocity in the root frame |
+| `/<robot>/episodes/events` | `std_msgs/msg/String` | an episode's events as JSON text, published by the program that runs the episodes, such as a teleoperation. `xblick record` records it by default. |
 | `/<robot>/wrench/<sensor>` | `geometry_msgs/msg/WrenchStamped` | a force-torque sensor in its frame |
 
 Each link of the localisation chain is a transform of its own, so a consumer can replace `world` → `map` with its

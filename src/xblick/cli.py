@@ -741,6 +741,156 @@ def _param(args) -> int:
     return 0
 
 
+def _call_arguments(q):
+    """The options of xblick service call and xblick action send_goal."""
+    q.add_argument("--node", default=None, metavar="NAMESPACE/NAME",
+                   help="the node that serves it (default: the longest key of a node with parameters that the key "
+                        "lies below)")
+    q.add_argument("--types", action="append", default=[], metavar="MODULE",
+                   help="a Python module to import for its message types (repeat); modules in the entry point group "
+                        "xblick.msgs are imported as well")
+    q.add_argument("--timeout", type=float, default=2.0, help="s for finding the node and for each call")
+    zsession.add_arguments(q)
+
+
+def _type_of(lookup, name: str, modules: list[str]):
+    """``lookup(name)`` after the given modules were imported; the entry point group's modules only when that fails."""
+    from . import msg
+
+    try:
+        for module in modules:
+            importlib.import_module(module)
+        try:
+            return lookup(name)
+        except KeyError:
+            msg.load_types()
+    except ImportError as error:
+        raise SystemExit(f"xblick: the module of the message types cannot be imported: {error}") from None
+    try:
+        return lookup(name)
+    except KeyError as error:
+        raise SystemExit(f"xblick: {error.args[0]}") from None
+
+
+def _node_of(z, key: str, given: str | None, timeout: float) -> str:
+    """The node of a service or action key: ``given``, else the longest key of a node with parameters
+    (parameters.find_nodes) that ``key`` lies below."""
+    from .parameters import find_nodes
+
+    if given:
+        node = topics.check_name(given.strip("/"))
+        if not key.startswith(node + "/"):
+            raise SystemExit(f"xblick: {key} does not lie below the node {node}")
+        return node
+    below = [n for n in find_nodes(z, timeout) if key.startswith(n + "/")]
+    if below:
+        return max(below, key=len)
+    raise SystemExit(f"xblick: no node with parameters that {key} lies below answered within {timeout:g} s: name it "
+                     "with --node (a command goes to a node whose parameters answer), or use --read for a service "
+                     "that changes nothing")
+
+
+def _values(text: str, kind: type):
+    from .msg import from_values
+    from .parameters import ParameterError, parse_flow
+
+    try:
+        values = parse_flow(text)
+        if not isinstance(values, dict):
+            raise ValueError(f"a mapping {{field: value, ...}} expected, not {text!r}")
+        return from_values(kind, values)
+    except (ParameterError, ValueError) as error:
+        raise SystemExit(f"xblick: {error}") from None
+
+
+def _yaml_lines(value, indent: int = 0) -> list[str]:
+    """Nested values (msg.to_values) as YAML block lines, as ros2's commands print a message."""
+    from .parameters import text
+
+    pad = "  " * indent
+
+    def nested(v) -> bool:
+        return (isinstance(v, dict) and bool(v)) or (isinstance(v, list) and any(isinstance(e, (dict, list))
+                                                                               for e in v))
+
+    def flow(v) -> str:
+        if isinstance(v, dict):
+            return "{" + ", ".join(f"{k}: {flow(e)}" for k, e in v.items()) + "}"
+        if isinstance(v, list):
+            return "[" + ", ".join(flow(e) for e in v) + "]"
+        return text(v)
+
+    if isinstance(value, dict) and value:
+        lines = []
+        for k, v in value.items():
+            if nested(v):
+                lines += [f"{pad}{k}:", *_yaml_lines(v, indent + 1)]
+            else:
+                lines.append(f"{pad}{k}: {flow(v)}")
+        return lines
+    if isinstance(value, list) and nested(value):
+        lines = []
+        for v in value:
+            inner = _yaml_lines(v, indent + 1)
+            lines += [f"{pad}- {inner[0].lstrip()}", *inner[1:]]
+        return lines
+    return [pad + flow(value)]
+
+
+def _service(args) -> int:
+    from . import msg
+    from .services import ServiceClient
+
+    key = topics.check_name(args.service.strip("/"))
+    request_type, response_type = _type_of(msg.service_types, args.type, args.types)
+    request = _values(args.values, request_type)
+    with zsession.open_from_args(args, prog=f"xblick {args.command}") as z:
+        print("request:\n" + "\n".join(_yaml_lines(msg.to_values(request), 1)), flush=True)
+        if args.read:
+            node, name = key.rpartition("/")[::2]
+            response = ServiceClient(z, node, args.timeout).read(name, request, response_type)
+        else:
+            node = _node_of(z, key, args.node, args.timeout)
+            response = ServiceClient(z, node, args.timeout).command(key[len(node) + 1:], request, response_type)
+        print("response:\n" + "\n".join(_yaml_lines(msg.to_values(response), 1)))
+    return 0
+
+
+def _action(args) -> int:
+    from . import actions, msg
+
+    key = topics.check_name(args.action.strip("/"))
+    types = _type_of(actions.action_types, args.type, args.types)
+    goal = _values(args.values, types.goal)
+    with zsession.open_from_args(args, prog=f"xblick {args.command}") as z:
+        node = _node_of(z, key, args.node, args.timeout)
+        client = actions.ActionClient(z, node, key[len(node) + 1:], types, args.timeout)
+        goal_id = msg.UUID.new()
+        if args.feedback:
+            client.on_feedback(lambda m: m.goal_id == goal_id and print(
+                "Feedback:\n" + "\n".join(_yaml_lines(msg.to_values(m.feedback), 1)), flush=True))
+        print("Sending goal:\n" + "\n".join(_yaml_lines(msg.to_values(goal), 1)), flush=True)
+        client.send_goal(goal, goal_id=goal_id)
+        print(f"Goal accepted with ID: {goal_id.hex}", flush=True)
+        try:
+            status, result = client.result(goal_id)
+        except KeyboardInterrupt:
+            response = client.cancel(goal_id)
+            print(f"Canceling goal: {msg.CancelGoalResponse.NAMES.get(response.return_code, response.return_code)}",
+                  flush=True)
+            try:
+                status, result = client.result(goal_id, timeout=args.timeout)
+            except TimeoutError:
+                print(f"xblick action: the goal has not ended within {args.timeout:g} s of the cancel",
+                      file=sys.stderr)
+                return 1
+        finally:
+            client.close()
+        print("Result:\n" + "\n".join(_yaml_lines(msg.to_values(result), 1)))
+        print(f"Goal finished with status: {msg.GoalStatus.NAMES.get(status, status)}")
+    return 0 if status == msg.GoalStatus.STATUS_SUCCEEDED else 1
+
+
 RELAY = "xblick-relay"      # the relay program (github.com/xblick/xblick-relay)
 
 
@@ -946,6 +1096,29 @@ def build_parser(prog: str = "xblick") -> argparse.ArgumentParser:
     zsession.add_arguments(p)
     p.set_defaults(run=_param)
 
+    p = commands.add_parser("service", help="call a node's service (xblick.services), as ros2 service call")
+    told = p.add_subparsers(dest="command_", required=True, metavar="command")
+    q = told.add_parser("call", help="call a service once and print its response")
+    q.add_argument("service", help="the service's key <node>/<name>, e.g. robot/policy/complete")
+    q.add_argument("type", help="its type <package>/srv/<Name>, e.g. std_srvs/srv/Trigger")
+    q.add_argument("values", nargs="?", default="{}",
+                   help="the request as a YAML flow mapping, e.g. \"{reason: done}\" (default: {}, all defaults)")
+    q.add_argument("--read", action="store_true",
+                   help="the service changes nothing: asked again until it answers, also on a node without "
+                        "parameters (default: a command, sent once to the node whose parameters answer)")
+    _call_arguments(q)
+    q.set_defaults(run=_service)
+
+    p = commands.add_parser("action", help="send a goal to a node's action (xblick.actions), as ros2 action send_goal")
+    told = p.add_subparsers(dest="command_", required=True, metavar="command")
+    q = told.add_parser("send_goal", help="send a goal, wait for its result and print it (Ctrl-C cancels the goal)")
+    q.add_argument("action", help="the action's key <node>/<action>, e.g. robot/policy/execute")
+    q.add_argument("type", help="its type <package>/action/<Action>")
+    q.add_argument("values", nargs="?", default="{}", help="the goal as a YAML flow mapping (default: {})")
+    q.add_argument("-f", "--feedback", action="store_true", help="print the goal's feedback")
+    _call_arguments(q)
+    q.set_defaults(run=_action)
+
     p = commands.add_parser("mps", help="run NVIDIA's MPS control daemon for the nodes on this PC's GPU (mps.py)",
                             description=mps.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--pipe-dir", required=True,
@@ -1139,7 +1312,7 @@ def main(argv=None) -> int:
         print(f"{prog} {args.command}: {error}", file=sys.stderr)
         return 1
     except RuntimeError as error:
-        if args.command not in ("param", "recorder"):  # a node's refusal or "not sent" there; elsewhere a fault
+        if args.command not in ("param", "recorder", "service", "action"):  # a node's refusal or "not sent" there; elsewhere a fault
             raise
         print(f"{prog} {args.command}: {error}", file=sys.stderr)
         return 1
@@ -1151,7 +1324,7 @@ GIVEN: list[str] = []  # main()'s arguments, the command first
 # (KeyboardInterrupt: a traceback, and Python ends by SIGINT, 130 in a shell), SIGTERM ends them by SIGTERM (143,
 # without a traceback) after their cleanup; while they start, either ends them by that signal (143 or 130). Every
 # other command except relay serves until it is stopped, and that is its normal end: exit code 0, also while it starts.
-ONE_SHOT = frozenset({"list", "hz", "snapshot", "param", "recorder", "clean"})
+ONE_SHOT = frozenset({"list", "hz", "snapshot", "param", "recorder", "clean", "service", "action"})
 
 
 def _ended_while_starting(command: str, signum: int) -> int:

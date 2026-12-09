@@ -133,7 +133,7 @@ PACES = ("wall", "step", "clock")
 # a simulation's world, e.g. sim, has tf, clock and events; a robot's controllers report below {ns}/controller)
 # ROS's global tf, tf_static and diagnostics (spec 9.3) besides them
 PATTERNS = ("{ns}/joint_states", "{ns}/odom", "{ns}/wrench/*", "{ns}/commanded/*", "{ns}/controller/**",
-            "{ns}/clock", "{ns}/events", "{ns}/*/imu", "{ns}/*/bodies", "{ns}/*/*/bodies", "{ns}/*/*/odom",
+            "{ns}/clock", "{ns}/events", "{ns}/episodes/events", "{ns}/*/imu", "{ns}/*/bodies", "{ns}/*/*/bodies", "{ns}/*/*/odom",
             "tf", "tf_static", "diagnostics")
 CDR = "application/cdr;"
 JSON = "application/json"

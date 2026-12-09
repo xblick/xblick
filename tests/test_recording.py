@@ -78,7 +78,7 @@ class Scene:
 def record(recorder, scene, frames=5):
     recorder.record()
     # the streams found and subscribed (the pattern subscribers are there at once)
-    wait_until(lambda: recorder.status()["topics"] >= 12 + 5, timeout=10.0)
+    wait_until(lambda: recorder.status()["topics"] >= len(recording.PATTERNS) + 3, timeout=10.0)
     wait_until(lambda: scene.color.subscribed and scene.depth.subscribed)
     time.sleep(0.3)
     for k in range(frames):
@@ -290,7 +290,7 @@ def test_control_over_zenoh(sessions, tmp_path):  # noqa: F811
     for _ in range(2):
         status = recording.send_command(a, "ctl", "record")
         assert status["state"] == "recording" and status["file"].endswith(".mcap")
-        wait_until(lambda: recorder.status()["topics"] >= 12 + 5, timeout=10.0)
+        wait_until(lambda: recorder.status()["topics"] >= len(recording.PATTERNS) + 3, timeout=10.0)
         time.sleep(0.3)
         scene.publish(0)
         time.sleep(0.5)
@@ -1375,3 +1375,17 @@ def test_a_0_5_echo_takes_its_name_of_0_6():
     assert recording.key_of(bag) == "r/command/joints"
     assert recording.is_command_channel("r/command/joints", JointState.TYPE)
     assert recording.v05_echo_name("rec05/robot/command/tf", TFMessage.TYPE) == "rec05/robot/commanded/tf"
+
+
+def test_episode_events_are_recorded_as_string(tmp_path):
+    """``<robot>/episodes/events`` is a default pattern, and std_msgs/msg/String gets its ros2msg schema."""
+    from xblick.msg import String
+
+    assert "robot/episodes/events" in [p.format(ns="robot") for p in recording.PATTERNS]
+    file = recording._File(tmp_path / "events.mcap", "zstd")
+    file.write("robot/episodes/events", String.ENCODING, bytes(String('{"event": "start"}').serialize()), 1, 1, None)
+    file.finish()
+    summary, messages = read(tmp_path / "events.mcap")
+    (schema,) = summary.schemas.values()
+    assert schema.name == "std_msgs/msg/String" and schema.encoding == "ros2msg" and schema.data == b"string data\n"
+    assert String.deserialize(messages[0][1].data).data == '{"event": "start"}'

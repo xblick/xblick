@@ -164,6 +164,7 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 
 ### Known limit
 
+- Services, latched topics and actions (`xblick.services`, `xblick.actions`, 0.5.20) stay on keys of ours with 0.5's wire format; ROS 2's tools do not see them ([issue #58](https://github.com/xblick/xblick/issues/58)).
 - ROS 2 Jazzy is no target: a Jazzy reader gets no images, compressed images or clouds from our publishers or from Lyrical publishers. Other types work.
 - With `--ros-params-writable` a ROS client's set is unchecked and uncounted: no node check, no deadline, and every node of the name executes it.
 - A command of a stock ROS node or of `ros2 topic pub` is refused; an option is [issue #52](https://github.com/xblick/xblick/issues/52).
@@ -171,6 +172,23 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - A ROS publisher with the CUDA buffer backend decides once per subscriber: one that starts after our GPU subscriber and is on another GPU with the same CUDA ordinal sends buffers that the subscriber drops (one line says so).
 
 Not compatible with 0.5: all programs of a setup change together, also the relay and the bridge to a robot's software; `xblick play` plays recordings of 0.5.
+## 0.5.20
+
+Nodes can offer services, latched topics and ROS 2 actions of their own, and `xblick` calls them.
+
+### Added
+
+- `xblick.services`: a node's own services (`ServiceServer`, `ServiceClient`, reads and commands) and latched topics (`LatchedPublisher`, `LatchedSubscriber`).
+- `xblick.actions`: ROS 2's actions with goals, feedback, results and cancels (`ActionTypes.of`, `ActionServer`, `ActionClient`).
+- `xblick.msg.PythonMessage`, the base of a message type that only Python knows, with action_msgs' `GoalStatusArray` and `CancelGoal` and std_srvs' `Trigger`.
+- `xblick service call` and `xblick action send_goal`, as `ros2 service call` and `ros2 action send_goal`.
+- `std_msgs/msg/String` (`xblick.msg.String`), recorded with its ROS definition.
+
+### Changed
+
+- `xblick record` also records `<namespace>/episodes/events` by default.
+
+Compatible with 0.5.19: existing keys and messages are unchanged. Services and actions use new keys that older programs ignore.
 
 ## 0.5.19
 

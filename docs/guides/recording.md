@@ -36,6 +36,7 @@ The recorder finds streams in the same way as `xblick rerun`, and it looks again
 | Global topics | `/tf`, `/tf_static` and `/diagnostics` |
 | Per camera | `imu`, bodies, and the `odom` of a node |
 | A simulation | its `clock` and the events on its own key |
+| Episodes | `episodes/events` below each namespace |
 
 The recorder leaves out streams without a compressed form, such as float disparity and feature maps.
 
