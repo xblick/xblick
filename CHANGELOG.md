@@ -172,6 +172,22 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - A ROS publisher with the CUDA buffer backend decides once per subscriber: one that starts after our GPU subscriber and is on another GPU with the same CUDA ordinal sends buffers that the subscriber drops (one line says so).
 
 Not compatible with 0.5: all programs of a setup change together, also the relay and the bridge to a robot's software; `xblick play` plays recordings of 0.5.
+## 0.5.21
+
+A canceled action goal is reported as canceled, and command services refuse calls without a target.
+
+### Fixed
+
+- An action's cancel answered `ERROR_REJECTED` when `on_cancel` ended the goal at once, although the goal was canceled ([#59](https://github.com/xblick/xblick/issues/59)).
+
+### Changed
+
+- A command service refuses a query without a target (a plain Zenoh get, `xblick service call --read`) before its handler runs; `ServiceServer(..., accept_untargeted=True)` accepts it.
+- `xblick action send_goal` also cancels on Ctrl-C before the goal's accept has arrived, and a second Ctrl-C no longer stops the cancel.
+- The services guide says that one thread answers all services of a node.
+
+Compatible with 0.5.20 on the wire. A program that sent commands to a 0.5.20 service without a target gets a refusal.
+
 ## 0.5.20
 
 Nodes can offer services, latched topics and ROS 2 actions of their own, and `xblick` calls them.

@@ -62,6 +62,14 @@ The service's key is `<node>/<name>`, here `robot/policy/complete`. The server a
 exception in a handler becomes an error reply with its text. A handler that needs time answers later: register it
 with `add_deferred`, keep the `Call` and call `call.reply(response)` from any thread.
 
+One thread answers all services of a node, one query after the other. A slow handler therefore delays every other
+service of the node, a stop command too. Return at once and run long work in a thread of your own.
+
+A command service refuses a query that carries no target, that is, no `xblick_command` object naming the node.
+That covers a plain Zenoh `get` and a read. Without a target, neither the node nor the deadline is checked. A read
+is also sent again while nothing answers, so a slow handler would run twice. `ServiceServer(...,
+accept_untargeted=True)` accepts such queries.
+
 ## Call a service
 
 ```python
@@ -82,6 +90,8 @@ From the command line, `xblick service call` sends a command or, with `--read`, 
 xblick service call robot/policy/complete my_msgs/srv/Complete "{reason: done}" --types my_package.msgs
 xblick service call robot/policy/ping std_srvs/srv/Trigger --read
 ```
+
+`--read` on a command service fails with the server's refusal.
 
 The command imports the module that defines the type. Name it with `--types`, or let your package name it once in its
 `pyproject.toml`:
@@ -151,7 +161,7 @@ client.cancel(goal_id)                                 # or client.cancel() for 
 ```
 
 From the command line, `xblick action send_goal` sends the goal, prints the feedback with `-f` and waits for the
-result. Ctrl-C cancels the goal.
+result. Ctrl-C cancels the goal, also before its accept has arrived. A second Ctrl-C does not stop the cancel; the command ends within a few `--timeout` periods.
 
 ```bash
 xblick action send_goal robot/picker/pick my_msgs/action/Pick "{object: cup}" -f --types my_package.msgs

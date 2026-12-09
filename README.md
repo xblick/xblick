@@ -146,7 +146,7 @@ Coding agents read [AGENTS.md](https://github.com/xblick/xblick/blob/main/AGENTS
 
 ## Status
 
-Version 0.5.20. Durchblick is in active development, and a new minor version can change the protocol. All
+Version 0.5.21. Durchblick is in active development, and a new minor version can change the protocol. All
 programs of one setup speak the same protocol.
 The [changelog](https://github.com/xblick/xblick/blob/main/CHANGELOG.md) states which versions do. Programs of
 0.6 do not work with programs of 0.5 or older
