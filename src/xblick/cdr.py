@@ -38,6 +38,18 @@ class Writer:
     def u8(self, value: int):
         self.buffer.append(value & 0xFF)
 
+    def i8(self, value: int):
+        if not -128 <= value <= 127:
+            raise CdrError(f"an int8 is between -128 and 127, not {value}")
+        self.buffer.append(value & 0xFF)
+
+    def octets(self, data, length: int):
+        """A fixed array of ``length`` bytes (uint8[N]: no count on the wire)."""
+        view = memoryview(data).cast("B")
+        if view.nbytes != length:
+            raise CdrError(f"a uint8[{length}] has {length} bytes, not {view.nbytes}")
+        self.buffer.extend(view)
+
     def bool(self, value: bool):
         self.buffer.append(1 if value else 0)
 
@@ -134,6 +146,14 @@ class Reader:
 
     def u8(self) -> int:
         return self._take(1)[0]
+
+    def i8(self) -> int:
+        v = self._take(1)[0]
+        return v - 256 if v > 127 else v
+
+    def octets(self, length: int) -> bytes:
+        """A fixed array of ``length`` bytes (uint8[N]), copied."""
+        return bytes(self._take(length))
 
     def bool(self) -> bool:
         return self._take(1)[0] != 0

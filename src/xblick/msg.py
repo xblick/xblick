@@ -15,10 +15,21 @@ pattern.
 Durchblick's own types (package xblick_msgs, written as ROS messages would be, so that a .msg file can be made
 from them): ShmImage and CudaImage, the descriptors of a frame in a ring, carry the fields of sensor_msgs/Image
 except ``data``, then where the pixels are; ShmPointCloud2 and CudaPointCloud2 do the same for a point cloud.
+
+Types that only Python knows (``PythonMessage``, not in the C++ core's protocol table): the parts of ROS 2's actions
+(unique_identifier_msgs/UUID, action_msgs' GoalInfo, GoalStatus, GoalStatusArray and CancelGoal) and
+std_srvs/Trigger, which services.py and actions.py use, and a program's own types. ``to_values`` and
+``from_values`` turn a message into nested dicts and back (the ``xblick service`` and ``xblick action`` commands).
 """
 
 from __future__ import annotations
 
+import dataclasses
+import importlib
+import importlib.metadata
+import re
+import typing
+import uuid as _uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -93,18 +104,29 @@ class Header:
         return cls(stamp=Time.read(r), frame_id=r.string())
 
 
+_TYPES: dict[str, type] = {}  # every message type by its name (Message.__init_subclass__): message_type, service_types
+
+
 class Message:
     """A message type. ``TYPE`` is its name; ``SCHEMA`` and ``ENCODING`` (``application/cdr;<schema>``) come from the
-    C++ core's protocol table, where Durchblick's own types carry their version (``name@version``)."""
+    C++ core's protocol table, where Durchblick's own types carry their version (``name@version``). A type that only
+    Python knows derives from ``PythonMessage``. ``message_type`` finds every type that names its own ``TYPE``."""
 
     TYPE: str = ""
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         if cls.TYPE:
-            if cls.TYPE not in _protocol.TYPES:
-                raise TypeError(f"{cls.TYPE} is not in the protocol table (cpp/include/xblick/protocol.hpp)")
-            cls.SCHEMA, cls.ENCODING = _protocol.TYPES[cls.TYPE]
+            cls.SCHEMA, cls.ENCODING = cls._schema_and_encoding()
+            if "TYPE" in cls.__dict__:
+                _register(cls)
+
+    @classmethod
+    def _schema_and_encoding(cls) -> tuple[str, str]:
+        if cls.TYPE not in _protocol.TYPES:
+            raise TypeError(f"{cls.TYPE} is not in the protocol table (cpp/include/xblick/protocol.hpp); a type that "
+                            "only Python knows derives from xblick.msg.PythonMessage")
+        return _protocol.TYPES[cls.TYPE]
 
     def write(self, w: Writer):
         raise NotImplementedError
@@ -124,6 +146,71 @@ class Message:
         message = cls.read(r)
         r.expect_end()
         return message
+
+
+class PythonMessage(Message):
+    """A message type that only Python knows: a ROS type that Durchblick's C++ core does not carry (action_msgs,
+    std_srvs), or a program's own type, such as a service's request and response. Write it as a ROS message, field
+    for field, with ``write`` and ``read`` (cdr.py), as a dataclass. Its ``SCHEMA`` is its ``TYPE``, its ``ENCODING``
+    ``application/cdr;<TYPE>``. A name of the protocol table is refused: such a type derives from ``Message``."""
+
+    @classmethod
+    def _schema_and_encoding(cls) -> tuple[str, str]:
+        if cls.TYPE in _protocol.TYPES:
+            raise TypeError(f"{cls.TYPE} is in the protocol table: its class derives from xblick.msg.Message")
+        if not _TYPE_NAME.fullmatch(cls.TYPE):
+            raise TypeError(f"{cls.TYPE!r}: a message type's name is <package>/<msg|srv|action>/<Name>")
+        return cls.TYPE, f"application/cdr;{cls.TYPE}"
+
+
+_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*/(msg|srv|action)/[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _register(cls: type):
+    """``cls`` known by its name. A second class of one name is refused, unless it is the same class made again (its
+    module loaded again) or a subclass of the first, which then stands for the name."""
+    known = _TYPES.get(cls.TYPE)
+    if (known is not None and not issubclass(cls, known)
+            and (known.__module__, known.__qualname__) != (cls.__module__, cls.__qualname__)):
+        raise TypeError(f"{cls.TYPE}: defined twice, in {known.__module__}.{known.__qualname__} and "
+                        f"{cls.__module__}.{cls.__qualname__}")
+    _TYPES[cls.TYPE] = cls
+
+
+TYPES_ENTRY_POINTS = "xblick.msgs"  # the entry point group of the modules that define message types (load_types)
+
+
+def load_types(modules=()) -> None:
+    """Imports the modules that define message types: the given ones, then each module that an installed
+    distribution names in the entry point group ``xblick.msgs`` (``[project.entry-points."xblick.msgs"]``,
+    ``<any name> = "<module>"``). The ``xblick`` command calls it before it looks up a type."""
+    for module in modules:
+        importlib.import_module(module)
+    for entry in importlib.metadata.entry_points(group=TYPES_ENTRY_POINTS):
+        importlib.import_module(entry.value.partition(":")[0])
+
+
+def message_type(name: str) -> type:
+    """The message type of this name (``<package>/msg/<Name>``, a service's ``<package>/srv/<Name>_Request`` or
+    ``_Response``). KeyError when no module loaded so far defines it."""
+    try:
+        return _TYPES[name]
+    except KeyError:
+        raise KeyError(f"{name}: no loaded module defines this message type (load its module: the option --types "
+                       f"<module>, or the entry point group {TYPES_ENTRY_POINTS} of its distribution)") from None
+
+
+def service_types(name: str) -> tuple[type, type]:
+    """The request and the response type of a service type ``<package>/srv/<Name>``. KeyError for an unknown one."""
+    return message_type(f"{name}_Request"), message_type(f"{name}_Response")
+
+
+def response_type_of(request_type: type) -> type:
+    """The response type that belongs to a request type (``..._Request`` -> ``..._Response``). KeyError otherwise."""
+    name = request_type.TYPE
+    if not name.endswith("_Request"):
+        raise KeyError(f"{name or request_type.__name__}: no service request type (<package>/srv/<Name>_Request)")
+    return message_type(name[:-len("_Request")] + "_Response")
 
 
 @dataclass
@@ -1361,10 +1448,26 @@ class Clock(Message):
         return cls(Time.read(r))
 
 
+@dataclass
+class String(Message):
+    """std_msgs/msg/String: a text, such as an episode's events (``<robot>/episodes/events``)."""
+
+    TYPE = "std_msgs/msg/String"
+
+    data: str = ""
+
+    def write(self, w: Writer):
+        w.string(self.data)
+
+    @classmethod
+    def read(cls, r: Reader) -> "String":
+        return cls(r.string())
+
+
 MESSAGE_TYPES = {cls.TYPE: cls for cls in (Image, CompressedImage, CameraInfo, Imu, TFMessage, DiagnosticArray,
                                            PointCloud2, ShmImage, CudaImage, ShmPointCloud2, CudaPointCloud2,
                                            Detection2DArray, Detection3DArray, JointState, Odometry, WrenchStamped,
-                                           Clock)}
+                                           Clock, String)}
 
 
 # ------------------------------------------------------------------------------------- parameters (rcl_interfaces)
@@ -2061,3 +2164,257 @@ class GetConfigFileRequest(Message):
 class GetConfigFileResponse(ConfigResponse):
     TYPE = "xblick_msgs/srv/GetConfigFile_Response"
 
+
+
+# ------------------------------------------------------------------- ROS 2 actions and std_srvs (only in Python)
+# The parts of ROS 2's actions (unique_identifier_msgs, action_msgs) and std_srvs/Trigger, for actions.py and
+# services.py. An action's own five types (``<Action>_SendGoal_Request`` and the others) are made by
+# actions.ActionTypes.of.
+
+_MIN_GOAL_INFO = 16 + 8  # uuid, stamp
+_MIN_GOAL_STATUS = _MIN_GOAL_INFO + 1  # goal_info, status
+
+
+@dataclass
+class UUID:
+    """unique_identifier_msgs/msg/UUID: ``uint8[16] uuid``, a fixed array (no count on the wire). All zeros: no
+    goal, or every goal in a CancelGoal request."""
+
+    uuid: bytes = b"\x00" * 16
+
+    def __post_init__(self):
+        self.uuid = bytes(self.uuid)
+        if len(self.uuid) != 16:
+            raise ValueError(f"a UUID has 16 bytes, not {len(self.uuid)}")
+
+    @classmethod
+    def new(cls) -> "UUID":
+        """A random one (version 4), as ROS's action clients make a goal id."""
+        return cls(_uuid.uuid4().bytes)
+
+    @property
+    def hex(self) -> str:
+        return self.uuid.hex()
+
+    @property
+    def zero(self) -> bool:
+        return self.uuid == b"\x00" * 16
+
+    def write(self, w: Writer):
+        w.octets(self.uuid, 16)
+
+    @classmethod
+    def read(cls, r: Reader) -> "UUID":
+        return cls(r.octets(16))
+
+
+@dataclass
+class GoalInfo:
+    """action_msgs/msg/GoalInfo: a goal's id and when the server accepted it."""
+
+    goal_id: UUID = field(default_factory=UUID)
+    stamp: Time = field(default_factory=Time)
+
+    def write(self, w: Writer):
+        self.goal_id.write(w)
+        self.stamp.write(w)
+
+    @classmethod
+    def read(cls, r: Reader) -> "GoalInfo":
+        return cls(UUID.read(r), Time.read(r))
+
+
+@dataclass
+class GoalStatus:
+    """action_msgs/msg/GoalStatus: a goal and its state (``int8 status``)."""
+
+    STATUS_UNKNOWN = 0
+    STATUS_ACCEPTED = 1
+    STATUS_EXECUTING = 2
+    STATUS_CANCELING = 3
+    STATUS_SUCCEEDED = 4
+    STATUS_CANCELED = 5
+    STATUS_ABORTED = 6
+    NAMES = {0: "UNKNOWN", 1: "ACCEPTED", 2: "EXECUTING", 3: "CANCELING", 4: "SUCCEEDED", 5: "CANCELED",
+             6: "ABORTED"}
+    TERMINAL = (4, 5, 6)  # the states a goal ends in
+
+    goal_info: GoalInfo = field(default_factory=GoalInfo)
+    status: int = 0
+
+    def write(self, w: Writer):
+        self.goal_info.write(w)
+        w.i8(self.status)
+
+    @classmethod
+    def read(cls, r: Reader) -> "GoalStatus":
+        return cls(GoalInfo.read(r), r.i8())
+
+
+@dataclass
+class GoalStatusArray(PythonMessage):
+    """action_msgs/msg/GoalStatusArray: an action's ``_action/status`` topic, the goals the server knows."""
+
+    TYPE = "action_msgs/msg/GoalStatusArray"
+
+    status_list: list[GoalStatus] = field(default_factory=list)
+
+    def write(self, w: Writer):
+        _write_list(w, self.status_list)
+
+    @classmethod
+    def read(cls, r: Reader) -> "GoalStatusArray":
+        return cls(_read_list(r, GoalStatus, _MIN_GOAL_STATUS))
+
+
+@dataclass
+class CancelGoalRequest(PythonMessage):
+    """action_msgs/srv/CancelGoal_Request, ROS 2's rules: a goal id of zeros cancels every goal, a stamp every goal
+    accepted at or before it, both together the goal and those before the stamp; both zero cancel every goal."""
+
+    TYPE = "action_msgs/srv/CancelGoal_Request"
+
+    goal_info: GoalInfo = field(default_factory=GoalInfo)
+
+    def write(self, w: Writer):
+        self.goal_info.write(w)
+
+    @classmethod
+    def read(cls, r: Reader) -> "CancelGoalRequest":
+        return cls(GoalInfo.read(r))
+
+
+@dataclass
+class CancelGoalResponse(PythonMessage):
+    """action_msgs/srv/CancelGoal_Response: ``int8 return_code`` and the goals that are now being canceled."""
+
+    TYPE = "action_msgs/srv/CancelGoal_Response"
+    ERROR_NONE = 0
+    ERROR_REJECTED = 1
+    ERROR_UNKNOWN_GOAL_ID = 2
+    ERROR_GOAL_TERMINATED = 3
+    NAMES = {0: "ERROR_NONE", 1: "ERROR_REJECTED", 2: "ERROR_UNKNOWN_GOAL_ID", 3: "ERROR_GOAL_TERMINATED"}
+
+    return_code: int = 0
+    goals_canceling: list[GoalInfo] = field(default_factory=list)
+
+    def write(self, w: Writer):
+        w.i8(self.return_code)
+        _write_list(w, self.goals_canceling)
+
+    @classmethod
+    def read(cls, r: Reader) -> "CancelGoalResponse":
+        return cls(r.i8(), _read_list(r, GoalInfo, _MIN_GOAL_INFO))
+
+
+@dataclass
+class TriggerRequest(PythonMessage):
+    """std_srvs/srv/Trigger_Request: no fields (on the wire ROS's one placeholder byte)."""
+
+    TYPE = "std_srvs/srv/Trigger_Request"
+
+    def write(self, w: Writer):
+        w.u8(0)
+
+    @classmethod
+    def read(cls, r: Reader) -> "TriggerRequest":
+        r.u8()
+        return cls()
+
+
+@dataclass
+class TriggerResponse(PythonMessage):
+    """std_srvs/srv/Trigger_Response"""
+
+    TYPE = "std_srvs/srv/Trigger_Response"
+
+    success: bool = False
+    message: str = ""
+
+    def write(self, w: Writer):
+        w.bool(self.success)
+        w.string(self.message)
+
+    @classmethod
+    def read(cls, r: Reader) -> "TriggerResponse":
+        return cls(r.bool(), r.string())
+
+
+# ------------------------------------------------------------------------------------- messages as nested values
+
+MAX_SHOWN_BYTES = 64  # to_values: a longer byte field as "<n bytes>"
+
+
+def to_values(message):
+    """A message as nested dicts and lists of plain values, for printing (``xblick service call``): a dataclass as a
+    dict of its fields, a byte field as its hex digits (a longer one than MAX_SHOWN_BYTES as ``<n bytes>``), an array
+    as a list."""
+    if dataclasses.is_dataclass(message) and not isinstance(message, type):
+        return {f.name: to_values(getattr(message, f.name)) for f in dataclasses.fields(message)}
+    if isinstance(message, (bytes, bytearray, memoryview)):
+        data = bytes(message)
+        return data.hex() if len(data) <= MAX_SHOWN_BYTES else f"<{len(data)} bytes>"
+    if isinstance(message, np.ndarray):
+        return message.tolist()
+    if isinstance(message, (list, tuple)):
+        return [to_values(v) for v in message]
+    return message
+
+
+def from_values(message_type: type, values: dict | None):
+    """A message of ``message_type`` (a dataclass) from nested values (``to_values``' form; ``xblick service call``):
+    the fields not given keep their defaults. A byte field takes hex digits or a list of integers. ValueError naming
+    the field for an unknown field or a value of the wrong kind."""
+    return _from_values(message_type, {} if values is None else values, message_type.__name__)
+
+
+def _from_values(kind, value, where: str):
+    if dataclasses.is_dataclass(kind):
+        if isinstance(value, kind):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError(f"{where}: a mapping of the fields of {kind.__name__} expected, not {value!r}")
+        hints = typing.get_type_hints(kind)
+        names = [f.name for f in dataclasses.fields(kind) if f.init]
+        unknown = sorted(set(value) - set(names))
+        if unknown:
+            raise ValueError(f"{where}: {kind.__name__} has no field {', '.join(unknown)} (its fields: "
+                             f"{', '.join(names) or 'none'})")
+        return kind(**{n: _from_values(hints[n], v, f"{where}.{n}") for n, v in value.items()})
+    origin, args = typing.get_origin(kind), typing.get_args(kind)
+    if origin is list:
+        if not isinstance(value, list):
+            raise ValueError(f"{where}: a list expected, not {value!r}")
+        if not args:
+            raise ValueError(f"{where}: the field's element type is not known (annotate it as list[<type>])")
+        return [_from_values(args[0], v, f"{where}[{i}]") for i, v in enumerate(value)]
+    if kind is bool:
+        if not isinstance(value, bool):
+            raise ValueError(f"{where}: true or false expected, not {value!r}")
+        return value
+    if kind is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{where}: an integer expected, not {value!r}")
+        return value
+    if kind is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{where}: a number expected, not {value!r}")
+        return float(value)
+    if kind is str:
+        if not isinstance(value, str):
+            raise ValueError(f"{where}: a string expected, not {value!r} (quote it)")
+        return value
+    if kind is bytes or kind is object:  # object: a buffer field (Image.data and the like), given as bytes
+        if isinstance(value, str):
+            try:
+                return bytes.fromhex(value)
+            except ValueError:
+                raise ValueError(f"{where}: hex digits expected, not {value!r}") from None
+        if isinstance(value, list) and all(isinstance(v, int) and 0 <= v <= 255 for v in value):
+            return bytes(value)
+        raise ValueError(f"{where}: hex digits or a list of bytes expected, not {value!r}")
+    if kind is np.ndarray:
+        if not isinstance(value, list):
+            raise ValueError(f"{where}: a list of numbers expected, not {value!r}")
+        return np.asarray(value, dtype=np.float64)
+    raise ValueError(f"{where}: a field of type {kind} cannot be given as a value")

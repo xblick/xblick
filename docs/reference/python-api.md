@@ -340,6 +340,9 @@ The controller side, for a simulation that takes the controller's place, is `Com
 | `xblick.weights` | a node's weight download at its start, into its cache directory | [Writing nodes](../guides/writing-nodes.md#rules-every-node-keeps), [Where files are](files.md) |
 | `xblick.paths` | `cache_dir`, `data_dir`, `config_dir` of a node; `expand_path` for paths on a node's command line | [Where files are](files.md) |
 | `xblick.view` | `xblick view`: streams as MJPEG over HTTP (`View`, `to_jpeg`) | [Streams in a browser or VLC](../guides/view.md) |
+| `xblick.services` | a node's own services (`ServiceServer`, `ServiceClient`) and latched topics (`LatchedPublisher`, `LatchedSubscriber`) | [Services and actions](../guides/services-and-actions.md) |
+| `xblick.actions` | ROS 2's actions: `ActionTypes.of`, `ActionServer`, `ActionClient` | [Services and actions](../guides/services-and-actions.md) |
+| `xblick.msg` | the message types; `PythonMessage` for a type of your own, `to_values` and `from_values` | [Services and actions](../guides/services-and-actions.md#message-types) |
 | `xblick.parameters` | parameters of a node; `declare_options` makes a node's command-line options its parameters | [Parameters](parameters.md) |
 | `xblick.poses` | `TransformBuffer.lookup`: a transform between a camera's frames at the stamp of an image, from its `tf_static` and `tf` (`TransformError` if there is none); a robot's poses; a fixed camera's transforms (`pose_from`, `fixed_camera_transforms`); rotations and quaternions | [Writing nodes](../guides/writing-nodes.md), [Live cameras](../guides/cam.md#a-fixed-pose-in-the-room) |
 | `xblick.rectify` | `rectify_map(info)`: the rectification map of a CameraInfo, as `cv2.initUndistortRectifyMap` gives it; `rectified_info(info)`: the CameraInfo of the rectified image | [C++](cpp-api.md#rectify-an-image) |

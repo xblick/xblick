@@ -110,7 +110,7 @@ PACES = ("wall", "step", "clock")
 # keys of the topics that are not streams, below a namespace (the robot's, e.g. robot; its cameras' are <ns>/<camera>;
 # a simulation's world, e.g. sim, has tf, clock and events; a robot's controllers report below {ns}/controller)
 PATTERNS = ("{ns}/joint_states", "{ns}/tf", "{ns}/odom", "{ns}/wrench/*", "{ns}/command/*", "{ns}/controller/**",
-            "{ns}/clock", "{ns}/events", "{ns}/*/tf", "{ns}/*/tf_static", "{ns}/*/imu", "{ns}/*/diagnostics",
+            "{ns}/clock", "{ns}/events", "{ns}/episodes/events", "{ns}/*/tf", "{ns}/*/tf_static", "{ns}/*/imu", "{ns}/*/diagnostics",
             "{ns}/*/bodies", "{ns}/*/*/bodies", "{ns}/*/*/tf", "{ns}/*/*/odom")
 CDR = "application/cdr;"
 JSON = "application/json"

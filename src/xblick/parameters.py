@@ -715,6 +715,31 @@ def parse_scalar(text: str):
     return s
 
 
+def parse_flow(text: str):
+    """A YAML flow value as ``ros2 service call`` takes it: a mapping ``{key: value, ...}``, a list ``[...]``,
+    both nested, or a scalar (``parse_scalar``). An empty text is an empty mapping. ParameterError for a mapping without
+    ``key: value``."""
+    s = text.strip()
+    if not s:
+        return {}
+    if s.startswith("{"):
+        if not s.endswith("}"):
+            raise ParameterError(f"{text!r}: a mapping ends with }}")
+        inner = s[1:-1].strip()
+        values = {}
+        for part in _split_flow(inner) if inner else []:
+            key, sep, value = part.partition(":")
+            if not sep or not key.strip():
+                raise ParameterError(f"{text!r}: 'key: value' expected, not {part!r}")
+            name = parse_scalar(key) if key.strip()[:1] in "'\"" else key.strip()
+            values[name] = parse_flow(value) if value.strip() else None
+        return values
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        return [parse_flow(part) for part in _split_flow(inner)] if inner else []
+    return parse_scalar(s)
+
+
 def _split_flow(text: str) -> list[str]:
     parts, depth, quote, start = [], 0, None, 0
     for i, c in enumerate(text):
@@ -723,9 +748,9 @@ def _split_flow(text: str) -> list[str]:
                 quote = None
         elif c in "'\"":
             quote = c
-        elif c == "[":
+        elif c in "[{":
             depth += 1
-        elif c == "]":
+        elif c in "]}":
             depth -= 1
         elif c == "," and depth == 0:
             parts.append(text[start:i])

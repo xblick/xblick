@@ -71,6 +71,7 @@ def examples():
             h, [hyp], msg.BoundingBox3D(pose, msg.Vector3(0.1, 0.2, 0.3)), "7")]),
         "vision_msgs/msg/Classification": msg.Classification(h, [msg.ObjectHypothesis("opening something", 0.5)]),
         "rosgraph_msgs/msg/Clock": msg.Clock(msg.Time(12, 345)),
+        "std_msgs/msg/String": msg.String("pick up the cup"),
         "std_msgs/msg/Float64MultiArray": msg.Float64MultiArray(
             msg.MultiArrayLayout([msg.MultiArrayDimension("record", 1, 2), msg.MultiArrayDimension("value", 2, 2)]),
             np.array([0.5, -1.0])),

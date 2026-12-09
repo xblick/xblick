@@ -33,6 +33,7 @@ The recorder finds streams in the same way as `xblick rerun`, and it looks again
 | Detections | as sent |
 | Point clouds | only with `--points`. They are large, and a point cloud node can compute them again from depth. |
 | Robot state | `joint_states`, `tf`, `odom`, `wrench/*`, found by key pattern |
+| Events | `events` and `episodes/events` below a namespace |
 | Per camera | `tf`, `tf_static`, `imu`, `diagnostics`, bodies, and the `tf` and `odom` of a node |
 
 The recorder leaves out streams without a compressed form, such as float disparity and feature maps. It asks for
