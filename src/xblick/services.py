@@ -36,8 +36,8 @@ import zenoh
 from . import _core, topics
 from .camera import cdr_encoding
 from .msg import ListParametersRequest, Message, response_type_of
-from .session import (CommandQuery, CommandRefused, answer_attachment, ask, close_at_exit, command, forget_at_exit,
-                      node_id, one_node, refuse, replies, timed_out)
+from .session import (INVALID_COMMAND, CommandQuery, CommandRefused, answer_attachment, ask, close_at_exit, command,
+                      forget_at_exit, node_id, one_node, refuse, replies, timed_out)
 
 log = logging.getLogger(__name__)
 P = _core.protocol
@@ -91,10 +91,20 @@ class ServiceServer:
     ``add(name, request_type, handler, command=...)``: ``handler(request)`` returns the response. A command is checked
     for its node on receipt and for its deadline just before the handler runs. ``add_deferred(name, request_type,
     handler)``: a read whose ``handler(call)`` answers later with ``call.reply`` (an action's get_result). An exception
-    in a handler becomes the error reply ``<key>: <type>: <text>``; no input ends the serving thread."""
+    in a handler becomes the error reply ``<key>: <type>: <text>``; no input ends the serving thread.
 
-    def __init__(self, session: zenoh.Session, node_key: str):
+    A command without a target (no ``xblick_command`` object naming the node: a plain ``z.get``, a read such as
+    ``xblick service call --read``, a sender without the parameters read) is refused as INVALID_COMMAND before its
+    handler runs, unless ``accept_untargeted``; such a command has neither its node nor its deadline checked, and a
+    read is asked again while nothing answers, so a slow handler would run it twice.
+
+    One thread answers every service of the node, one query after the other: a handler that takes long delays every
+    other service of the node, a stop among them, and get_result's answers. Handlers return at once and leave long
+    work to a thread of their own (as ActionServer's on_goal does)."""
+
+    def __init__(self, session: zenoh.Session, node_key: str, accept_untargeted: bool = False):
         self.session = session
+        self.accept_untargeted = accept_untargeted
         self.key = topics.check_name(node_key.strip("/"))
         self.zid = node_id(session)
         self._services: dict[str, tuple] = {}  # name -> (queryable, request_type, handler, command, deferred)
@@ -139,6 +149,10 @@ class ServiceServer:
             if is_command:
                 received = CommandQuery(query, self.zid, key)
                 received.check_node()
+                if received.node is None and not self.accept_untargeted:
+                    raise CommandRefused(INVALID_COMMAND, f"{key}: not executed: a command without a target (no "
+                                                          "xblick_command object naming the node); a read cannot "
+                                                          "call it")
             payload = query.payload
             request = request_type.deserialize(payload.to_bytes()) if payload is not None else request_type()
             if deferred:

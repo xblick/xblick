@@ -209,7 +209,7 @@ Calls a node's service once and prints the request and the response, as `ros2 se
 | `service` | the service's key `<node>/<name>` |
 | `type` | the service type `<package>/srv/<Name>` |
 | `values` | the request as a YAML flow mapping, such as `"{reason: done}"`. The default `{}` keeps every field's default. A byte field takes hex digits. |
-| `--read` | the service changes nothing. The command asks again until it answers, also a node without parameters. Without it, the call is a command: sent once, to the node whose parameters answer. |
+| `--read` | the service changes nothing. The command asks again until it answers, also a node without parameters. A command service refuses it. Without it, the call is a command: sent once, to the node whose parameters answer. |
 | `--node NAMESPACE/NAME` | the node that serves it. The default is the longest key of a node with parameters that the service's key lies below. |
 | `--types MODULE` | a Python module to import for its message types. Repeat the option for several. The command also imports the modules of the entry point group `xblick.msgs`. |
 | `--timeout S` | how long to wait for the node and for each call (default 2) |
@@ -217,7 +217,8 @@ Calls a node's service once and prints the request and the response, as `ros2 se
 ### `xblick action send_goal <action> <type> [values]`
 
 Sends a goal to a node's action, waits for its result and prints it, as `ros2 action send_goal`. Ctrl-C cancels the
-goal. The exit code is 0 when the goal succeeded and 1 otherwise.
+goal, also before its accept has arrived; a second Ctrl-C does not stop the cancel. The exit code is 0 when the goal
+succeeded and 1 otherwise.
 
 | Argument or option | Meaning |
 | --- | --- |

@@ -227,6 +227,8 @@ class ActionServer:
                     if g.status not in GoalStatus.TERMINAL:
                         g.status = GoalStatus.STATUS_CANCELING
                         canceling.append(g.info)
+                    elif g.status == GoalStatus.STATUS_CANCELED:  # on_cancel ended it at once (issue #59)
+                        canceling.append(g.info)
         self._publish_status()
         return CancelGoalResponse(CancelGoalResponse.ERROR_NONE if canceling else CancelGoalResponse.ERROR_REJECTED,
                                   canceling)

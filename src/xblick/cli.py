@@ -801,25 +801,54 @@ def _action(args) -> int:
             client.on_feedback(lambda m: m.goal_id == goal_id and print(
                 "Feedback:\n" + "\n".join(_yaml_lines(msg.to_values(m.feedback), 1)), flush=True))
         print("Sending goal:\n" + "\n".join(_yaml_lines(msg.to_values(goal), 1)), flush=True)
-        client.send_goal(goal, goal_id=goal_id)
-        print(f"Goal accepted with ID: {goal_id.hex}", flush=True)
         try:
-            status, result = client.result(goal_id)
-        except KeyboardInterrupt:
-            response = client.cancel(goal_id)
-            print(f"Canceling goal: {msg.CancelGoalResponse.NAMES.get(response.return_code, response.return_code)}",
-                  flush=True)
             try:
-                status, result = client.result(goal_id, timeout=args.timeout)
-            except TimeoutError:
-                print(f"xblick action: the goal has not ended within {args.timeout:g} s of the cancel",
-                      file=sys.stderr)
-                return 1
+                client.send_goal(goal, goal_id=goal_id)
+                print(f"Goal accepted with ID: {goal_id.hex}", flush=True)
+                status, result = client.result(goal_id)
+            except KeyboardInterrupt:  # also before the accept: the goal may have been accepted meanwhile
+                ended = _cancel_after_interrupt(client, goal_id, args.timeout)
+                if ended is None:
+                    return 1
+                status, result = ended
         finally:
             client.close()
         print("Result:\n" + "\n".join(_yaml_lines(msg.to_values(result), 1)))
         print(f"Goal finished with status: {msg.GoalStatus.NAMES.get(status, status)}")
     return 0 if status == msg.GoalStatus.STATUS_SUCCEEDED else 1
+
+
+def _cancel_after_interrupt(client, goal_id, timeout: float):
+    """The cancel of ``xblick action send_goal`` after Ctrl-C, sent with the goal's id even before its accept was
+    seen, then the goal's end awaited for ``timeout`` s. A further Ctrl-C does not abort it: it says that the cancel
+    goes on, which ends within the cancel's and the wait's timeouts. ``(status, result)``, or None when the goal has
+    not ended in time (or was never accepted)."""
+    import signal
+
+    from . import msg
+
+    def hold(signum, frame):
+        print(f"xblick action: canceling the goal; waiting at most about {3 * timeout:g} s", file=sys.stderr, flush=True)
+
+    previous = signal.signal(signal.SIGINT, hold)
+    try:
+        end = time.monotonic() + timeout
+        # unknown: rejected, or the goal is still on its way (sent before the Ctrl-C): asked again until ``timeout``
+        while (response := client.cancel(goal_id)).return_code == msg.CancelGoalResponse.ERROR_UNKNOWN_GOAL_ID:
+            if time.monotonic() >= end:
+                print(f"xblick action: the node has not known the goal within {timeout:g} s: it was not accepted",
+                      file=sys.stderr)
+                return None
+            time.sleep(0.2)
+        print(f"Canceling goal: {msg.CancelGoalResponse.NAMES.get(response.return_code, response.return_code)}",
+              flush=True)
+        try:
+            return client.result(goal_id, timeout=timeout)
+        except TimeoutError:
+            print(f"xblick action: the goal has not ended within {timeout:g} s of the cancel", file=sys.stderr)
+            return None
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 RELAY = "xblick-relay"      # the relay program (github.com/xblick/xblick-relay)

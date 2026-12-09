@@ -286,6 +286,83 @@ def test_action_goal_feedback_result_cancel(sessions):  # noqa: F811
     params.close()
 
 
+def test_cancel_of_a_goal_ended_inside_on_cancel_says_it_was_canceled(sessions):  # noqa: F811
+    """Issue #59: on_cancel ends a goal at once (one waiting for its accept, say); the cancel then reports the goal
+    as canceling with ERROR_NONE, not ERROR_REJECTED. A goal on_cancel ended otherwise is not reported."""
+    server, client = sessions
+    params = Parameters(server, "x", namespace="unit/services")
+    services = ServiceServer(server, NODE)
+    ends = {}
+
+    def on_cancel(gid):
+        action.finish(gid, ends.get(gid.hex, GoalStatus.STATUS_CANCELED), PickResult("stopped"))
+        return True
+
+    action = ActionServer(services, "pick", PICK, on_goal=lambda gid, goal: True, on_cancel=on_cancel)
+    c = ActionClient(client, NODE, "pick", PICK, timeout=3.0)
+    goal_id = c.send_goal(PickGoal("cup"))
+    response = c.cancel(goal_id)
+    assert response.return_code == CancelGoalResponse.ERROR_NONE
+    assert [g.goal_id for g in response.goals_canceling] == [goal_id]
+    assert c.result(goal_id, timeout=3)[0] == GoalStatus.STATUS_CANCELED
+    other = c.send_goal(PickGoal("plate"))
+    ends[other.hex] = GoalStatus.STATUS_SUCCEEDED  # ended, but not by the cancel
+    response = c.cancel(other)
+    assert response.return_code == CancelGoalResponse.ERROR_REJECTED and response.goals_canceling == []
+    c.close()
+    action.close()
+    services.close()
+    params.close()
+
+
+def test_a_command_without_a_target_is_refused(sessions):  # noqa: F811
+    """A command query without the xblick_command object naming the node (a plain get, a read) does not run its
+    handler, unless the server accepts untargeted commands."""
+    server, client = sessions
+    seen = []
+    handler = lambda r: seen.append(1) or TriggerResponse(True)  # noqa: E731
+    strict = ServiceServer(server, NODE)
+    strict.add("accept", TriggerRequest, handler, command=True)
+    with pytest.raises(RuntimeError, match="a read cannot call it"):
+        ServiceClient(client, NODE, timeout=1.0).read("accept", TriggerRequest())
+    plain = client.get(f"{NODE}/accept", payload=bytes(TriggerRequest().serialize()), timeout=2.0)
+    errors = [r.err.payload.to_string() for r in plain if r.err is not None]
+    assert errors and "without a target" in errors[0]
+    assert seen == []
+    strict.close()
+    loose = ServiceServer(server, NODE, accept_untargeted=True)
+    loose.add("accept", TriggerRequest, handler, command=True)
+    assert ServiceClient(client, NODE, timeout=2.0).read("accept", TriggerRequest()).success
+    assert seen == [1]
+    loose.close()
+
+
+def test_cancel_after_interrupt_also_before_the_accept(sessions):  # noqa: F811
+    """xblick action send_goal's Ctrl-C: the cancel goes with the goal's id, also when the goal's accept was not
+    seen; a goal the node never knows ends the wait after the timeout."""
+    server, client = sessions
+    params = Parameters(server, "x", namespace="unit/services")
+    services = ServiceServer(server, NODE)
+
+    def on_cancel(gid):
+        threading.Timer(0.2, lambda: action.finish(gid, GoalStatus.STATUS_CANCELED, PickResult("stopped"))).start()
+        return True
+
+    action = ActionServer(services, "pick", PICK, on_goal=lambda gid, goal: True, on_cancel=on_cancel)
+    c = ActionClient(client, NODE, "pick", PICK, timeout=3.0)
+    goal_id = UUID.new()
+    c.send_goal(PickGoal("cup"), goal_id=goal_id)  # its answer stands for one the interrupt did not wait for
+    status, result = cli._cancel_after_interrupt(c, goal_id, 3.0)
+    assert status == GoalStatus.STATUS_CANCELED and result.reason == "stopped"
+    started = time.monotonic()
+    assert cli._cancel_after_interrupt(c, UUID.new(), 0.5) is None
+    assert time.monotonic() - started < 5
+    c.close()
+    action.close()
+    services.close()
+    params.close()
+
+
 def test_xblick_service_call_and_action_send_goal(capsys):
     from test_camera import free_port
 
