@@ -605,7 +605,7 @@ services `/<robot>/controller_manager/<service>`. A simulated robot's echoes `/<
 1. A reader of a command topic refuses the samples of a publisher with another type hash (rule 12.8).
 2. The checks of 0.5 on a command stay as they are. A command service reads node and deadline from our object after
    the 33 bytes (rule 5.2.4) and replies with the reply object (rule 5.2.5). **Decided 2026-12-03** (review 57, m3):
-   the controller manager of xblick-armarx's bridge refuses a switch, unload or create as expired when less than
+   the controller manager of a robot's bridge refuses a switch, unload or create as expired when less than
    100 ms are left before its deadline right before the effect, the margin its reply needs to reach the caller in
    time. It starts no effect that it cannot answer.
 3. A command sample or request without our object after the 33 bytes, as a stock node or `ros2 topic pub` sends it,
