@@ -6,172 +6,40 @@ Readers and publishers of one setup run the same minor version (0.3.x): the info
 Within 0.3.x, 0.3.59 changed the rings' keys and the info record's version (3): every program of a setup runs 0.3.59
 or newer. 0.4.0 to 0.4.3 speak the protocol of 0.3.59 to 0.3.68: their programs and those of 0.3.68 work together.
 0.5.0 renamed every name on the wire and on disk: programs of 0.5 do not work with programs of 0.3 or 0.4.
+0.6.0 moved to the wire format of ROS 2 Lyrical on `rmw_zenoh`: programs of 0.6 do not work with programs of 0.5 or older.
 
 Each version below is a heading with its release notes: one summary sentence, the sections Added, Changed, Fixed
 (and Known limit), one line on compatibility. `tools/release_notes.sh <version>` prints a version's notes for its
 GitHub release. The rule is in [Development](docs/project/development.md#release-notes).
 
-## Unreleased
+## 0.6.0
 
-Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the only wire format: ROS nodes see its streams, transforms, parameters and commands, and it reads theirs ([wire specification](docs/project/one-wire-format-spec.md), [upgrade to 0.6](docs/guides/upgrade-to-0.6.md)).
-
-### Added
-
-- One wire format, Python and C++: every topic is on `rmw_zenoh`'s keys (`<domain>/<topic>/<type>/RIHS01_<hash>`) with ROS's 33 attachment bytes and our JSON object after them, and every program is one ROS node with liveliness tokens for its node, publishers, subscribers and services.
-- Images, compressed images and clouds on Lyrical's buffer addresses: the bytes on `<key>/_buf_cpu`, the ring notes on `<key>/_buf_xblick_shm/<PC id>` and `<key>/_buf_xblick_cuda/<PC id>`, never on the key itself ([Addresses](docs/concepts/addresses.md)); a stock reader with a backend gets them on its private address `<key>/_buf/<gid>`.
-- `--ros-domain`, `--ros-node`, `--ros-params-writable` and `--ros-clock` in every command, in every node that opens its session with `open_from_args` and in the C++ programs, also as read-only node parameters; a program prints its node and domain at the start.
-- A queue depth for stream readers: C++ `SubscriberOptions::queue_depth` and `CloudSubscriberOptions::queue_depth`, `xblick-cpp-probe --queue-depth N`, and in Python `ImageSubscriber(queue_depth=N)` and `PointCloudSubscriber(queue_depth=N)` (`ros.stream_qos` and `ros.SampleQueue` beneath). The reader's token states the depth; above 1, `latest(consume)` hands out the queued frames oldest first, each once, and a frame pushed out of the queue counts as overwritten. The default 1 is the newest frame, as before.
-- C++: the type hashes are constants (`ros::type_hashes()`), Python's values for ROS's types and ours; `tests/test_cpp_hashes.py` compares the two tables.
-- `--strict-hash`, `strict_hash=True` and `SubscriberOptions::strict_hash`: a reader stops at a sample of another type hash (a command reader refuses that publisher's samples and goes on). Without them a reader writes one line per publisher and decodes; a sample of another hash that does not decode stops it with `ProtocolError`.
-- Transport `compressed_depth` (C++ `Transport::CompressedDepth`): RVL depth on image_transport's `<base>/image_raw/compressedDepth`, and every message of that plugin (PNG or RVL, 16UC1 and 32FC1) from ROS cameras.
-- ROS cameras as ROS publishes them: a name with a leading `/` is a ROS topic of any name (`/image_raw`, `/resize/image`), with its camera_info beside it or named, in Python, C++, `xblick hz` and `xblick snapshot`; with `auto`, a stream that only a ROS node publishes is read from its topics; `RGBDInputs` pairs a ROS camera's colour and depth.
-- Cameras that exist only as ROS topics in the tools: `xblick list` (marked `ros`), `xblick rerun` (marked `(ROS)`), `xblick record` (under their ROS topic names, as `ros2 bag record` does), and the terminal interface.
-- `xblick play` plays rosbag2 bags in the MCAP storage, the files of a split bag in the order of its `metadata.yaml`; the sqlite3 storage and rosbag2's compression are refused with one line.
-- GPU frames to ROS 2 Lyrical readers that accept CUDA buffers (`cuda_buffer_backend`, experimental upstream), Isaac ROS nodes among them, from a `CameraPublisher` with `cuda_device` on the same PC, user and GPU; and GPU frames from such ROS publishers to an `ImageSubscriber` with a `device`; `ros_gpu_stats()` gives the counters; `XBLICK_ROS_CUDA=0` turns both off.
-- `topics.ros_part` and `topics.ros_topic` (C++ `xblick::topics::ros_topic`) make ROS names from values, such as `/track/t_3f9a/mask`. Topics can be created and removed at run time, and a closed session leaves no token behind.
-- A fixed frame that another program sends on `/tf_static` with another parent or transform is one error line, as is a frame with two parents in one program; a second ROS node of the program's name is one warning line.
-- `_core.ros_gid`: the gid of a ROS entity as `rmw_zenoh` makes it, used by both languages.
-- The guide [Durchblick and ROS 2](docs/integrations/ros2.md), the concept page [Addresses](docs/concepts/addresses.md) and the guide [Upgrade from 0.5 to 0.6](docs/guides/upgrade-to-0.6.md).
-- Commands on a topic carry a command object, as a command service's request does: the reader's session, a
-  deadline on its clock, a count per publisher and the sender's session (spec 9.10). A reader refuses a sample
-  without it, a malformed one, one meant for another reader, one whose gid no publisher token names, one past its
-  deadline or more than 1 s ahead, and one whose count does not advance, one line per publisher and case, counted;
-  it checks the deadline again right before the effect. Python `CommandPublisher(lead, node)`, `ready()`,
-  `status()`, `unsent`; `CommandSubscriber(max_ahead)`; `ros.CommandSender`; C++ `ros::CommandSender`,
-  `ros::command_late`, `Subscriber::on_refused`, `Subscriber::max_ahead_ns`, `Received::command`.
-- The controller's status carries `zid` and `clock_ns` (`ControllerPublisher.status`, `ros::clock_values`): the
-  clock that a command sender follows for the deadline.
-- A command sender sends nothing while no reader is matched or no reader's clock is known, counts those commands
-  and says it in one line every 5 s; it names the readers when more than one subscribes to its topic.
-- C++ `target_of` and `checked` with `ros_head = false`: a checked command on a key of ours, as Python sends it.
-- C++ `ros::CommandReader`: a controller's command reader with every check of spec 9.10, a bounded queue, the
-  deadline checked again when the application takes a command, `execute()`, and `status_values()` for the
-  controller's status.
-- The command object carries the sender's random `start` (16 hex digits); a reader keeps the counts per publisher
-  and start, so that a sender started again with the same gid is taken (spec 9.10.1).
-- The controller's status carries the reader's refusals per publisher gid (`refused/<gid>`) and `commands_stopped`;
-  a sender reads its own (`refused_by_reader`, one warning line per reader and case).
-- The controller's status names the publishers its command reader knows (`command_publishers`), and
-  `CommandPublisher.ready()` waits until the reader knows the client, so that the first command is not refused
-  `unknown_publisher`; once at the start, no acknowledgement per command. `status()["known_by_reader"]` says it.
-  C++'s `ros::CommandReader` gives the value too, and C++'s `ros::CommandSender` has the same `ready(timeout)` and
-  `known_by_reader()`. Against a reader of an older version without the value, `ready()` is true once a command can
-  go out, with one warning line.
+Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the only wire format: ROS nodes see Durchblick's streams, transforms, parameters and commands, and Durchblick reads theirs.
 
 ### Changed
 
-- **Not compatible with 0.5:** programs of 0.5 and 0.6 do not exchange data. Our own keys of 0.5 and the second publication on ROS's keys are gone.
-- Ring notes travel on the addresses `_buf_xblick_shm/<PC id>` and `_buf_xblick_cuda/<PC id>` of the image's and the cloud's topic, one pair per PC, as the ring keys of 0.5: a publisher sends on those of its own PC and a ring reader listens on those of its own PC; a note that names another PC is dropped, counted (`other_pc_notes`) and said once. The notes are the types `xblick_msgs/msg/ShmImage`, `CudaImage`, `ShmPointCloud2` and `CudaPointCloud2`; the rings themselves are unchanged.
-- Transforms are ROS's global `/tf` and `/tf_static` (transient local); a reader of transforms keeps every transform, as a tf buffer does. Diagnostics are ROS's `/diagnostics`, with the camera or controller in `hardware_id`.
-- A world's clock is `/<world>/clock`; `--ros-clock` also sends it on `/clock`.
-- A simulation publishes what its controller was told on `/<robot>/commanded/joints` and `/<robot>/commanded/tf` (`topics.commanded`, C++ `protocol::kCommanded`; were `<robot>/command/joints` and `command/tf`, replacing `topics.command`): plain data, no command topics, so readers take them, `xblick record` finds them below each namespace (`<ns>/commanded/*`, was `<ns>/command/*`) and `xblick play` plays them unasked; a 0.5 recording's channels of the old names play on the new topics, also no command channels.
-- RVL depth is on `/<base>/image_raw/compressedDepth`; `remote="compressed"` takes it for an RVL stream. A cloud's rays are a transient-local topic. A stream's info record has version 5.
-- Our own keys (program record, info records, tokens, statuses, events, the record and play node's control, the MPS daemon) start with `xblick/<domain>/`.
-- Parameters are the six ROS services of the node only, and `/parameter_events`; the `<node>/parameters` token is gone. Our callers' sets carry node and deadline after ROS's 33 bytes; a stock client's set is refused unless `--ros-params-writable`. `ParameterClient` addresses a node by its ROS name, in Python and C++.
-- Command and control topics and services are ROS topics and services: `/<robot>/controller/<instance>/command`, the service `torque_step` and the services of `/<robot>/controller_manager/` (`controller_manager_msgs/srv/*`, `xblick_msgs/srv/*`). Their readers refuse the commands of a publisher of another type hash and take the others', and a command without xblick's object after ROS's 33 bytes, also a request to a command service built on `CommandQuery` (its default), is refused with one line ([issue #52](https://github.com/xblick/xblick/issues/52)).
-- The versions `@1` of our message types and the encodings `application/cdr;<type>` are gone from the wire; the type and its hash are in the key.
-- `xblick play` plays recordings of 0.5 on the topics of 0.6; new recordings name each typed channel by its topic with its schema and type hash, and `/tf_static` is one transient-local channel.
-- A program is one ROS node that carries its publishers, subscribers and services. It takes the name of its parameters (`/test/camera/yolox`), else the program's name in the namespace of its `--camera`; `--ros-node` also takes `/namespace/NAME`.
-- A name must be a ROS name of at most 247 characters.
-- `xblick test-camera` names its frame after the stream (`test_camera_color`, was `TestCamera`).
-- `topics.image_raw` and the other topic functions return the topic with a leading `/`; the functions of own keys take the domain first.
-- C++: `SessionOptions::ros` is a `ros::Options`, always set; a subscriber callback of `ros::Subscriber` gets a `ros::Received`; `_core.protocol.TYPES` maps a name to the type name.
-- `xblick list`, `hz`, `snapshot`, `param`, `recorder` and `clean` end by SIGTERM on a SIGTERM (exit status 143 in a shell), after their cleanup and without a traceback; they ended as on Ctrl-C, with a traceback and 130. Ctrl-C is unchanged. `end_on_signals` raises `node.Terminated`, a KeyboardInterrupt, on SIGTERM.
-- A blocking recording checks each publisher of a topic for itself, told apart by its gid: several blocking publishers on one topic (a robot's transforms and a camera's pose on `/tf`) are no error any more. A publisher answers its count on `xblick/<domain>/<topic>/sent/<gid>`; `counts` and the ready answer's `publishers` have a level `publishers` per gid below each key ([Recording](docs/guides/recording.md)).
-- Removed: `--ros`, `--no-ros` and `XBLICK_ROS`: each ends a program with one line.
-- Removed: `--via-ros` of `xblick param` and `xblick-cpp-probe`; `ros_options=False` of `open_session`; `ros=True` of `TransformSubscriber`, `StaticTransformSubscriber`, `TransformBuffer` and `ParameterClient`.
-- Removed: The transports `ros`, `ros_compressed` and `ros_compressed_depth` (C++ `Transport::Ros`, `RosCompressed`, `RosCompressedDepth`): one line names `raw`, `compressed` or `compressed_depth`, which read the same topics.
-- Removed: `ros.mirror`, `ros.mirror_tf`, `ros.offered_topic`, `ros.Readers`, `CountedPublisher.ros_matched`; `topics.shm`, `cuda`, `cloud_shm`, `cloud_cuda`, `ring_place`, `advanced_history`; C++ `protocol::kShm`, `kCuda`, `kAnyGpu`, `kCloudShm`, `kCloudCuda`, `kAdvancedPublisher`, `kParametersToken` and `ros::mirror`, `mirror_tf`, `Readers`, `enabled_by_environment`.
-- Removed: the route to ROS 2 on DDS through `zenoh-bridge-ros2dds`: the bridge does not read `rmw_zenoh`'s keys.
-- Camera frames follow ROS's model: each camera owns its frame names, a robot's program sends one link to a camera's base frame; `xblick-cpp-camera` names its frame after the stream (`t/cpp/color` -> `t_cpp_color`, was `TestCamera`), and the error line of a frame with two parents names both parents and both sending nodes ([ROS 2](docs/integrations/ros2.md#several-cameras-and-tf)).
+- **Breaking, not compatible with 0.5:** the wire format is that of ROS 2 Lyrical on `rmw_zenoh` ([wire specification](docs/project/one-wire-format-spec.md)). Programs of 0.5 and 0.6 do not exchange data: all programs of a setup change together, the relay (`xblick-relay` 0.5) and the nodes included. Follow [Upgrade from 0.5 to 0.6](docs/guides/upgrade-to-0.6.md).
+- Topics, transforms (`/tf`, `/tf_static`), diagnostics, clocks, parameters (the node's six ROS services) and controller commands use ROS's names and types; our own keys start with `xblick/<domain>/`.
+- Images, compressed images and clouds travel on Lyrical's buffer addresses; the shared-memory and CUDA rings are unchanged.
+- Removed: `--ros`, `--no-ros`, `XBLICK_ROS`, `--via-ros`, the transports `ros*` and the route through `zenoh-bridge-ros2dds`; each names its replacement in one line.
+- A simulation's echo of its commands is on `/<robot>/commanded/joints` and `/<robot>/commanded/tf` (was `command/...`).
+
+### Added
+
+- Commands carry a command object (target reader, deadline, count per sender); a reader refuses a command without it, for another reader, late or repeated, and takes one sender at a time ([spec 9.10](docs/project/one-wire-format-spec.md)).
+- ROS cameras by their topic names (`/image_raw`) in Python, C++ and the tools; `xblick play` plays rosbag2 bags in MCAP and asks before it plays command channels.
+- `--ros-domain`, `--ros-node`, `--ros-params-writable`, `--ros-clock`, `--strict-hash`, a reader queue depth, the transport `compressed_depth`, and GPU frames to and from ROS readers with CUDA buffers.
 
 ### Fixed
-- `xblick rerun`: a robot's frames or another camera's pose on `/tf` no longer stop the bridge or move the camera; the static transforms of several programs are kept together; the terminal interface lists a camera's own path again (`tf (path)`, `<camera>/tf`, read from `/tf`).
-- The terminal interface follows the liveliness tokens with subscribers with history; a round of its discovery missed tokens on a loaded PC.
-- C++: a request with a forged list length no longer allocates far more than the request holds.
-- C++: the compressed-cloud reader no longer reads freed memory: the rays table keeps its payload (`xblick-cpp-probe --points --transport compressed` ended with SIGSEGV).
-- The poses of a camera and of a robot (`CameraPoses`, `RobotPoses`) are read from the global `/tf` and `/tf_static`; `TransformBuffer` always reads both.
-- `xblick play` plays every channel of a recording, ours or a rosbag2 of another program (a type xblick lacks with the hash of its schema), as `ros2 bag play` does; command channels (every channel that is not camera or sensor data, below) only when asked: it lists them and asks on a terminal, leaves them out with one line without one, and plays them with `--commands` or a `--key` that names them; a put of `play` that asks for them is refused.
-- `xblick play` of a 0.5 recording: a channel of our types no longer keeps its `@1` (play stopped at the compressed cloud), and a played camera has the source `play`.
-- Command messages name a ROS service (`/t/node/set_parameters`) in place of its key.
-- A ring reader moves to a ring that appears (a relay's) at once: a camera and a cloud publisher declare their info record and token after their publishers (an info query in between failed, and the move came up to seconds late), and a reader drops a ring note of another PC as it arrives, in Python and C++ (it replaced this PC's note of the same frame: a frame lost, or one handed out twice).
-- A command that one node executed while another answered with an error raises `SeveralExecuted` (Python and C++): it raised the error, and a caller would send it again.
-- `CommandSubscriber` keeps the last stamp per publisher, so that one publisher's stamp ahead does not make another's commands stale, and checks a command's age again right before its callback.
-- `xblick play`: a 0.5 recording's `<robot>/controller/<ctl>/tf` and `<robot>/command/tf` keep their own topics (they went to `/tf`; the latter plays on `/<robot>/commanded/tf`); a channel of a command type (`geometry_msgs` Twist, `trajectory_msgs`, `control_msgs`) is a command channel; the record and play node takes a play that can name a command channel only as a checked query.
-- C++: `CommandQuery(..., ros_head = false)` reads our command object on a key of ours, where it comes without ROS's 33 bytes (it was always invalid there).
-- C++: `ask_once` and the commands on keys of ours reach their queryable (they asked only complete queryables, as for a ROS service, and ended with "no node serves").
-- C++: the option structs (`SessionOptions`, `PublisherOptions`, `SubscriberOptions`, the cloud options) give every field a default, so designated initializers that leave fields out compile without `-Wmissing-field-initializers`.
-- A Session in ROS 2 that a program drops without `close()` is released again when it is collected, as without ROS.
-- `xblick play --loop`: a `/tf_static` held twice in a file no longer adds a gap as long as the recording between passes.
-- An `xblick` command takes SIGTERM and SIGINT from the first line of the package on, before `_core`, numpy and the camera code are imported (a plain `import xblick` in a program, `xblick relay` and the terminal interface keep their signals; `python -m xblick.cli` also with combined options such as `-Im`): one that comes while it starts ends it before it begins (SIGTERM killed it, and SIGINT did nothing to a background job of a script). A command that serves until it is stopped then ends with exit code 0; `list`, `hz`, `snapshot`, `param`, `recorder` and `clean` end by that signal (exit status 143 for SIGTERM and 130 for SIGINT in a shell).
-- `xblick router`, `view` and `cam` end with exit code 0 also on a Ctrl-C or SIGTERM that comes before their own handler (they ended by SIGINT), as `xblick test-camera` does.
-- GPU link with ROS: a reader with a queue depth above 59 gets the bytes with one line (it got 64 GPU frames and then none); a GPU subscriber that starts before any ROS process with the backend creates the backend's registry, so later publishers send it CUDA buffers (they sent bytes, and the log said otherwise); a registry of another layout gives the bytes with one line instead of failing every publish; a reader or publisher that has not opened its GPU yet is checked again (it got the bytes for good); a buffer on another GPU of the publisher's process is refused; two GPU publishers in one process keep separate crash-cleanup lists; a socket directory that is too long is reported when the publisher is created; failures while the pool starts or creates a block leave it usable; no throwing destructors and no fd leak on import; the Python receiver waits without the GIL, and a closed link or receiver does nothing.
-- The ROS graph (`ros.Graph`, C++ `ros::Graph`) knows which sessions are programs of ours from their declaration tokens, which it follows with history, instead of a liveliness query per session; a query that ended by its timeout under load no longer makes a program of ours count as a ROS camera.
-- A command sender takes a clock only from a status whose publisher ROS's graph announces with the status's `zid`;
-  a forged, a played or a foreign status is ignored and counted, so it no longer stops the sender. `send()` returns
-  None for a command not sent, C++ `put()` false; `sent` counts only commands that went to a subscriber, and a
-  negative deadline is not sent (Python).
-- A count more than 2^20 above the last one taken of its publisher and start is refused: one forged sample can no
-  longer block a sender for good.
-- A Python command callback that raises stops the reader visibly: `check()` raises, later commands are refused
-  (`stopped`) without growing the queue, and the status says `commands_stopped`.
-- `CommandQuery` is a ROS command service's by default (`ros_head` and `command` on, keyword-only in Python, the same
-  order in C++); C++ in the plain mode refuses a request without ROS's attachment, as Python.
-- An error reply to a command while another node still holds the query raises `PartlyAnswered` (Python and C++), not
-  a plain error that a caller might retry.
-- A command reader's "said once" lines and per-publisher state are bounded and go with the publisher's token; two
-  threads that send at once keep their counts in order.
-- A command sender sends only to a reader that ROS's graph shows (a subscription token of the reader's session on
-  the command topic), so a recorder, a tap or `ros2 topic echo` beside a closed or missing reader no longer makes
-  `send()` report success; it stops at once when the reader's token goes (it went on for up to 2 s). A Python
-  controller's status carries the clock only while a command reader of it takes commands.
-- A command sender sends nothing while its target's status says `commands_stopped`, with that reason (it kept
-  sending); it keeps the readers' refusals per reader and reports its target's, so a second controller's
-  `not_target` no longer hides the target's stop (Python and C++).
-- The controller's status keeps the `refused/<gid>` entry of a publisher with a command taken in the last 2 s before
-  those of other publishers, counts the refusals of unannounced gids in `refused/unannounced` (the sender's
-  `refused_unannounced`), and a stopped reader that was not closed no longer marks a working one of the same session.
 
-- `xblick play` takes every channel that is not camera or sensor data (an allow-list by type, `recording.plain_data`) as a command channel, which plays only when confirmed: ros2_control's `/forward_position_controller/commands`, Isaac Sim's `/joint_command`, nav2's `/goal_pose`, a type of another program, actions' and services' topics, a controller's status, and a wrench, joint state or tf channel with a part `target`, `reference`, `desired`, `setpoint`, `goal` or `cmd` in its name (they played unasked); the test also takes the topic with `--prefix`.
-- `xblick play` plays a confirmed command channel as `ros2 bag play` does: the recorded payload at the recorded pace, with `--rate`, `--loop`, `--key` and seeks as for every channel. Stock ROS readers take it, and xblick's command readers refuse it (`no_command`); a replay to an xblick controller is not part of 0.6 (#55). A replayed controller status keeps its values, and a live sender ignores it.
-- `xblick play` binds its answer: its control key refuses a `play` request with command channels unless it was
-  started with `--commands` or the answer was yes (`Recorder(remote_commands=...)`); `xblick recorder` takes such a
-  checked request as before. The confirmation holds for the whole playback, also across a seek, a loop and a new
-  start after the end.
-- C++ `ros::CommandReader` behaves as Python's `CommandSubscriber`: it decodes the payload and refuses one that does
-  not decode (`payload`) without stopping, refuses `stale` and `age` stamps, and a full queue drops its oldest command
-  (`overrun`) and keeps the newest (it took stale and old stamps, stopped for good on a bad payload, and refused the
-  newest commands as `full`); Python's queue has the same bound (`depth`, 64; it had none), and an exception of
-  `on_refused` no longer stops the Python reader. Destroying a C++ reader is safe against a refusal in Zenoh's thread,
-  refuses the waiting commands as `closed`, and `execute()` runs one command at a time.
-- A command sender is bound to the reader of its first command, or the one it names, and never moves to another by
-  itself: it moved to a second controller on the domain when the first one stopped or ended. When its reader goes,
-  stops, or refuses it as `busy`, its commands are not sent until a new sender or `rebind(node)`; a sender that saw
-  two readers' clocks at once never binds by itself (Python and C++; `status()` and C++ `bound()` report the binding).
-- A command reader takes the commands of one sender at a time and refuses the others `busy` (`kTopicBusy`) until the
-  holder's publisher goes or no command of it took effect for 3 s; it took two senders' commands interleaved. Only a
-  command that passes every check, those right before the effect among them, gives its sender the hold (Python
-  `RosSubscriber.hold`, C++ `Subscriber::hold`). A sender also reads its refusals from a reader's status without a
-  clock (a reader that holds back every command) and takes no clock from it. A second command
-  reader of one topic in one session is refused. A command whose publisher's token went before the hold is refused
-  `unknown_publisher` at the hold; it took effect without holding the reader.
-- Python: a plain subscriber of a command topic in the controller's session no longer gives its status a clock, nor
-  hides the command reader's `commands_stopped`; senders kept sending to a stopped reader.
-- A sender's clock of its reader is fresh on `CLOCK_BOOTTIME`, the deadline's clock (a status from before a suspend
-  counted as fresh), and its line for an unmatched topic says when the session has no router and no peer instead of
-  naming `ROS_DOMAIN_ID`.
-- `xblick play` of a rosbag2 refuses, with the reason, a service's event topic and an action's topics, whose schema rosbag2 writes as the service's or action's definition, and a schema without a field of its own; a full type name in a schema part keeps its `srv` or `action`.
+- `xblick rerun` with a robot's frames on `/tf`, C++ reads of forged lengths and of freed compressed-cloud memory, signal handling of the `xblick` commands, and `xblick play` of 0.5 recordings.
 
 ### Known limit
 
-- Services, latched topics and actions (`xblick.services`, `xblick.actions`, 0.5.20) stay on keys of ours with 0.5's wire format; ROS 2's tools do not see them ([issue #58](https://github.com/xblick/xblick/issues/58)).
-- ROS 2 Jazzy is no target: a Jazzy reader gets no images, compressed images or clouds from our publishers or from Lyrical publishers. Other types work.
-- With `--ros-params-writable` a ROS client's set is unchecked and uncounted: no node check, no deadline, and every node of the name executes it.
-- A command of a stock ROS node or of `ros2 topic pub` is refused; an option is [issue #52](https://github.com/xblick/xblick/issues/52).
-- C++: a ROS subscriber that starts late may get a `/tf_static` message twice (zenoh-c's standalone build has no advanced publisher).
-- A ROS publisher with the CUDA buffer backend decides once per subscriber: one that starts after our GPU subscriber and is on another GPU with the same CUDA ordinal sends buffers that the subscriber drops (one line says so).
+- Services, latched topics and actions of 0.5.20 stay on keys of ours in 0.5's format; ROS 2's tools do not see them ([#58](https://github.com/xblick/xblick/issues/58)). ROS 2 Jazzy is no target.
 
-Not compatible with 0.5: all programs of a setup change together, also the relay and the bridge to a robot's software; `xblick play` plays recordings of 0.5.
+Not compatible with 0.5 on the wire; `xblick play` still plays recordings of 0.5. Details in the [upgrade guide](docs/guides/upgrade-to-0.6.md).
+
 ## 0.5.21
 
 A canceled action goal is reported as canceled, and command services refuse calls without a target.

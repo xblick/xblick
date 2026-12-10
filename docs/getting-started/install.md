@@ -60,7 +60,7 @@ xblick = { git = "https://github.com/xblick/xblick.git", rev = "<tag or commit>"
 3. Use it in your project:
 
 ```cmake
-find_package(xblick 0.5 REQUIRED)
+find_package(xblick 0.6 REQUIRED)
 target_link_libraries(my_program PRIVATE xblick::xblick)
 ```
 
