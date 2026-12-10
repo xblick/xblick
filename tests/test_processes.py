@@ -285,6 +285,7 @@ def test_a_blocking_recorder_left_open_is_closed_at_the_end(tmp_path):
     """A blocking recording that the program did not stop is closed at its end (close_at_exit), and that close asks
     the publishers' counts: no thread can be started there any more, so the query is read without one. It failed
     with "can't create new thread at interpreter shutdown" (a test that failed before it closed its Recorder)."""
+    pytest.importorskip("mcap", reason="the extra record (mcap) is not installed")
     script = subprocess.Popen([sys.executable, "-c", RECORDER_LEFT_OPEN, str(tmp_path)], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV)
     try:
