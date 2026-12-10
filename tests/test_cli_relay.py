@@ -8,15 +8,20 @@ import subprocess
 import sys
 import textwrap
 
+from xblick import __version__ as VERSION
+
 HIDE_PACKAGE = "import sys; sys.modules['xblick_relay'] = None; "
 RUN = "from xblick.cli import main; sys.exit(main())"
 
 
-def stub(directory, name="xblick-relay"):
-    """A program that writes its own path and its arguments, one per line, to $RELAY_OUT."""
+def stub(directory, name="xblick-relay", version=f"xblick-relay 0.5.0 xblick {VERSION}"):
+    """A program that writes its own path and its arguments, one per line, to $RELAY_OUT; to ``--version`` alone it
+    answers ``version`` (None: as a relay before 0.5.0, an unknown option)."""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / name
-    path.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@" > "$RELAY_OUT"\n')
+    answer = (f'if [ "$#" = 1 ] && [ "$1" = --version ]; then echo "{version}"; exit 0; fi\n' if version is not None
+              else 'if [ "$1" = --version ]; then echo "unknown option --version" >&2; exit 2; fi\n')
+    path.write_text('#!/bin/sh\n' + answer + 'printf "%s\\n" "$0" "$@" > "$RELAY_OUT"\n')
     path.chmod(0o755)
     return path
 
@@ -69,4 +74,22 @@ def test_a_package_without_its_program_fails_without_trying_path(tmp_path):
     done = xblick(["--cpu"], tmp_path, [tmp_path / "bin"], pythonpath=tmp_path / "site")
     assert done.returncode == 1
     assert "xblick relay: xblick_relay/bin/xblick-relay is missing" in done.stderr
+    assert not (tmp_path / "out.txt").exists()
+
+
+def test_a_relay_of_another_durchblick_line_is_refused_at_the_start(tmp_path):
+    stub(tmp_path / "bin", version="xblick-relay 0.4.1 xblick 0.5.21")
+    done = xblick(["--cpu"], tmp_path, [tmp_path / "bin"], HIDE_PACKAGE)
+    assert done.returncode == 1
+    line = VERSION.rsplit(".", 1)[0]
+    assert "built for Durchblick 0.5.21" in done.stderr and f"needs {line}" in done.stderr
+    assert "pip install -U xblick-relay" in done.stderr
+    assert not (tmp_path / "out.txt").exists()
+
+
+def test_a_relay_without_version_is_refused_at_the_start(tmp_path):
+    stub(tmp_path / "bin", version=None)
+    done = xblick(["--cpu"], tmp_path, [tmp_path / "bin"], HIDE_PACKAGE)
+    assert done.returncode == 1
+    assert "does not say which Durchblick version it speaks" in done.stderr
     assert not (tmp_path / "out.txt").exists()

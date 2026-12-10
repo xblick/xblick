@@ -72,8 +72,9 @@ cam = [
 ]
 relay = [
     # xblick relay (cli.py): xblick-relay, a C++ program of its own repository, as the wheel xblick-relay with
-    # libzenohc.so in it; its 0.4 line speaks this version's protocol
-    "xblick-relay>=0.5.0,<0.6",
+    # libzenohc.so in it. Versioned on its own and unpinned here: the relay names the Durchblick line it was built
+    # for (its dependency on xblick, its --version), and `xblick relay` refuses one of another line at its start
+    "xblick-relay",
 ]
 
 [dependency-groups]

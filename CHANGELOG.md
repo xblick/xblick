@@ -23,6 +23,7 @@ Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the on
 - Images, compressed images and clouds travel on Lyrical's buffer addresses; the shared-memory and CUDA rings are unchanged.
 - Removed: `--ros`, `--no-ros`, `XBLICK_ROS`, `--via-ros`, the transports `ros*` and the route through `zenoh-bridge-ros2dds`; each names its replacement in one line.
 - A simulation's echo of its commands is on `/<robot>/commanded/joints` and `/<robot>/commanded/tf` (was `command/...`).
+- The relay is optional and versioned on its own: the extra `xblick[relay]` takes `xblick-relay` unpinned, and `xblick relay` checks at its start that the relay speaks this version's protocol (`xblick-relay` 0.5 for 0.6) and names what to install if not.
 
 ### Added
 

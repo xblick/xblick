@@ -140,8 +140,9 @@ Open: <anything not done, and why>
 
 ## Gotchas
 
-- **The extra `xblick[relay]` must resolve.** `uv lock` resolves every extra, so a new minor version of
-  `xblick-relay` is released first, then `uv lock` runs here, then the core is released.
+- **The relay follows the core.** The extra `xblick[relay]` is unpinned; a new minor version of the core is released
+  first, then the relay is built and released against it (its `xblick` dependency and `--version` name the line),
+  then `uv lock` runs here.
 - **A known stall (issue #6).** About one full pass in six stalls inside Zenoh in the pytest process from the first
   test of `tests/test_tui.py` on: a cascade of failures and "did not close within 5 s". Keep the log and repeat the
   pass once. Any other failure is a real one.

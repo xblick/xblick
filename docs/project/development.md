@@ -110,9 +110,10 @@ To release a version:
    trusted publishing. PyPI's publisher for `xblick` names the owner `xblick`, the repository `xblick`, the
    workflow `publish.yml` and the environment `pypi`.
 
-The extra `xblick[relay]` names the package `xblick-relay`. `uv lock` resolves every extra, so it fails while no
-index has the version it asks for. A new minor version of `xblick-relay`: publish it first, then run `uv lock` here
-and release `xblick`.
+The extra `xblick[relay]` names the package `xblick-relay` without a version: the relay is versioned on its own and
+depends on the Durchblick line it was built for (`xblick>=0.6,<0.7`). `xblick relay` reads the relay's `--version`
+and refuses one of another line at its start. A new minor version of `xblick`: release it first, then build and
+release the relay against it, then run `uv lock` here.
 
 Node repositories pin a version of `xblick`. After a release that a node needs, raise its pin and run `uv lock`.
 

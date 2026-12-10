@@ -34,6 +34,7 @@ import os
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -943,12 +944,34 @@ def relay_program() -> str:
     return found
 
 
+def check_relay_line(program: str) -> None:
+    """Fails unless the relay program speaks this version's protocol: the Durchblick version that its ``--version``
+    names (``xblick-relay 0.5.0 xblick 0.6.0``, since xblick-relay 0.5.0) has this version's minor version. The relay
+    is versioned on its own; RuntimeError names what to install."""
+    from . import __version__
+
+    line = __version__.rsplit(".", 1)[0]
+    install = f"install an xblick-relay built for Durchblick {line}: pip install -U xblick-relay"
+    try:
+        done = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=10, check=False)
+        words = done.stdout.split()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"{program} --version failed ({error}); {install}") from None
+    if done.returncode != 0 or len(words) != 4 or words[0] != RELAY or words[2] != "xblick":
+        raise RuntimeError(f"{program} does not say which Durchblick version it speaks (--version; xblick-relay "
+                           f"before 0.5.0 speaks 0.5), this xblick {__version__} needs {line}; {install}")
+    if words[3].rsplit(".", 1)[0] != line:
+        raise RuntimeError(f"{program} is xblick-relay {words[1]}, built for Durchblick {words[3]}: it speaks the "
+                           f"protocol of {words[3].rsplit('.', 1)[0]}, this xblick {__version__} needs {line}; {install}")
+
+
 def _relay(arguments: list[str]) -> int:
     """``xblick relay [arguments]``: replaces this process by the relay program, with the arguments as they stand
-    (signals and the exit code are the relay's own)."""
+    (signals and the exit code are the relay's own), after check_relay_line."""
     try:
         program = relay_program()
-    except FileNotFoundError as error:
+        check_relay_line(program)
+    except (FileNotFoundError, RuntimeError) as error:
         print(f"xblick relay: {error}", file=sys.stderr)
         return 1
     sys.stdout.flush()
