@@ -738,6 +738,14 @@ def glob_any(pattern: str) -> bool:
     return bool(glob.glob(pattern))
 
 
+def _topic(key: str) -> str | None:
+    """A key's ROS topic, None for a key that is no ROS name."""
+    try:
+        return ros.topic_of(key)
+    except ros.RosError:
+        return None
+
+
 def _label(publisher: tuple[str, str]) -> str:
     """A blocking publisher (key, gid) in a line: the key, and the gid's first 8 digits where it has one."""
     key, gid = publisher
@@ -1187,13 +1195,32 @@ class Recorder:
             if key is not None:
                 self._info[key] = record
 
+    def _graph_topics(self) -> set[str]:
+        """The topics that have a publisher in ROS's graph on the node's domain (their liveliness tokens)."""
+        from .session import replies
+        found = set()
+        for reply in replies(self.session, ros.publisher_pattern(self._domain), 1.0, liveliness=True):
+            if reply.ok is None:
+                continue
+            try:
+                token = ros.parse_token(str(reply.ok.key_expr))
+            except ros.RosError:
+                continue
+            if token.topic:
+                found.add(token.topic)
+        return found
+
     def _look_for_publishers(self, timeout: float) -> dict:
-        """Look for the keys' publishers until every literal key has one (blocking ones knowing of the subscription,
-        image streams with their info record) or ``timeout`` s passed: the ready reply's publishers."""
+        """Look for the keys' publishers until every literal key that has a publisher in ROS's graph is ready (its
+        blocking publishers knowing of the subscription, an image stream with its info record) or ``timeout`` s
+        passed: the ready reply's publishers. A literal key without a publisher is not waited for (``missing``), nor
+        is one whose publishers count nothing (a plain ROS publisher: recorded as it comes, ``dropping``); blocking
+        publishers answer the first round's count query, so a key with a publisher but no count after it has none."""
         deadline = time.monotonic() + timeout
         literal = [k for k in self.keys if is_literal(k) and not k.endswith(topics.TF_STATIC)]
         first = True
         while True:
+            graph = self._graph_topics()
             reports = self._ask_sent()
             for pattern in self.keys:
                 if pattern.endswith(topics.TF_STATIC):
@@ -1202,10 +1229,12 @@ class Recorder:
                     self._ask_info(pattern)
             first = False
             reported = {k for k, _ in reports}
-            missing = [k for k in literal if k not in reported and k not in self._info]
+            published = {k for k in literal if k in reported or k in self._info or _topic(k) in graph}
+            missing = [k for k in literal if k not in published]
             unmatched = sorted({k for (k, _), r in reports.items() if not r.get("matched")})
-            no_info = [k for k in literal if k.endswith("/" + topics.COMPRESSED) and k not in self._info]
-            if (not missing and not unmatched and not no_info) or time.monotonic() >= deadline:
+            no_info = [k for k in literal if k.endswith("/" + topics.COMPRESSED) and k not in self._info
+                       and k in published]
+            if (not unmatched and not no_info) or time.monotonic() >= deadline:
                 break
             time.sleep(FIND_PERIOD)
         self._ready_reports = reports

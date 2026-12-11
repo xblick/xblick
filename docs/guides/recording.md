@@ -103,7 +103,9 @@ xblick recorder record --key 'sim/*' --key robot/joint_states --blocking --log-t
 ```
 
 The recorder looks for the publishers of the topics and answers "ready" once it is subscribed to all of them. It
-waits up to `ready_timeout` (2 s) while a literal key has no publisher. The answer contains:
+waits, for up to `ready_timeout` (2 s), only for what it can wait for: blocking publishers that do not yet know of its
+subscription and image streams whose info record has not come. A literal key without a publisher in ROS's graph, or
+one whose publishers do not block (a plain ROS publisher), is not waited for. The answer contains:
 
 | Field | Content |
 | --- | --- |

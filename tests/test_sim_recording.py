@@ -568,3 +568,22 @@ def test_a_blocking_publisher_found_after_ready(tmp_path):
     assert key in check["counts"] and check["counts"][key]["received"] == 20 and check["counts"][key]["lost"] == 0
     sim.close()
     session.close()
+
+
+def test_record_waits_only_for_keys_with_publishers_that_count(tmp_path):
+    """A literal key without a publisher, and one whose publisher counts nothing (a plain ROS publisher), are not
+    waited for: the ready reply comes after the first round, not after ready_timeout."""
+    session = open_session(local_router=False)
+    plain = CountedPublisher(session, "a/x", cdr_encoding(JointState))
+    try:
+        recorder = recording.Recorder(session, tmp_path, name="nowait", split=0)
+        t0 = time.monotonic()
+        ready = recorder.record(keys=["a/x", "a/none"], blocking=True, file="w.mcap", ready_timeout=5.0)
+        took = time.monotonic() - t0
+        recorder.stop()
+        recorder.close()
+        assert took < 3.0, took
+        assert ready["missing"] == ["a/none"] and "a/x" in ready["dropping"]
+    finally:
+        plain.close()
+        session.close()
