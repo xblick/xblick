@@ -12,6 +12,16 @@ Each version below is a heading with its release notes: one summary sentence, th
 (and Known limit), one line on compatibility. `tools/release_notes.sh <version>` prints a version's notes for its
 GitHub release. The rule is in [Development](docs/project/development.md#release-notes).
 
+## 0.6.1
+
+A recording starts without delay when some of its keys have no publisher or only plain ROS publishers.
+
+### Fixed
+
+- `xblick recorder record` no longer waits `ready_timeout` (2 s) before its ready answer while a literal key has no publisher or only publishers that do not block (plain ROS publishers): such a key is named at once under `missing` or `dropping`. It still waits for blocking publishers that do not yet know of its subscription and for image streams without their info record ([recording guide](docs/guides/recording.md)).
+
+Works with programs of 0.6.0; no change on the wire.
+
 ## 0.6.0
 
 Every program is a ROS 2 Lyrical node on `rmw_zenoh`, and ROS's format is the only wire format: ROS nodes see Durchblick's streams, transforms, parameters and commands, and Durchblick reads theirs.
